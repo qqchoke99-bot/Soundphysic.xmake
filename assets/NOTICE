@@ -1,0 +1,979 @@
+Sound Physic Zero Remastered (SPRZ) 0.1.5.7-beta
+
+This project is derived from Sound Physics Remastered (SPR), Copyright (C)
+2020-2025 Max Henkel and contributors. Upstream source was pinned to commit
+453654e. Upstream project: https://github.com/henkelmax/sound-physics-remastered
+
+SPRZ is distributed under the GNU General Public License, version 3. See the
+LICENSE file included with this package. Modifications and Bedrock-port code are
+copyright their respective contributors and are also covered by GPL-3.0.
+
+Bundled third-party engine: OpenAL Soft (LGPL-2.0-or-later, see the OpenAL Soft
+sources for its license text), compiled from source into libSPRZ.so. No separate
+libopenal.so is required at runtime.
+
+What this build contains
+------------------------
+* Acoustic evaluator: occlusion raycasts, environment ray bounces, and four
+  EAX Reverb bands derived from the upstream Sound Physics Remastered value
+  model.
+* OpenAL Soft EFX engine embedded in the mod. A dedicated AL_EFFECT_ECHO effect
+  is created on its own auxiliary slot, separate from the four EAX Reverb
+  effects. Route order is Reverb first (send/slot 0), Echo second (a distinct
+  higher send index). The sends are parallel EFX slots, not a serial
+  Reverb-into-Echo insert.
+* FMOD is used only to identify and classify game sounds: the playSound,
+  ChannelControl::set3DAttributes and System::set3DListenerAttributes wrappers
+  are inspected for channel mode (2D/3D), sound name and positions. No FMOD DSP
+  is used as the effects engine.
+* Menu/UI gating: 2D channels and known UI/menu sound IDs are excluded from
+  world effects, and any observed UI sound parks the wet route and zeroes Echo
+  feedback for a 600 ms tail-guard interval so a menu click cannot ring out
+  afterwards.
+* A master EFX bridge passes audio blocks from the FMOD master graph through a
+  bounded lock-free queue to a worker thread that owns the OpenAL Soft loopback
+  context. No OpenAL/ALC call, allocation, logging or world access happens
+  inside FMOD's mixer callback; on any failure the original dry block passes
+  through unchanged.
+* Per-source Occlusion Volume is a top-level module with a fixed preset: a
+  fully obstructed direct sound retains 35% loudness, clear paths are
+  unchanged. Occlusion Lowpass is a separate, independent toggle.
+* Feature toggles: Reverb, Echo, Occlusion, Occlusion Volume, Doppler Effect
+  (Doppler remains unrouted).
+
+0.1.4.1 load fix
+----------------
+0.1.4 required three symbols from the preloader SDK
+(pl::memory::resolveSignature, pl::memory::hook, pl::memory::unhook) that the
+installed preloader does not export, so dlopen() of the mod failed with
+"cannot locate symbol". The mod now resolves its own byte signatures and owns its
+own AArch64 inline detours, and depends only on registerModule /
+unregisterModule, which the installed preloader does provide.
+
+0.1.4.2 link fix
+----------------
+0.1.4.1 still failed to load: "cannot locate symbol registerModule". The mod
+imported pl::modmenu::registerModule/unregisterModule but the library had no
+DT_NEEDED entry for libpreloader.so, so the dynamic linker had nothing to bind
+them against. It is now explicitly linked against libpreloader.so (soname), as
+the other native mods on this device are.
+
+0.1.4.3 Mod Menu ABI fix
+------------------------
+0.1.4.2 loaded but crashed inside the launcher's registerModule with
+SIGBUS/BUS_ADRALN at 0x6761726f74732f ("/storag"). The mod passed a 240-byte
+ModuleInfo (preloader-android 0.2.2 header, no onKeybind field) to a launcher
+whose ModuleInfo is 272 bytes on arm64 (ends with
+std::function<void(string_view, string_view, bool)> onKeybind). The launcher read
+past the struct and invoked a std::string buffer as a call target.
+
+The mod no longer compiles the SDK ModuleInfo at all: src/launcher/MenuAbi.hpp
+mirrors the launcher's layout, the entry points are resolved with dlsym at
+runtime, and a layout guard uses a relative size assertion (arm64 libc++ and
+x86-64 libstdc++ disagree on the absolute number) so a future drift fails the
+build instead of crashing.
+
+0.1.4.4 signature scan range fix
+-------------------------------
+0.1.4.3 fixed the Mod Menu ABI and the cards registered, but the mod then crashed
+in its own signature scanner: SIGSEGV/SEGV_ACCERR at fault address 0x6f4004e000,
+on the mod's worker thread, with the program counter inside a byte-by-byte compare
+loop.
+
+0x6f4004e000 is the first byte of the PROT_NONE guard hole that follows the last
+executable segment of libminecraftpe.so:
+
+    6f3eb94000-6f4004e000 r-x  libminecraftpe.so   <- scanner ran off the end
+    6f4004e000-6f40051000 ---                       <- fault address
+    6f40051000-...        r--  libminecraftpe.so
+
+The scanner treated the ELF image as one contiguous [base, base+size) range and
+started comparisons up to patternLen-1 bytes before the end of that range, so the
+final compare read straight into the unmapped hole. The fix scans every PT_LOAD
+segment reported by dl_iterate_phdr independently, only segments that are actually
+readable, cross-checks each span against /proc/self/maps, and never starts a
+comparison whose full width does not fit inside the segment. A host regression test
+mmaps a readable page immediately followed by a PROT_NONE page and asserts both
+that no match crosses the boundary and that the scan does not fault.
+
+Bugs found and fixed while re-validating the engine against the host test suite:
+
+* Signature parser: the hex digits of a token were read one byte too far, so any
+  fully concrete token (e.g. "FD 03 00 91") failed to parse and the whole pattern
+  silently became empty. Wildcards masked it in the shipped patterns.
+* Inline hook, arm64: the 16-byte patch stub overwrote four instructions but only
+  the first was relocated into the trampoline, so three instructions of the
+  original prologue were skipped. All four are now relocated, and any prologue
+  containing a PC-relative instruction is still refused.
+* Inline hook, host build: the trampoline's return jump used a +-2 GB rel32, but
+  mmap() places the trampoline far outside that window. It now uses an absolute
+  indirect jump that clobbers no register.
+* Source occlusion DSP: the per-source slot is now published through the plugin's
+  create() callback (which is what FMOD hands back to read()), with a bounds check
+  before any pointer arithmetic. The DSP also copies input to output before
+  processing, and no longer takes its fast path merely because the current value
+  already equals the target, which had left fully occluded sources at full volume.
+* Occlusion evaluation now runs with the bounce budget at zero: occlusion only
+  needs the direct-path answer, and the full environment evaluation was 32 rays x
+  4 bounces per source per update on the game thread.
+* OpenAL Soft EFX: the Echo send is a real AL_EFFECT_ECHO on its own auxiliary
+  slot, with delay, L/R delay, damping, feedback and spread driven by the traced
+  reflection result. Send assignment is now by priority instead of a fixed index,
+  because a device may expose as few as two auxiliary sends.
+
+0.1.4.5 diagnostics
+-------------------
+No crash and no menu problem: 0.1.4.4 boots and the scanner fails closed, which is
+the intended behaviour when the game library has not been paged in yet. The only
+real defect was the log, which repeated the same warning four times a second from
+the 200 ms watcher and said nothing about *why* the pattern missed.
+
+The watcher now distinguishes "libminecraftpe.so is not mapped yet" (normal while
+sitting in the launcher before a world loads) from "the library is mapped and the
+pattern still missed", and reports the second case with PT_LOAD segment count,
+readable segment count, bytes scanned and parsed pattern length. It logs once per
+state change instead of once per attempt.
+
+0.1.4.6 signature drift and menu retry
+-------------------------------
+On-device log from 0.1.4.5 was healthy: the scan ran over the real executable
+segments (PT_LOAD=7, readable=5, 12.7 MB) and the mod did not crash. Both patterns
+simply missed, which means 1.26.52's code does not match the shapes that were
+carried over.
+
+Two independent defects were addressed.
+
+1. Signature drift. The ClientInstanceUpdate prologue's frame save area changes
+   size between patch builds, so a pattern that pins an exact store-pair count
+   stops matching even though the function is unchanged. The resolver now tries
+   three known prologue shapes (5, 6 and 7 store pairs) and, if none is unique,
+   falls back to a structural recogniser. The fallback keys on the part of the
+   function that has been stable across builds - the stack-protector canary load
+   (MRS x25, TPIDR_EL0), MOV x19, x0 and MOV w20, w1 - and only accepts a hit when
+   a frame-pointer setup sits within the 16 bytes before it and the four
+   instructions after it are the expected LDR/STR/LDR/LDR sequence. The entry
+   point is reconstructed by walking back over the store pairs to the opening
+   SUB SP, SP, #imm. A hit is accepted only if exactly one function in the whole
+   library qualifies; zero or several is a refusal, because hooking the wrong
+   function crashes the game. A host test assembles synthetic functions and
+   asserts every refusal case, including ambiguity.
+
+   The pattern dictionary and the structural approach were cross-checked against
+   the Resound fork, which resolved the same function on 1.26.52.3. Its structural
+   constants (region vtable slot 31, StateVector component offset 0x208) are
+   identical to ours, so no offsets were taken over.
+
+2. The acoustic chain no longer depends on the world hook. The FMOD wrappers are
+   located by dlsym on libfmod.so and need no game signature, so the source tap and
+   the EFX bridge are now started from the watcher thread when the game-thread tick
+   is unavailable. Acoustic routing can therefore be verified on device
+   independently of whether ClientInstanceUpdate resolves.
+
+3. Menu registration is retried. 0.1.4.3 registered its cards successfully, so
+   "registerModule not exported" is far more likely to mean the preloader was not
+   resident yet than a genuinely missing symbol. A failed lookup now re-arms a
+   one-second retry (bounded to about 5 s of attempts) instead of being remembered
+   for the lifetime of the process.
+
+0.1.4.7 logging truth and FMOD diagnosis
+-------------------------------
+0.1.4.6 produced two log lines that were individually useless:
+
+    hook: prologue at %p is not safely relocatable
+    FMOD present but its wrappers could not be resolved
+
+The first printed the literal text "%p" instead of an address. The preloader
+logger is fmt-based and understands "{}", not printf conversions, so every
+argument after a "%p" was silently dropped. Any pointer in a previous log was
+invisible. All messages were converted, and SPRZ_LOGI/W/E now run a compile-time
+check that rejects printf-style conversions in the format string, so a format that
+would swallow its arguments cannot be built again.
+
+The second line has been made actionable. The tap install failed with no detail, so
+it now names which exported wrappers were missing and states explicitly whether the
+failure came from resolution (a version or symbol-name mismatch) or from a detour
+installation (a prologue that cannot be relocated safely), per function.
+
+Reporting a run no longer requires a cable. The mod writes its own log file next to
+itself, <mod folder>/sprz-log.txt, and rotates the previous run to
+sprz-log.prev.txt. The file opens with a header giving the mod version, target
+version, process id, page size and kernel string, then one line per event:
+
+    18:42:07.113 I OpenAL Soft EFX master DSP attached (rate=48000 Hz, ...)
+
+Lines are buffered and flushed every 1.5 s, and the first lines after start-up are
+flushed immediately, so a hard crash still leaves the beginning of the story on
+disk. If the folder is not writable the file sink switches itself off and the mod
+continues; logging never takes the mod down.
+
+The same file also carries a plain-text state table, printed on load, on unload,
+and once when the EFX master DSP attaches. It lists each feature toggle, the FMOD
+source tap, the master EFX bridge and the per-source occlusion engine as
+`key = value` pairs, which answers the usual "did it attach, and to what" question
+without reading a single log message.
+
+Two follow-on defects were found while validating this on the host suite:
+* The host test build formatted log messages with printf while the device build used
+  fmt, so a message could pass on the build machine and lose its arguments on device.
+  The host tests now go through the same fmt formatter. The two 8-byte arguments
+  passed to an untyped printf conversion were undefined behaviour here and stopped
+  both FMOD tests with a SIGSEGV; that is now a compile error instead.
+* The crash-safety guarantee (first lines on disk immediately) needed the first-log
+  flush to be independent of the header write, which it now is.
+
+0.1.4.8 AArch64 prologue relocation
+-------------------------------
+The 0.1.4.7 on-device log named the real blocker, once the format bug stopped
+hiding it:
+
+    hook: prologue at 0x71bc97bbc0 is not safely relocatable
+    FMOD tap: detour install failed on playSound (prologue not relocatable)
+
+The hook engine only accepted a prologue whose first four instructions were
+position independent, and refused everything else. Compiled prologues routinely
+are not: a function that touches a global starts with `adrp` + `ldr`, and any
+prologue with a guard clause starts with `cbz` or `b.cond`. The engine was
+therefore declining most real functions in libfmod.so and libminecraftpe.so.
+
+It now relocates instead of refusing. src/bedrock/Arm64Reloc.hpp decodes the
+displaced window and rewrites each PC-relative instruction into an equivalent
+sequence that derives the same address from its own PC:
+
+    ADR / ADRP          -> MOVZ/MOVK chain holding the absolute address
+    B                   -> ldr x17, #8 ; br x17 ; .quad target
+    BL                  -> adr x30, #20 ; ldr x17, #8 ; br x17 ; .quad target
+    LDR / LDRSW literal -> ldr Rt, #8 ; b .+16 ; .quad <value read from the image>
+    PRFM literal        -> nop (a prefetch hint has no architectural effect)
+    B.cond, CBZ/CBNZ,   -> inverted test over the same indirect jump, so the
+    TBZ/TBNZ               original target is entered under its original condition
+
+Position-independent instructions are copied verbatim. x16/x17 are the AAPCS64
+intra-procedure-call scratch registers, so clobbering one at a branch boundary is
+allowed by the ABI. Anything the engine does not fully understand is still
+refused, and the refusal now names the reason; guessing at an encoding is how a
+hook silently corrupts a prologue.
+
+Two further decisions in the same file:
+
+* The trampoline is now mapped within 64-128 MB of the hooked function when the
+  address space allows it, so the return to the original body is a single direct
+  branch. An unconditional direct branch is not subject to BTI landing-pad checks
+  if the hooked library is built with them, and it costs one word instead of four.
+* unhook() restores from a snapshot of the original bytes kept in the hook record.
+  The trampoline no longer holds a verbatim copy of the prologue, so it cannot be
+  used as the restore source.
+
+Verification, since the host suite runs on x86-64 and the device runs AArch64:
+src/bedrock/Arm64Reloc.hpp is plain arithmetic with no intrinsics, so the exact
+code the device executes is compiled and tested on the build machine.
+tests/arm64_reloc_test.cpp covers every rewrite, the alignment of every generated
+64-bit literal, the inverse-branch arithmetic, and the refusal cases.
+tests/arm64_real_prologue_test.cpp takes prologues emitted by the target NDK's
+clang for real functions (varying argument counts, switch statements, loops, GOT
+accesses, vectorised float sums) byte for byte. The generated trampolines were
+also assembled with the NDK toolchain and disassembled, to confirm that every MOV
+chain reconstructs the right address, every branch lands where it should and every
+literal load reads an 8-byte aligned slot.
+
+One real bug was caught by this work: LDR (literal) into a SIMD/FP register
+(0x1C000000) also matches the general-register literal mask, so it was classified
+as a general load and would have written a literal into an FP register. The SIMD
+test now runs first and such prologues are refused.
+
+Logging additions for the next device run
+-------------------------------
+A failed FMOD tap now reports, in the log file:
+
+    [why the tap is off]
+        reason = playSound detour refused
+        playSound words = D503233F A9BF7BFD 910003FD ... (eight instructions)
+        playSound at = libfmod.so +0x1a2b3c
+
+That is enough to reconstruct the exact function off-device without a cable.
+
+0.1.4.9 audibility: the missing send, and a context that was not current
+------------------------------------------------------------------------
+0.1.4.8 rendered audio and produced no room. The effect existed, the render ran
+(processedBlocks in the millions), the FMOD tap installed, and every error code
+was clean. Two separate defects caused it.
+
+1. The loopback source had no auxiliary send. OpenAL Soft computes wet gains in
+   alc/alu.cpp inside `if(sendslots[i])`: a source that is not connected to a slot
+   gets no wet path for it at all. The effects were created and the echo was heard
+   because the echo was not really an effect - it was the render's own one-block
+   history. wireLoopbackSource() now connects the source to slot 0 (reverb) and
+   slot 1 (echo, through a gain filter), and reports the result. OpenAL has no
+   AL_WET_GAIN; a reverb send's level is the effect's own AL_EAXREVERB_GAIN, and
+   the echo send's level is its send filter gain.
+
+2. The EFX context was not guaranteed current when the resources were configured.
+   initializeLoopback() restored the caller's previous context after building the
+   device, so configureReverbBands() ran with a context that was not current and
+   every alEffecti/alEffectf in it failed - returning false, which nobody checked.
+   The worker now binds the context before configuring, treats an unbound context
+   as a hard failure instead of a silent dry render, and logs the band result.
+
+The room is now driven by the live evaluation rather than a default. The 30-frame
+evaluation on the game thread publishes the whole AcousticResult (band send gains,
+band cutoffs, echo parameters), and the worker applies it to the loopback source
+before each render. The reverb gain therefore follows the space the player is
+standing in: a cave and an open field measure differently.
+
+Additions to the log, so the next device run is self-evident:
+
+    EFX send wiring: wired=true reverbSend=0 echoSend=1 error=0x0
+    SPRZ room at listener: send=(...) cutoff=(...) echoEnergy=... wet=...
+    [efx master bridge] reverbSendWired / echoSendWired / wiredSends
+                        acousticUpdates / lastReverbSend
+
+Occlusion now adopts channels. FmodSourceTap::latestChannel() exposes the channel
+the playSound tap most recently saw, and the runtime adopts it every frame instead
+of waiting for the 5-frame occlusion tick, which a one-shot sound can outlive. This
+is why attachedSources stayed at 0 in the 0.1.4.8 log.
+
+Two log floods are gone: the launcher's "registerModule not exported" retry and
+the feature-module registration warning now fire once each instead of at 5 Hz.
+
+Verification
+------------
+tests/efx_reverb_audible_test.cpp is the regression test for this class of bug.
+It renders the same impulse twice through the real bridge - once with reverb
+enabled, once without - and compares the energy after the input block has ended.
+If the send is not wired, the two renders are identical and the test fails. It
+also asserts that the published room reached the worker and that the tail decays.
+A test that only checks OpenAL error codes passed for the entire time the reverb
+was inaudible; this one cannot.
+
+0.1.5.0 the echo was not a room, and the ring was publishing from the wrong side
+--------------------------------------------------------------------------------
+Two device reports drove this round. The user heard echo everywhere and no reverb
+anywhere. Both were real, and neither was a matter of tuning.
+
+1. The echo send was a constant. The evaluator measures echoSendGain from traced
+   reflections that actually returned to the listener, and that number was never
+   used: the bridge wired the echo at a fixed kEchoSendGain = 0.25 and left it.
+   A reflection model that is bypassed by a constant is not a model, and its most
+   visible consequence was an echo in open fields, which is the one thing a cave
+   signature must never do. The send is now set from the measurement every block;
+   zero measured reflection means an inaudible echo.
+
+2. A zero measurement silenced the reverb completely. In an open, reflective-free
+   space the traced band gains are legitimately 0.0, and the render then mixed a
+   zero-gain effect - indistinguishable from no effect. The space must change how
+   loud the room is, never whether it exists, so the measured bands are lifted to
+   an audibility floor (0.15) before they are applied. Open field now sits near that
+   floor and an enclosure rises well above it.
+
+Found while fixing those, and worse than either:
+
+3. The input ring was published by the wrong thread. workerLoop() called
+   g_inRing.publish() at the top of each iteration while readCallback() only wrote
+   into producerSlot(). The mixer therefore never published, the worker published on
+   its behalf, and the ring was a single-producer structure with two producers. Two
+   visible consequences: the worker could publish a slot the mixer was still filling,
+   and when the ring filled, publish() dropped the heading block while the read index
+   advanced anyway - the dry signal skipped and stale slots were handed out. The
+   mixer publishes now, the worker only consumes, and no side resets indices the
+   other side owns.
+
+Diagnostics added so the next report is self-diagnosing:
+
+    SPRZ environment measurement: rays=N, blockHits=N, sharedAirspace=N, worldAvailable=0/1
+    SPRZ sends never start: the environment is not evaluated (worldAvailable=..., ...)
+    [efx master bridge] lastEchoSend=... (alongside lastReverbSend)
+
+A zero blockHitCount with a small room means that spot is genuinely open. A zero
+ray count means the measurement never ran, which is a bug rather than physics. The
+two are now distinguishable from the log alone.
+
+Verification: efx_reverb_audible_test now runs three passes, one process each -
+wired (an impulse must leave a decaying tail), dry (the control must be silent) and
+open (a measurement of exactly 0.0 must still produce an audible room). All 18
+host tests pass, run five times in a row to catch the scheduling flakiness that
+this round's ring bug was hiding behind.
+
+0.1.5.1 the wet path never carried audio, and per-source rendering
+--------------------------------------------------------------
+This round found the defect that had been hiding behind every previous "the wiring
+is correct" claim, and added the 1:1 routing that was asked for.
+
+1. THE WET PATH WAS NEVER FED. Two OpenAL rules were broken silently, and both
+   fail without an error reaching the caller:
+
+   * The loopback source had a static AL_BUFFER and then tried to
+     alSourceQueueBuffers() onto it. OpenAL rejects that with AL_INVALID_OPERATION
+     (0xA004), so every per-block queue failed and the source played its static
+     buffer forever. openal-soft-spec is explicit: a source with a static buffer is
+     not a streaming source.
+   * Even once streaming, a one-second silent primer was queued first. Real blocks
+     were therefore placed 94 blocks behind the primer - about 0.9 s of latency -
+     and the render never reached them.
+
+   Net effect: the effect existed, the slots were wired, the render ran, and the
+   signal reaching the reverb was a silent buffer. Every status field was green
+   because every status field described intent rather than audio. Both traps are
+   gone: the loopback and every per-source source are plain streaming sources, no
+   primer, underrun restart, and every queue call is error-checked and logged.
+
+2. PER-SOURCE RENDERING (the 1:1 routing). A master-bus copy cannot give two sounds
+   different rooms, which is the structural gap against an FMOD mod. A new
+   FmodChannelTap attaches a passthrough DSP to individual FMOD channels; its read
+   callback hands that one channel's audio to PushSourceRenderer, which gives each
+   tracked channel its own OpenAL source, its own auxiliary sends and its own
+   measured acoustics. The mixer-thread callback allocates nothing, locks nothing
+   and logs nothing.
+
+   The safety property is the design: every per-source source has AL_DIRECT_FILTER
+   muted, so it contributes ONLY its effect return. The direct path of every sound
+   still comes from FMOD's own mix. If the renderer fails, stalls, drops blocks or
+   is never tapped, the result is "no effects", never doubled, replaced or absent
+   dry audio.
+
+3. Stability work in the same pass: the echo send now honours the echo toggle
+   (before, turning echo off left the startup send audible); the reverb send is
+   measured per band with an audibility floor; the mixer publishes the input ring
+   instead of the worker.
+
+Verification: 21 host tests. efx_reverb_audible_test now measures a real wet tail
+from the product path (total=0.0799 with a decaying late field of 0.0147), proves
+the dry control is silent, and proves a zero measurement still yields an audible
+room. per_source_render_test covers silent/wet/cap behaviour of the per-source
+path, including that exceeding the 32-source ceiling drops blocks instead of
+misbehaving.
+
+Known limit: per-source sources are only created when a channel tap exists, and the
+tap is attached by the runtime as channels appear. Until that has happened on
+device, the master-bus path remains the only sender - which is why both exist.
+
+0.1.5.2 the Mod Menu was never exported under the name we asked for
+------------------------------------------------------------------------
+The device log settled a bug that four releases had been treating as a load-order or
+ABI problem:
+
+    launcher menu: libpreloader.so loaded but registerModule not exported; will retry
+
+libpreloader.so loads fine. The symbol was there all along, under a different
+spelling, because the mangled names in the source were MALFORMED:
+
+  * `ModuleInfo` is ten characters. The Itanium mangling carries the length as a
+    prefix, so it must be 10ModuleInfo. The constant said 6ModuleInfo.
+  * unregisterModule takes libc++'s std::string_view, which mangles with the __ndk1
+    abi tag (NSt6__ndk1...). The constant used the libstdc++ spelling.
+
+dlsym returns NULL for a name that does not exist, and NULL is indistinguishable from
+"this library does not export it". So a typo reported itself as a missing feature.
+
+Verified this time instead of assumed: a translation unit calling both functions with
+the SDK headers was compiled for aarch64 and its undefined symbols read back with
+llvm-nm, which gave the exact strings now in the source. tests/launcher_symbol_test
+pins them, including an explicit assertion that the old '6ModuleInfo' prefix is gone,
+so the typo cannot come back silently.
+
+Occlusion Volume is a toggle, not a slider. It is an independent module with a fixed
+preset: a fully obstructed direct sound keeps 35% loudness, clear paths are unchanged.
+Nothing about it is a continuous intensity control, and presenting it as a slider
+would imply an adjustment that does not exist. Confirmed in the same pass that no
+card declares SliderInt or SliderFloat.
+
+Verification: 22 host tests, all passing.
+
+0.1.5.3 the retry loop was rejecting its own successes
+------------------------------------------------------------
+With 0.1.5.2 the mangled symbol resolved and registerModule was finally called. The
+launcher then reported every card as `registered: false`, and the log ended with
+"feature module cards unavailable after 25 attempts".
+
+The cards were not being rejected by validation. They were being rejected as
+DUPLICATES. errors: the preloader refuses a module_id it already holds
+
+    Rejected duplicate Mod Menu module <id>
+
+and returns false. registerLauncherMenu() is retried on a timer (up to 25 attempts),
+and each retry re-sent all five cards, including the ones that had already succeeded.
+So the first attempt registered the cards and every later attempt got false back for
+them - the retry loop was converting its own successes into reported failures and
+never reached a state where it could stop.
+
+Fixed: accepted module ids are remembered, a duplicate rejection for one of our own
+ids counts as success rather than failure, and once every card is in the launcher is
+never contacted again. unregister clears the record.
+
+The rejection line now also repeats the fields the preloader validates (modId, config
+count, defaultEnabled, description length), because the preloader logs its own reason
+at a level the device log may not surface. A rejection should be readable from the
+SPRZ lines alone.
+
+Note on the module layout: MenuAbi.hpp appends an onKeybind callback after
+onConfigChanged, which differs from the 0.2.2 SDK header. That is deliberate and was
+left alone. Appending a field does not shift any earlier offset, so a preloader built
+from the shorter header reads moduleId through onConfigChanged correctly, while the
+launcher's own build reads onKeybind at +224; omitting it made that read run past the
+end of the object, which was the 0.1.4.2 SIGBUS.
+
+Verification: 22 host tests, all passing.
+
+0.1.5.4 the scanner was throwing away the code it found
+-----------------------------------------------------------
+The Mod Menu works as of 0.1.5.3: all five cards register, the launcher shows them,
+and `SPRZ feature toggles registered: true`. That was the last launcher-side defect.
+
+The remaining failure is the acoustic routing, and the device log named it precisely:
+
+    Bedrock 1.26.52 hooks unresolved (PT_LOAD=7, readable=5, exec=2, scanned=12729 KiB,
+    execScanned=4 KiB, ClientInstanceUpdate=0x0, BlockSolid=0x0)
+
+Two executable segments were FOUND, and four kilobytes of them were scanned. Out of
+12,729 KiB. The scanner was not failing to find the pattern; it was never given the
+code to search.
+
+Cause: a PT_LOAD segment was scanned only if its entire p_memsz span sat inside one
+/proc/self/maps entry, and was silently discarded otherwise. Any ELF whose last
+PT_LOAD ends in .bss fails that test - p_memsz runs past the last file-backed page, so
+no single maps entry contains the whole span. The executable segment was therefore
+counted in the report and then dropped from the scan list, which is why the numbers
+looked plausible while the results were empty.
+
+Fixed by clipping each segment to the pages that are actually mapped and scanning
+that. The part that is mapped is safe to read; the part that is not is skipped rather
+than taking the whole segment with it.
+
+Two diagnostics so this cannot hide again:
+  * partialExec counts executable segments whose p_memsz ran past their mapped pages.
+  * If executable segments exist but fewer than 64 KiB of them were scanned, the log
+    now says so explicitly: a pattern cannot be found in a range that small, and that
+    is a scanner bug rather than a signature mismatch.
+
+Verification: tests/segment_clip_test.cpp pins the clipping rule, including the exact
+.bss shape from this report (a segment ending past its last mapped page must yield the
+mapped part, never an empty range) and the no-overlap case (skipped, not scanned).
+23 host tests, all passing.
+
+0.1.5.5 echo ran on a constant, and the toggles controlled nothing
+---------------------------------------------------------------------
+Device report: "effect works on its own, cannot control it, and the reverb has echo
+inside it, but it should be reverb and echo separately. I made a toggle menu and it
+happens everywhere."
+
+That was exactly right, and the log named the cause:
+
+    processedBlocks = 10348
+    acousticUpdates = 0
+    [source occlusion] attachedSources = 0
+    per-source renderer stopped (rendered=0, dropped=0)
+
+Two independent defects, both now fixed.
+
+1. FAIL-OPEN SENDS. The render path applied acoustics only inside `if (haveAcoustics)`.
+   When no measurement had ever been published - which is the case whenever the
+   listener position gate is shut - that branch never ran, so the auxiliary sends were
+   NEVER WRITTEN and kept whatever the startup wiring had left on them. Nothing was
+   controlling the effects, because nothing ever wrote them.
+   Fixed by adding the missing else-branch: no measurement now means silently mute
+   every send. This restores the invariant the mod has claimed since the beginning,
+   "if anything fails, the game sounds exactly like vanilla with no effects".
+   Defaults were fail-open; they are now fail-closed.
+
+2. A PERMANENT ECHO AT 25%. The startup wiring was
+       wireLoopbackSource(source, 0.0f, kEchoSendGain)   // kEchoSendGain = 0.25f
+   so Echo was live at a fixed 25% from the moment the source was created, applied to
+   the summed master mix - every sound in the game, including menu clicks. The Echo
+   toggle was only read INSIDE the measurement branch, so with no measurement it was
+   never consulted: switching the Echo card off changed nothing.
+   Fixed: the startup send is zero, and the toggle is also read at wiring time. Echo
+   now exists only when a measurement asks for it and the card is on.
+   This is also why the reverb appeared to "have echo inside it": both sends were
+   running simultaneously at fixed, independent-of-world levels.
+
+Also fixed: applyLoopbackAcoustics now rewrites every send it owns unconditionally.
+Before, muting a send was unrecoverable - the reverb filter was set once at start and
+never restored, so a fail-closed mute would have stayed muted for the session.
+
+New regression mode `nofeed` in efx_reverb_audible_test renders with no measurement
+published and asserts the wet output is exactly zero and that failClosedBlocks counts
+the blocks. It was verified to fail when the fail-closed branch is removed, so it
+catches the real defect rather than merely passing.
+
+The state dump now says in the log that it is written after teardown. Reading
+`installed = off` next to `playSoundCalls = 275` sent two device investigations down
+the wrong path; the counters are the record, the liveness flags are post-shutdown.
+
+Listener position diagnostics: the gate that blocks measurement, per-source rendering
+and occlusion used to fail without a word. It now names which step failed - null player
+pointer, null component at offset 0x208, unreadable component, or out-of-range values.
+
+Not yet done: the per-source Echo move, and the FMOD 3D read layer
+(set3DDistanceFilter / set3DMinMaxDistance / set3DPanLevel / System::set3DSettings).
+Both need a live listener position to be testable on device, which is the gate above.
+
+Verification: 24 host tests, all passing.
+
+0.1.5.6 the listener position was available 17,303 times and never used
+-----------------------------------------------------------------------
+No reverb on device, and the reason was in the log the whole time:
+
+    listenerUpdates = 17303
+    acousticUpdates = 0
+
+The game told us where the player was 17,303 times through
+System::set3DListenerAttributes, which we already detour. It was captured into
+g_listenerX/Y/Z on every one of those calls, and then nothing read it.
+
+The room measurement gate was
+
+    if (havePosition && world_.available())
+
+where havePosition came ONLY from the game object: vtable slot 32 -> local player ->
+offset 0x208. That is a version-specific read, and on 1.26.52 it produced nothing, so
+the gate never opened, no measurement was ever published, acousticUpdates stayed 0,
+and the reverb never existed. The FMOD reading - the same value, from the same engine,
+computed by the same game every frame - was sitting unused two lines away.
+
+Fixed by using the FMOD listener position as a fallback when the game-object read
+fails. This is not a workaround for a wrong value; it is the better source of the two,
+because it is the value the audio system itself acts on. It is sanity-checked the same
+way (finite, inside the world, and not an all-zero vector when FMOD reports updates).
+
+Second fix in the same gate: haveListener required a region pointer as well as a
+position (havePosition && region != nullptr). The region is only needed for raycasting
+and comes from a separate vtable slot, so losing it silently disabled the listener for
+a player whose position was perfectly well known. The two are no longer ANDed blindly.
+
+Why this matters beyond reverb: every per-source path was blocked by the same gate.
+per-source renderer rendered = 0 and [source occlusion] attachedSources = 0 in the
+same session for exactly this reason. A live listener position is what unblocks them.
+
+Also in this release: when the FMOD fallback is used, the log says so once, with the
+coordinates and the update count, so the next log shows which source drove the
+acoustics instead of leaving it to inference.
+
+Verification: 24 host tests, all passing.
+
+0.1.5.6 the reverb was missing because the context only had two sends
+----------------------------------------------------------------------
+Device report: "reverb is more like multi echo, it has no wet, dry, reverb decay and
+etc." That description was accurate, and it identified a real defect this project has
+carried since the EFX work began.
+
+ALC_MAX_AUXILIARY_SENDS is not inherited at a usable size. It has to be REQUESTED in
+the context attributes. This code never did - it created the context and then queried
+the value, which always returns the device default. Measured against the vendored
+OpenAL Soft 1.25.2 loopback device:
+
+    device default                           = 2
+    context WITHOUT the attribute            = 2      <- shipped behaviour
+    context WITH ALC_MAX_AUXILIARY_SENDS = 4 = 4      <- Java original's behaviour
+
+The send layout this renderer uses is:
+    send 0 -> reverb band 0   (0.15 s)
+    send 1 -> dedicated Echo slot
+    send 2 -> reverb band 1   (0.55 s)
+    send 3 -> reverb bands 2/3 (1.68 s, 4.14 s)
+
+With only two sends per source, bands 1/2/3 had nowhere to go. They were silently
+dropped by the "sends >= 3" guard. What remained was band 0 - a 0.15 s diffuse burst -
+plus Echo. That is a short smear followed by a discrete repeat: multi echo with no
+decay. The reverb was never a wrong preset; three quarters of it was never connected.
+
+The Java original requests the count explicitly, in LibraryMixin:
+    buffer.put(EXTEfx.ALC_MAX_AUXILIARY_SENDS).put(4).put(0);
+
+Both context paths (loopback and physical) now request kAuxSends and the granted value
+is reported. tests/aux_send_count_test.cpp pins it: it was confirmed to fail with
+"sends = 2" when the attribute is removed and to pass with 4 when restored.
+
+Correction to an earlier note in this file: the four reverb presets in ReverbBands.hpp
+match upstream SoundPhysics' ReverbParams.getReverb0..3 exactly, field for field -
+decayTime, density, diffusion, gain, gainHF, decayHFRatio, reflectionsGain,
+reflectionsDelay, lateReverbGain, lateReverbDelay, airAbsorptionGainHF and
+roomRolloffFactor. They were previously described here as suspect. They are not: the
+1:1 port of those presets is correct, and the fault was the missing third and fourth
+send, not the values.
+
+What this does NOT yet fix, and is the next defect in order: the reverb presets are
+still configured once, from a default-constructed SoundPhysicsConfig, and the
+measurement publishes only scalar band gains. So the four bands now exist and decay
+properly, but which band dominates still does not follow the room. That is the next
+change.
+
+Verification: 25 host tests, all passing.
+
+0.1.5.7 four sends, but only two of them were ever muted
+----------------------------------------------------------
+The reverb came back in 0.1.5.6 (auxSends=4, wiredSends=4), and it immediately exposed
+a regression that release introduced:
+
+    acousticUpdates  = 0
+    failClosedBlocks = 15979
+    processedBlocks  = 15979
+
+The render believed it had silenced everything - every block counted as fail-closed -
+and the reverb was still plainly audible, on every sound, with no way to stop it.
+
+Cause: applySilentSends silenced send 0 and the Echo send. That was written when the
+context had two sends, so it happened to be complete. Requesting four sends made sends
+2 and 3 live:
+
+    send 2 -> slots_[1]  reverb band 1 (0.55 s)
+    send 3 -> slots_[2]  reverb bands 2/3 (1.68 s, 4.14 s)
+
+Both are wired with AL_FILTER_NULL and AL_EFFECTSLOT_AUXILIARY_SEND_AUTO is AL_TRUE, so
+there is no per-source filter to attenuate and the slot gain follows the source by
+itself. Nothing muted them. The slot gain cannot be used to mute them either, because it
+is shared by every source using that slot; the effect's own gain is the only per-band
+control.
+
+Fixed: applySilentSends now silences all four reverb bands by effect gain, plus the Echo
+send filter and the Echo feedback. applyLoopbackAcoustics restores all four bands from
+their own sendGain and sendCutoff per band, so muting is not permanent and the band
+balance follows the measurement instead of a single loudest-band scalar.
+
+This is the direct answer to two device reports, which were the same defect:
+  * "it still plays the effect on UI sounds" - bands 1-3 were audible regardless of
+    what the sound was, because nothing per-source gated them.
+  * "it will not stop the reverb and echo when I leave the cave" - an unmeasured room
+    is exactly when the fail-closed path runs, and it was not muting those bands.
+
+Be accurate about the limit of this fix: it stops the reverb from playing when there is
+NO measurement. It does not yet make reverb follow the room, because the measurement
+still does not run (acousticUpdates = 0 on device). Turning the effect up at the right
+time and off at the wrong time both still depend on the world being measured, which is
+the next defect in order.
+
+tests/aux_send_count_test.cpp now also asserts, by reading the gains back out of OpenAL,
+that every band is zero after applySilentSends and non-zero after a measurement. It was
+verified to fail with gain 0.32 on bands 1-3 when the old two-send mute is restored.
+
+Verification: 25 host tests, all passing.
+
+0.1.6.1 the og-SPR raycast, and a room that actually shapes the reverb
+------------------------------------------------------------------------
+Upstream SoundPhysics measures a space by casting a fan of rays out from the listener
+and reducing what they hit to a description of the room. That measurement now exists
+here, ported against SPRZ's IBlockWorld rather than Java's BlockGetter:
+include/spr/EnvironmentRaycaster.hpp.
+
+Deterministic Fibonacci-sphere directions, no RNG, allocation-free, bounded cost
+(24 rays, 48 m). Produces: enclosure (fraction of rays that hit anything), mean free
+path, mean material reflectivity, and from those a volume/surface/absorption estimate.
+Reflectivity is converted from SPR's stone-relative scale (stone 1.5, wood 0.4, wool
+0.1) to a Sabine absorption coefficient.
+
+The measurement drives the reverb SHAPE, not just its level. New
+OpenAlSoftEfx::applyReverbShape writes AL_EAXREVERB_DECAY_TIME and
+AL_EAXREVERB_DENSITY per band, and FmodMasterEfxBridge::publishRoomShape carries a room
+from the game thread to the worker, applied only when it changes.
+
+The decay has no artificial cap. AL_EAXREVERB_MIN/MAX_DECAY_TIME is 0.1..20.0 and the
+setter is a plain range check, so a long tail never needed a custom DSP - it needed
+someone to compute the number. It is now Sabine: T60 = 0.161*V/(S*alpha), scaled by
+enclosure squared so an open space does not ring like a cathedral made of air.
+
+Verified against a mock world, which separates the physics from the device blocker:
+
+    stone room   4.24 s     padded room  0.30 s     open-topped  2.11 s (enclosure 0.66)
+
+Same geometry, only the material changes, and the tail follows. Those numbers are in
+tests/environment_raycast_test.cpp along with determinism, ray-count bounds, and the
+requirement that an unavailable world produces NO room rather than a default one.
+
+IMPORTANT, and the reason this may not change anything on your device yet: the raycast
+needs world_.available(), which needs the engine's solid-block signature, which reads
+BlockSolid = 0x0 on 1.26.52. So on device this path is still behind the same dead
+signature as occlusion. What has changed is that the reverb no longer has a hardcoded
+shape waiting for it: if that signature ever resolves, the room follows immediately,
+and if a different world reader is wired in later, the reverb code does not change.
+
+Verification: 27 host tests, all passing.
+
+0.1.7.0 one missing signature no longer disables the whole mod
+---------------------------------------------------------------
+Two compatibility fixes, both taken from upstream SoundPhysics' own configuration.
+
+1. THE HOOKS ARE DECOUPLED.
+
+The world-hook installer gated the frame hook and the world block query together:
+
+    if (!updateAddress || !solidAddress) { ...log...; return false; }
+
+On 1.26.52 BlockSolid does not resolve (0x0). That single condition therefore also
+skipped the frame hook, which meant the player position was never read, which meant the
+FMOD listener was never published, which meant every acoustic path stayed dead -
+occlusion, the room measurement, the per-source renderer, all of it. One signature took
+out the entire mod while the log looked like an ordinary "pattern not found".
+
+Now the two are attached independently. Losing BlockSolid costs occlusion and the room
+measurement and says so, in those words, once. Positions, reverb sends, per-source
+rendering and the listener fallback keep working. This is the failure mode the device has
+been stuck in since 0.1.5.0 and it should never have been possible.
+
+2. UPSTREAM'S MATERIAL TABLES ARE PORTED.
+
+BedrockBlockWorld answered every material question with one boolean: solid -> occlusion
+1.0, reflectivity 0.5. Wool and stone were acoustically identical, water was dry, and a
+fence post silenced a sound behind it.
+
+include/spr/BlockMaterials.hpp now carries upstream's tables verbatim:
+  ReflectivityConfig -> stone 1.5, metal/copper 1.25, glass 0.75, wood/stem 0.4,
+                       gravel/grass 0.3, sand/soul_sand 0.2, snow 0.15,
+                       wool/honey/moss 0.1
+  OcclusionConfig    -> glass 0.1, snow 0.1, wool 1.5, moss 0.75, honey 0.5,
+                       and zero for vines, crops, chains, ladders, scaffolding and the
+                       other non-occluding blocks - upstream is explicit that these must
+                       not silence anything
+  Block ids          -> water 0.25, lava 0.75, jukebox 0.0
+
+occlusion() now routes through that table instead of returning a bare 1.0, so a
+non-occluding block reads as 0 rather than as stone.
+
+What this does NOT yet do, stated plainly: material identity is unavailable, so the
+adapter still reports dry and still uses the default reflectivity. The table is present
+and tested; it starts being used when a material id can be read, with no change to the
+call site. water() deliberately still returns false - guessing "wet" would apply an
+underwater filter to every source in the world, which is worse than being dry.
+
+Verification: 28 host tests, all passing. tests/block_materials_test.cpp asserts the
+ported values, that stone is an order of magnitude more reflective than wool, that
+non-occluding geometry reports zero absorption, and that unknown materials fall back to
+upstream's defaults rather than to zero or to something invented.
+
+0.1.7.1 menu sounds no longer receive reverb or echo
+-----------------------------------------------------
+Device report, repeated across releases: the effects play on menu/UI sounds.
+
+Cause, and it is architectural rather than a bug in any one line: the master-bus DSP is
+attached to getMasterChannelGroup(), so it processes the SUMMED mix. A menu click and a
+mob are the same buffer by the time any of our code sees them. Nothing at that point in
+the graph can identify an individual sound, so nothing there could ever have been
+selective. The per-sound classifier that exists (shouldApplyOpenAlEcho, with the ui /
+menu / button segmentation and the 2D flag) had no runtime caller at all - it was
+telemetry, and it was waiting for a per-source path that has never run.
+
+The fix uses the only signal actually available at the master bus: whether a UI sound was
+played recently. FmodSourceTap already timestamps every menu/UI playSound into
+g_lastUiSoundNs; FmodSourceTap::uiRecentlyPlayed() exposes it, and the render path now
+mutes every auxiliary send while that window is open.
+
+  * Window is 500 ms, not a per-block flag, because a menu interaction is a sequence -
+    hover, click, selection, page turn - and a short window lets the room creep back in
+    between individual UI sounds. Dry audio costs nothing, so erring long is free.
+  * Only the auxiliary sends are muted. AL_DIRECT_FILTER and the dry path are untouched,
+    so menus sound exactly like vanilla; they simply stop having a room applied to them.
+  * It gates ALL EFX, not just Echo: reverb bands 0-3 and the Echo send together. The
+    device asked about Echo specifically, but the same summed-mix reasoning applies to
+    every effect on that bus.
+  * The gated block still renders and still advances the pipeline, so this cannot stall
+    the audio thread or starve the per-source renderer.
+
+Verified by a new menugate mode that measures both halves inside ONE bridge session -
+blocks 10..20 with no UI activity, then UI sounds from block 20 and blocks 22..30
+measured. Two sessions were tried first and produced a false pass: restarting the bridge
+measures silence for harness reasons, so "menu got no wet signal" was trivially true with
+nothing rendering at all. One session, two halves, is the only version of this test that
+means anything.
+
+    with the gate:     world = 0.528 wet    menu = 0.000    gated blocks = 787
+    gate disabled:     world = 0.925 wet    menu = 0.304    gated blocks = 0
+
+The second line is the bug the device reported, reproduced. The first is the fix.
+
+Limitation, stated plainly: this is a temporal gate, not per-sound routing. A UI sound
+that plays in the same window as a world sound takes the world sound's room away with it.
+Per-sound correctness needs the per-source renderer, which needs positions from the world
+query - the same dead signature. This gate is correct for menus, which is where the
+complaint comes from, and it fails safe: in doubt, dry.
+
+Verification: 29 host tests, all passing.
+
+0.1.7.2 the per-source renderer was never given any audio
+------------------------------------------------------------
+Every device session has reported the same line:
+
+    per-source renderer stopped (rendered=0, dropped=0, retired=0)
+
+That was read as "the renderer is waiting for positions". It was not. The renderer was
+never handed a single block, because nothing ever attached a DSP to a channel:
+
+    FmodChannelTap::attach()  -- defined, working, and called by no code anywhere.
+
+The per-source path had a complete renderer, a complete occlusion DSP, a complete tap
+implementation and no wiring between them. rendered=0 did not mean "starved of data";
+it meant "not connected".
+
+Fixed: the playSound detour now calls FmodChannelTap::attach(system, channel) for every
+channel it sees, which is the only place that has both the Channel pointer and the System
+pointer at hand. Menu/2D channels are deliberately skipped - a tap exists so a sound can
+be given its own room, and menu audio must never have one. That skip is the per-sound
+decision the master bus can never make, applied at the layer that CAN make it.
+
+Why this matters more than it looks: attaching a tap needs no world query. Occlusion is
+still blocked on the dead solid-block signature, but the per-source path is not, and it
+was blocked by nothing except a missing call. Positions are still needed before a channel
+can be given acoustics, so this release connects the pipe rather than filling it - but
+"never connected" and "connected, waiting for data" are completely different states, and
+the device log will now distinguish them.
+
+tests/channel_tap_wiring_test.cpp pins the wiring: a channel produces a live tap, a
+duplicate attach returns the same tap instead of adding a second DSP (FMOD reuses Channel
+objects, so a duplicate would double that channel's audio), a different channel gets its
+own tap, detach retires exactly one, and null arguments are refused.
+
+Verification: 30 host tests, all passing.
+
+0.1.8.0 the world-query signature is resolved for 1.26.52.03_RC2
+-------------------------------------------------------------------
+This release is based on the exact libminecraftpe.so supplied for the target device
+(ELF AArch64, build string 1.26.52.03_RC2; SHA-256
+53c4a86a8f3dbd7f0d48e440f8607d63c55100aeb364c80d19afefa8097e233a). Static analysis
+found the existing BlockSolid signature exactly once in the executable PT_LOAD, at
+RVA/file offset 0x0fb93630, and zero times in .rodata. That confirms the pattern was
+right; the earlier BlockSolid=0x0 report came from the executable-segment scanner bug,
+not from a mismatched pattern.
+
+The matched code is a small AArch64 tail-call thunk, not the final implementation:
+
+    ldr x9, [x0]            ; region vtable
+    ldr w3, [x1, #8]        ; position z
+    ldp w8, w2, [x1]        ; position x, y
+    ldr x4, [x9, #0x1b8]    ; virtual slot 55
+    mov w1, w8
+    br  x4
+
+Its input contract is still exactly SolidFn(region, const int32_t position[3]); it
+expands the three coordinates into the virtual call and returns its boolean result.
+The entry also appears in the BlockSource RTTI/vtable family in this binary. The
+signature resolver remains pattern-based and ASLR-safe; 0x0fb93630 is a static RVA for
+analysis, not a hard-coded runtime pointer.
+
+This is static resolution only. The user has not yet tested 0.1.8.0-beta in-game, so
+whether the runtime scanner attaches the hook and whether the query behaves correctly
+on device remain unverified. The device check is the log line
+"world block query attached at 0x…" followed by room/occlusion activity in a world.
+
+Verification: 28/28 host tests passed and the Android arm64-v8a build succeeded; no
+in-game verification is claimed.
+
+0.1.8.1 menu/UI audio remains audible under the EFX gate
+--------------------------------------------------------
+The user tested 0.1.8.0 and reported that the game menu UI was muted. That was a real
+regression; the earlier host test checked only for a dry effect tail and did not assert
+that menu audio itself remained audible.
+
+The master-bus gate now publishes the original FMOD block unchanged while the UI window
+is active, rather than skipping publication and risking an empty/stale output-ring block
+replacing menu audio. Auxiliary EFX sends remain muted during that window, so the menu
+stays dry, not silent. The gate is still temporal and applies to the whole summed master
+mix; precise per-sound routing requires the per-source path.
+
+A new menugate regression feeds steady synthetic UI audio during the gate and checks
+that the output energy stays near the dry signal. Host result: menu gate on produced
+UI energy 256 (dry target about 256); the negative control with the gate disabled
+produced 568, showing the control signal detects the extra EFX energy. All 28 host tests
+passed and the Android arm64-v8a build succeeded. This is not yet retested in-game;
+please confirm that menu sounds are audible again after installing 0.1.8.1-beta.
+
+Scope and limits
+----------------
+* Target is Bedrock 1.26.52 (arm64-v8a). Signature-based hooks fail closed on
+  unknown builds.
+* In-game verification on the target device is performed by the user; this
+  package is not a device-validated 1:1 port of Sound Physics Remastered.

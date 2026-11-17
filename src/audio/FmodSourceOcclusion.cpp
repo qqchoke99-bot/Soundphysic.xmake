@@ -1,0 +1,370 @@
+#include "audio/FmodSourceOcclusion.hpp"
+
+#include <dlfcn.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+
+#include "audio/FmodDspAbi.hpp"
+#include "sprz/Log.hpp"
+
+namespace sprbedrock::audio {
+namespace {
+
+using fmodabi::DspDescription;
+using fmodabi::DspState;
+using Result = fmodabi::Result;
+
+constexpr std::size_t kMaxSources = 32;
+constexpr std::uint32_t kPluginSdkVersion = 110;
+// Ramp time for gain/cutoff transitions. A per-sample step of 0.002 was audible
+// as a slow slide inside a 512-frame block; a fixed time constant is clickless
+// and converges regardless of block size.
+constexpr float kRampSeconds = 0.080f;
+
+using CreateDspFn = Result (*)(void* system, const DspDescription*, void** out);
+using AddDspFn = Result (*)(void* channelControl, int index, void* dsp);
+using RemoveDspFn = Result (*)(void* channelControl, void* dsp);
+using ReleaseDspFn = Result (*)(void* dsp);
+using LockDspFn = Result (*)(void* system);
+using UnlockDspFn = Result (*)(void* system);
+
+// FMOD exports these as C++ members; dlsym needs the mangled names.
+constexpr const char* kCreateDspSym = "_ZN4FMOD6System9createDSPEPK20FMOD_DSP_DESCRIPTIONPPNS_3DSPE";
+constexpr const char* kAddDspSym = "_ZN4FMOD14ChannelControl6addDSPEiPNS_3DSPE";
+constexpr const char* kRemoveDspSym = "_ZN4FMOD14ChannelControl9removeDSPEPNS_3DSPE";
+constexpr const char* kReleaseDspSym = "_ZN4FMOD3DSP7releaseEv";
+constexpr const char* kLockSym = "_ZN4FMOD6System7lockDSPEv";
+constexpr const char* kUnlockSym = "_ZN4FMOD6System9unlockDSPEv";
+
+struct Slot {
+    Slot() = default;
+    Slot(const Slot&) = delete;
+    Slot& operator=(const Slot&) = delete;
+
+    void reset() noexcept {
+        channel = nullptr;
+        dsp = nullptr;
+        sourceX.store(0.0f, std::memory_order_relaxed);
+        sourceY.store(0.0f, std::memory_order_relaxed);
+        sourceZ.store(0.0f, std::memory_order_relaxed);
+        hasPosition.store(false, std::memory_order_release);
+        targetGain.store(1.0f, std::memory_order_release);
+        targetCutoff.store(1.0f, std::memory_order_release);
+        currentGain = 1.0f;
+        currentCutoff = 1.0f;
+        sampleRate = 48000;
+        filterState = 0.0f;
+    }
+
+    void* channel{nullptr};
+    void* dsp{nullptr};
+    std::atomic<float> sourceX{0.0f}, sourceY{0.0f}, sourceZ{0.0f};
+    std::atomic<bool> hasPosition{false};
+    std::atomic<float> targetGain{1.0f};
+    std::atomic<float> targetCutoff{1.0f};
+    float currentGain{1.0f};
+    float currentCutoff{1.0f};
+    int sampleRate{48000};
+    float filterState{0.0f}; // one-pole lowpass memory, mixer thread only
+};
+
+std::mutex g_mutex;
+std::array<Slot, kMaxSources> g_slots{};
+// FMOD calls the plugin's create() once per DSP instance and asks it to fill
+// DspState::pluginData, which is what every later read() receives back. The slot is
+// known at attach time, so it is handed over through this staging pointer.
+Slot* g_pendingSlot = nullptr;
+std::atomic<float> g_listenerX{0.0f}, g_listenerY{0.0f}, g_listenerZ{0.0f};
+std::atomic<std::uint64_t> g_processed{0};
+std::atomic<std::uint64_t> g_evaluated{0};
+std::atomic<float> g_lastGain{1.0f};
+std::atomic<float> g_lastCutoff{1.0f};
+
+void* g_system = nullptr;
+CreateDspFn g_createDsp = nullptr;
+AddDspFn g_addDsp = nullptr;
+RemoveDspFn g_removeDsp = nullptr;
+ReleaseDspFn g_releaseDsp = nullptr;
+LockDspFn g_lockDsp = nullptr;
+UnlockDspFn g_unlockDsp = nullptr;
+
+// DSP read callback: runs on FMOD's mixer thread. No allocation, no locks, no
+// world access, no logging.
+Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
+                    int channels, int* /*outChannels*/) noexcept {
+    if (out == nullptr) return 1;
+    // FMOD normally passes the same buffer for in/out, but the host harness passes
+    // separate ones. Normalise both cases: `out` always starts as a true copy of the
+    // input, so the flat pass-through path below cannot leave stale audio behind.
+    const std::size_t sampleCount = static_cast<std::size_t>(frames) * static_cast<std::size_t>(channels);
+    if (in != nullptr && in != out) std::memcpy(out, in, sampleCount * sizeof(float));
+    const float* src = out;
+    auto* slot = (state != nullptr) ? static_cast<Slot*>(state->pluginData) : nullptr;
+    if (slot == nullptr) return 0; // pass-through
+    // Never trust the pointer arithmetic below without a bounds check.
+    if (slot < g_slots.data() || slot >= g_slots.data() + kMaxSources) return 0;
+    const std::size_t slotIndex = static_cast<std::size_t>(slot - g_slots.data());
+
+    const float targetGain = slot->targetGain.load(std::memory_order_acquire);
+    const float targetCutoff = slot->targetCutoff.load(std::memory_order_acquire);
+    // True pass-through is only valid when the steady state actually is unity gain
+    // with an open filter. Skipping the work merely because current == target left
+    // fully occluded sources playing at full volume.
+    const bool atUnity = std::abs(targetGain - 1.0f) < 1.0e-4f &&
+                         std::abs(targetCutoff - 1.0f) < 1.0e-4f;
+    if (atUnity && std::abs(slot->currentGain - 1.0f) < 1.0e-4f &&
+        std::abs(slot->currentCutoff - 1.0f) < 1.0e-4f) {
+        slot->currentGain = 1.0f;
+        slot->currentCutoff = 1.0f;
+        g_processed.fetch_add(1, std::memory_order_relaxed);
+        return 0; // genuine dry pass-through
+    }
+    // Settled at a value other than unity: apply it directly, no ramp needed.
+    const bool settled = std::abs(targetGain - slot->currentGain) < 1.0e-4f &&
+                         std::abs(targetCutoff - slot->currentCutoff) < 1.0e-4f;
+    if (settled && std::abs(targetCutoff - 1.0f) < 1.0e-4f) {
+        for (std::size_t i = 0; i < sampleCount; ++i) out[i] *= targetGain;
+        slot->currentGain = targetGain;
+        slot->currentCutoff = targetCutoff;
+        g_lastGain.store(targetGain, std::memory_order_relaxed);
+        g_lastCutoff.store(targetCutoff, std::memory_order_relaxed);
+        g_processed.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+
+    const float sr = static_cast<float>(slot->sampleRate > 0 ? slot->sampleRate : 48000);
+    const float blockSeconds = static_cast<float>(frames) / sr;
+    const float rate = (blockSeconds > 0.0f) ? std::min(1.0f, kRampSeconds / blockSeconds) : 1.0f;
+    const float gainStart = slot->currentGain;
+    const float cutoffStart = slot->currentCutoff;
+
+    // One-pole coefficient from the target cutoff; stable for any value in range.
+    const float cutoffHz = std::clamp(targetCutoff, 0.02f, 1.0f) * 20000.0f;
+    const float omega = 2.0f * 3.14159265f * std::min(cutoffHz, sr * 0.45f) / sr;
+    const float a = std::clamp(omega / (1.0f + omega), 0.0f, 1.0f);
+
+    for (unsigned int f = 0; f < frames; ++f) {
+        const float t = static_cast<float>(f) / static_cast<float>(frames);
+        const float gain = gainStart + (targetGain - gainStart) * t * rate;
+        const float cutoff = cutoffStart + (targetCutoff - cutoffStart) * t * rate;
+        // Cutoff blends filtered and dry signal, so a fully open filter is
+        // bit-exact pass-through.
+        const float w = std::clamp(cutoff, 0.0f, 1.0f);
+        for (int c = 0; c < channels && c < 2; ++c) {
+            const std::size_t index = static_cast<std::size_t>(f) * channels + c;
+            const float dry = src[index];
+            slot->filterState += a * (dry - slot->filterState);
+            out[index] = (dry + (slot->filterState - dry) * (1.0f - w)) * gain;
+        }
+        for (int c = 2; c < channels; ++c)
+            out[static_cast<std::size_t>(f) * channels + c] *= gain;
+    }
+
+    slot->currentGain = targetGain;
+    slot->currentCutoff = targetCutoff;
+    g_lastGain.store(targetGain, std::memory_order_relaxed);
+    g_lastCutoff.store(targetCutoff, std::memory_order_relaxed);
+    g_processed.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+}
+
+Result createCallback(DspState* state) noexcept {
+    if (state == nullptr) return 1;
+    // Publish the owning slot so read() can find its per-source state. Leaving this
+    // null made read() pass everything through; publishing garbage crashed.
+    state->pluginData = g_pendingSlot;
+    return 0;
+}
+
+bool resolveFmod() noexcept {
+    void* library = dlopen("libfmod.so", RTLD_NOW | RTLD_NOLOAD);
+    if (library == nullptr) return false;
+    g_createDsp = reinterpret_cast<CreateDspFn>(dlsym(library, kCreateDspSym));
+    g_addDsp = reinterpret_cast<AddDspFn>(dlsym(library, kAddDspSym));
+    g_removeDsp = reinterpret_cast<RemoveDspFn>(dlsym(library, kRemoveDspSym));
+    g_releaseDsp = reinterpret_cast<ReleaseDspFn>(dlsym(library, kReleaseDspSym));
+    g_lockDsp = reinterpret_cast<LockDspFn>(dlsym(library, kLockSym));
+    g_unlockDsp = reinterpret_cast<UnlockDspFn>(dlsym(library, kUnlockSym));
+    dlclose(library); // symbols stay valid while libfmod.so remains loaded
+    return g_createDsp != nullptr && g_addDsp != nullptr;
+}
+
+std::size_t slotFor(void* channel) noexcept {
+    for (std::size_t i = 0; i < kMaxSources; ++i)
+        if (g_slots[i].channel == channel) return i;
+    return kMaxSources;
+}
+
+DspDescription makeDescription() noexcept {
+    DspDescription description{};
+    description.pluginSdkVersion = kPluginSdkVersion;
+    std::strncpy(description.name, "SPRZ Source Occlusion", 31);
+    description.version = 1;
+    description.numInputBuffers = 1;
+    description.numOutputBuffers = 1;
+    description.create = &createCallback;
+    description.read = &readCallback;
+    return description;
+}
+
+} // namespace
+
+bool FmodSourceOcclusion::attach(void* fmodSystem, void* channel) noexcept {
+    if (fmodSystem == nullptr || channel == nullptr) return false;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (slotFor(channel) != kMaxSources) return true;
+    if (g_system != fmodSystem) {
+        g_system = fmodSystem;
+        if (!resolveFmod()) {
+            SPRZ_LOGW("source occlusion: FMOD DSP exports unresolved");
+            return false;
+        }
+    }
+
+    std::size_t index = kMaxSources;
+    for (std::size_t i = 0; i < kMaxSources; ++i) {
+        if (g_slots[i].channel == nullptr) {
+            index = i;
+            break;
+        }
+    }
+    if (index == kMaxSources) {
+        SPRZ_LOGW("source occlusion: all {} source slots are in use", kMaxSources);
+        return false;
+    }
+
+    // FMOD may retain the description pointer for as long as this DSP exists.
+    static const DspDescription description = makeDescription();
+    void* dsp = nullptr;
+    // FMOD requires the DSP graph to be locked around structural changes while the
+    // mixer is running.
+    if (g_lockDsp != nullptr) g_lockDsp(fmodSystem);
+    g_pendingSlot = &g_slots[index];
+    const Result created = g_createDsp(fmodSystem, &description, &dsp);
+    Result added = -1;
+    if (created == 0 && dsp != nullptr) {
+        // Fill the slot *before* addDSP: from that call onward FMOD may run the read
+        // callback on the mixer thread, and a reset() afterwards would race with it
+        // (and would wipe the channel it just matched on).
+        Slot& slot = g_slots[index];
+        slot.reset();
+        slot.channel = channel;
+        slot.dsp = dsp;
+        added = g_addDsp(channel, -1, dsp);
+    }
+    g_pendingSlot = nullptr;
+    if (g_unlockDsp != nullptr) g_unlockDsp(fmodSystem);
+
+    if (created != 0 || added != 0 || dsp == nullptr) {
+        if (dsp != nullptr && g_releaseDsp != nullptr) g_releaseDsp(dsp);
+        SPRZ_LOGW("source occlusion: attach failed (create={}, add={})", created, added);
+        return false;
+    }
+    SPRZ_LOGI("source occlusion: DSP attached to channel");
+    return true;
+}
+
+void FmodSourceOcclusion::detach(void* channel) noexcept {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const std::size_t index = slotFor(channel);
+    if (index == kMaxSources) return;
+    Slot& slot = g_slots[index];
+    if (g_lockDsp != nullptr && g_system != nullptr) g_lockDsp(g_system);
+    if (slot.dsp != nullptr && g_removeDsp != nullptr) g_removeDsp(channel, slot.dsp);
+    if (slot.dsp != nullptr && g_releaseDsp != nullptr) g_releaseDsp(slot.dsp);
+    if (g_unlockDsp != nullptr && g_system != nullptr) g_unlockDsp(g_system);
+    slot.reset();
+}
+
+void FmodSourceOcclusion::stop() noexcept {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (Slot& slot : g_slots) {
+        if (slot.channel == nullptr) continue;
+        if (g_lockDsp != nullptr && g_system != nullptr) g_lockDsp(g_system);
+        if (slot.dsp != nullptr && g_removeDsp != nullptr) g_removeDsp(slot.channel, slot.dsp);
+        if (slot.dsp != nullptr && g_releaseDsp != nullptr) g_releaseDsp(slot.dsp);
+        if (g_unlockDsp != nullptr && g_system != nullptr) g_unlockDsp(g_system);
+        slot.reset();
+    }
+    g_evaluated.store(0, std::memory_order_relaxed);
+    g_lastGain.store(1.0f, std::memory_order_relaxed);
+    g_lastCutoff.store(1.0f, std::memory_order_relaxed);
+}
+
+void FmodSourceOcclusion::setListenerPosition(spr::Vec3 position) noexcept {
+    g_listenerX.store(static_cast<float>(position.x), std::memory_order_relaxed);
+    g_listenerY.store(static_cast<float>(position.y), std::memory_order_relaxed);
+    g_listenerZ.store(static_cast<float>(position.z), std::memory_order_relaxed);
+}
+
+void FmodSourceOcclusion::setSourcePosition(void* channel, spr::Vec3 position) noexcept {
+    const std::size_t index = slotFor(channel);
+    if (index == kMaxSources) return;
+    Slot& slot = g_slots[index];
+    slot.sourceX.store(static_cast<float>(position.x), std::memory_order_relaxed);
+    slot.sourceY.store(static_cast<float>(position.y), std::memory_order_relaxed);
+    slot.sourceZ.store(static_cast<float>(position.z), std::memory_order_relaxed);
+    slot.hasPosition.store(true, std::memory_order_release);
+}
+
+bool FmodSourceOcclusion::adoptChannel(void* fmodSystem, void* channel) noexcept {
+    if (fmodSystem == nullptr || channel == nullptr) return false;
+    return attach(fmodSystem, channel);
+}
+
+void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
+                                 const spr::SoundPhysicsConfig& config) noexcept {
+    if (!config.enabled) return;
+    const spr::Vec3 listener{static_cast<double>(g_listenerX.load(std::memory_order_relaxed)),
+                             static_cast<double>(g_listenerY.load(std::memory_order_relaxed)),
+                             static_cast<double>(g_listenerZ.load(std::memory_order_relaxed))};
+
+    for (Slot& slot : g_slots) {
+        if (slot.channel == nullptr) continue;
+        if (!slot.hasPosition.load(std::memory_order_acquire)) continue;
+
+        spr::SoundInput input;
+        input.listener = listener;
+        input.source = {static_cast<double>(slot.sourceX.load(std::memory_order_relaxed)),
+                        static_cast<double>(slot.sourceY.load(std::memory_order_relaxed)),
+                        static_cast<double>(slot.sourceZ.load(std::memory_order_relaxed))};
+        input.sourceMaxDistance = static_cast<float>(config.maxSoundProcessingDistance);
+        // Full environment evaluation is expensive (32 rays x 4 bounces by default)
+        // and runs on the game thread for every source. Occlusion only needs the
+        // direct-path answer, so it is evaluated with the bounce budget cut to zero.
+        spr::SoundPhysicsConfig occlusionConfig = config;
+        occlusionConfig.environmentEvaluationRayBounces = 0;
+        occlusionConfig.environmentEvaluationRayCount =
+            std::min(config.environmentEvaluationRayCount, config.maxOcclusionRays);
+        occlusionConfig.evaluateAmbientSounds = false;
+        const spr::AcousticResult result =
+            spr::AcousticEvaluator::evaluate(world, occlusionConfig, input);
+        if (!result.evaluated) continue;
+
+        // directGain already carries the occlusionVolume preset (0 = fully
+        // blocked), so no extra floor is applied here.
+        slot.targetGain.store(std::clamp(result.directGain, 0.0f, 1.0f), std::memory_order_release);
+        slot.targetCutoff.store(config.occlusionLowpass
+                                    ? std::clamp(result.directCutoff, 0.02f, 1.0f)
+                                    : 1.0f,
+                                std::memory_order_release);
+        g_evaluated.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+FmodSourceOcclusionStatus FmodSourceOcclusion::status() noexcept {
+    FmodSourceOcclusionStatus out;
+    for (const Slot& slot : g_slots)
+        if (slot.channel != nullptr) ++out.attachedSources;
+    out.processedBlocks = g_processed.load(std::memory_order_relaxed);
+    out.evaluatedSources = g_evaluated.load(std::memory_order_relaxed);
+    out.lastGain = g_lastGain.load(std::memory_order_relaxed);
+    out.lastCutoff = g_lastCutoff.load(std::memory_order_relaxed);
+    return out;
+}
+
+} // namespace sprbedrock::audio

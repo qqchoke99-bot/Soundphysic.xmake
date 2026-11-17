@@ -1,0 +1,91 @@
+#pragma once
+
+#include "spr/SoundPhysicsConfig.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+
+namespace sprbedrock::spr {
+
+struct Vec3 {
+    double x = 0.0, y = 0.0, z = 0.0;
+    Vec3 operator+(Vec3 b) const noexcept { return {x + b.x, y + b.y, z + b.z}; }
+    Vec3 operator-(Vec3 b) const noexcept { return {x - b.x, y - b.y, z - b.z}; }
+    Vec3 operator*(double s) const noexcept { return {x * s, y * s, z * s}; }
+    double dot(Vec3 b) const noexcept { return x * b.x + y * b.y + z * b.z; }
+    double lengthSquared() const noexcept { return dot(*this); }
+    double length() const noexcept;
+    Vec3 normalized() const noexcept;
+};
+
+struct BlockPos { int x = 0, y = 0, z = 0; };
+
+// Bedrock adapter implements these queries from a game-thread-built immutable
+// snapshot. No implementation may call a live game/world object on the audio thread.
+struct RayHit {
+    bool hit = false;
+    Vec3 point{};
+    Vec3 normal{}; // unit axis normal from the collision shape
+    BlockPos block{};
+};
+
+class IBlockWorld {
+public:
+    virtual ~IBlockWorld() = default;
+    virtual RayHit raycast(Vec3 from, Vec3 to, const BlockPos* ignore) const noexcept = 0;
+    virtual float occlusion(BlockPos block) const noexcept = 0;
+    virtual float reflectivity(BlockPos block) const noexcept = 0;
+    virtual bool sturdyFace(BlockPos block, Vec3 outwardNormal) const noexcept = 0;
+    virtual bool water(BlockPos block) const noexcept = 0;
+};
+
+struct SoundInput {
+    Vec3 source{};
+    Vec3 listener{};
+    bool relative = false;
+    bool blockCategory = false;
+    bool ambient = false;
+    bool voiceChat = false;
+    bool listenerUnderwater = false;
+    float directGainScale = 1.0f;
+    float sourceMaxDistance = 64.0f;
+};
+
+struct AcousticResult {
+    bool evaluated = false;
+    bool redirected = false;
+    Vec3 effectiveSource{};
+    double occlusion = 0.0;
+    float directGain = 1.0f;
+    float directCutoff = 1.0f;
+    float airAbsorption = 1.0f;
+    // Distinct OpenAL EFX Echo send, derived only from traced reflections that
+    // have a clear return path to the listener. This is not an EAX reverb band.
+    float echoSendGain = 0.0f;
+    float echoDelay = 0.10f;
+    float echoLrDelay = 0.08f;
+    float echoDamping = 0.65f;
+    float echoFeedback = 0.0f;
+    float echoSpread = -0.35f;
+    float echoEnergy = 0.0f;
+    float echoWetDb = -80.0f;
+    std::array<float, 4> sendGain{};
+    std::array<float, 4> sendCutoff{1.0f, 1.0f, 1.0f, 1.0f};
+    std::array<float, 4> bounceReflectivity{};
+    std::uint32_t occlusionRayCount = 0;
+    std::uint32_t environmentRayCount = 0;
+    std::uint32_t blockHitCount = 0;
+    std::uint32_t sharedAirspaceCount = 0;
+};
+
+// Portable port of upstream SoundPhysics.evaluateEnvironment/calculateOcclusion/
+// runOcclusion/ReflectedAudio. Platform world access and OpenAL calls are separate.
+class AcousticEvaluator final {
+public:
+    static AcousticResult evaluate(const IBlockWorld& world,
+                                   const SoundPhysicsConfig& config,
+                                   const SoundInput& input) noexcept;
+};
+
+} // namespace sprbedrock::spr
