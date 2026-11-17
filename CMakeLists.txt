@@ -72,8 +72,10 @@ if(SPRZ_BUILD_ANDROID_MOD)
     # 'pl/Logger.hpp' file not found. A source zip has to build on its own.
     target_include_directories(SPRZ PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/preloader/include)
+    target_compile_options(SPRZ PRIVATE -ffunction-sections -fdata-sections)
     target_link_options(SPRZ PRIVATE
         -Wl,--no-undefined
+        -Wl,--gc-sections
         -Wl,-z,max-page-size=16384
         -Wl,--exclude-libs,ALL)
     target_link_libraries(SPRZ PRIVATE
@@ -92,6 +94,9 @@ if(SPRZ_BUILD_ANDROID_MOD)
     endif()
     set_target_properties(SPRZ PROPERTIES
         OUTPUT_NAME SPRZ
+        C_VISIBILITY_PRESET hidden
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
         BUILD_WITH_INSTALL_RPATH TRUE
         INSTALL_RPATH "")
     # The NDK Release build keeps -g; the mod is shipped stripped.

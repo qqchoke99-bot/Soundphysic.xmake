@@ -133,6 +133,16 @@ jobs:
           print(f"::notice title=AndroidArtifacts::{msg}")
           PY
 
+      - name: Run host 37-test CTest suite
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-host -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DSPRZ_BUILD_ANDROID_MOD=OFF \
+            -DSPRZ_BUILD_TESTS=ON
+          cmake --build build-host --parallel
+          ctest --test-dir build-host -j4 --output-on-failure
+
       - name: Upload Android build & source artifacts
         uses: actions/upload-artifact@v4
         with:
