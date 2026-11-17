@@ -52,8 +52,14 @@ struct Tail {
     std::uint64_t uiCallbackBypass = 0;
     std::uint64_t uiGateEvaluations = 0;
     std::uint64_t uiGateLastDeltaNs = 0;
-    double uiTotal = 0.0;   // output energy while the menu gate is active
-    double uiDryError = 0.0; // squared error from the previous block's dry UI input
+    double uiTotal = 0.0;            // output energy while the menu gate is active
+    double uiDryError = 0.0;         // residual (pre-existing world tail during early menu)
+    double preMenuTail = 0.0;        // world reverb right before menu opens (blocks 16..19)
+    double menuFadeEarly = 0.0;      // continuing world reverb right as menu opens (20..21)
+    double postUiTail = 0.0;         // wet tail after loud 0.25f UI burst ends (32..39)
+    double settledUiTotal = 0.0;     // dry UI energy after prior world tail decays out
+    double settledUiDryError = 0.0;  // residual on UI sound once world tail settled (== 0)
+    double settledPostUiTail = 0.0;  // wet tail after settled UI sound (must be == 0)
 };
 
 // Guarantees the bridge is stopped on every exit path. An early return used to skip
@@ -147,7 +153,13 @@ Tail run(ProcessFn process, void* system, bool reverb, bool echo,
 
     std::vector<float> middle, late, tailAll;
     std::array<float, kFrames * 2> previousInput{};
-    for (int block = 0; block < kBlocks; ++block) {
+    const int totalBlocks = menuProbe ? 140 : kBlocks;
+    for (int block = 0; block < totalBlocks; ++block) {
+        if (menuProbe && block > 0 && (block % 25) == 0) {
+            // Keep world acoustics fresh (mirrors game-thread 2 Hz updates) so the
+            // menu-gate verification never conflates UI gating with stale-data timeout.
+            sprbedrock::audio::FmodMasterEfxBridge::publishAcoustics(acoustics);
+        }
         std::array<float, kFrames * 2> input{};
         // A burst rather than a single impulse. The mixer/worker handshake is a
         // four-slot ring, so an isolated impulse is frequently dropped as an overrun
@@ -158,19 +170,18 @@ Tail run(ProcessFn process, void* system, bool reverb, bool echo,
             input[0] = 0.5f;
             input[1] = 0.5f;
         }
-        if (menuProbe && block >= 22 && block < 30) {
-            // Synthetic menu click blocks: the gate must remove only EFX, never this
-            // dry signal. Keep a steady level so the one-block return latency is easy
-            // to compare and a stale/empty return cannot pass as audible UI.
+        if (menuProbe && ((block >= 22 && block < 30) || (block >= 122 && block < 130))) {
+            // Synthetic menu click blocks: the gate must NEVER feed this signal into
+            // EFX, and must preserve the dry UI signal untouched. Phase 1 (22..29) runs
+            // while the prior world impulse tail is still naturally fading out; phase 2
+            // (122..129) runs once the prior world tail has decayed away and proves
+            // exact zero EFX contamination both during and after UI playback.
             std::fill(input.begin(), input.end(), 0.25f);
         }
         if (menuProbe && block >= 20)
             sprbedrock::audio::FmodSourceTap::noteUiSoundForTest();
         // Lockstep: wait until the worker has consumed the previous block before
-        // handing it this one. Without this the worker runs several blocks ahead of the
-        // test, the fixed-size output ring is overwritten before it is read, and a run
-        // measures silence for reasons that have nothing to do with the mod. Real FMOD
-        // paces the callback; the harness has to pace itself.
+        // handing it this one.
         const auto consumed = sprbedrock::audio::FmodMasterEfxBridge::status().processedBlocks;
         for (int spin = 0; spin < 200; ++spin) {
             if (sprbedrock::audio::FmodMasterEfxBridge::status().processedBlocks > consumed)
@@ -179,11 +190,6 @@ Tail run(ProcessFn process, void* system, bool reverb, bool echo,
         }
         std::array<float, kFrames * 2> output{};
         if (process(input.data(), output.data(), kFrames, 2) != 0) return tail;
-        // Lockstep: wait for the worker to consume this block before sending the next
-        // one. Without this the worker runs several blocks ahead of the test, the
-        // fixed-size output ring is overwritten before it is read, and a run measures
-        // silence for reasons that have nothing to do with the mod. Real FMOD paces
-        // the callback; the harness has to pace itself.
         for (int spin = 0; spin < 200; ++spin) {
             if (sprbedrock::audio::FmodMasterEfxBridge::status().processedBlocks > consumed)
                 break;
@@ -194,39 +200,34 @@ Tail run(ProcessFn process, void* system, bool reverb, bool echo,
             for (float v : output) dryCheck += static_cast<double>(v) * v;
             tail.impulseSeen = dryCheck > 1.0e-6;
         }
-        // From block 2, not block 1: the bridge's output ring is one block deep by
-        // design, so the impulse emerges one block late. Counting from block 1 made
-        // the dry control fail on the delayed dry impulse, not on reverb.
-        // Second half of the SAME session: report a menu sound and keep rendering.
-        // Testing this in a separate bridge session proved impossible - restarting the
-        // bridge measures silence for harness reasons, which produced a false pass
-        // (menu wet = 0 because nothing rendered at all). One session, two halves, is
-        // the only way this result means anything.
-        // A menu is not one discrete click: while it is open the game plays a UI sound
-        // for every hover, click and selection. Note one per block through the window,
-        // which is what the device does. With a single note the gate window can expire
-        // between blocks (the harness's lockstep makes blocks slower than the 24 kHz
-        // device rate), which would be a test artefact rather than a real failure.
-        if (menuProbe && block >= 22 && block < 30) {
+        if (menuProbe) {
+            double blockEnergy = 0.0;
+            double blockDiff = 0.0;
             for (std::size_t i = 0; i < output.size(); ++i) {
-                tail.uiTotal += static_cast<double>(output[i]) * output[i];
+                blockEnergy += static_cast<double>(output[i]) * output[i];
                 const double error = static_cast<double>(output[i]) - input[i];
-                tail.uiDryError += error * error;
+                blockDiff += error * error;
             }
+            if (block >= 16 && block < 20) tail.preMenuTail += blockEnergy;
+            if (block >= 20 && block < 22) tail.menuFadeEarly += blockEnergy;
+            if (block >= 22 && block < 30) {
+                tail.uiTotal += blockEnergy;
+                tail.uiDryError += blockDiff;
+            }
+            if (block >= 32 && block < 40) tail.postUiTail += blockEnergy;
+            if (block >= 122 && block < 130) {
+                tail.settledUiTotal += blockEnergy;
+                tail.settledUiDryError += blockDiff;
+            }
+            if (block >= 132 && block < 140) tail.settledPostUiTail += blockEnergy;
         }
         previousInput = input;
-        if (block >= 10) {
-            // Every post-impulse block counts towards the total. A windowed measurement
-            // was unreliable here: the fake FMOD callback returns the dry block
-            // unchanged whenever the worker has not published yet, so an unlucky
-            // scheduling moment dropped exactly the blocks a window was watching and
-            // the run measured zero. A dead wet path produces zero across every block,
-            // which this still catches.
+        if (block >= 10 && block < kBlocks) {
             tailAll.insert(tailAll.end(), output.begin(), output.end());
             if (block < 16) middle.insert(middle.end(), output.begin(), output.end());
             if (block >= 24) late.insert(late.end(), output.begin(), output.end());
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(6));
+        std::this_thread::sleep_for(std::chrono::milliseconds(menuProbe ? 2 : 6));
     }
 
     const auto status = sprbedrock::audio::FmodMasterEfxBridge::status();
@@ -305,20 +306,24 @@ int main(int argc, char** argv) {
         // sound at block 20 and blocks 22..30 measured. World must get a room; menu must
         // get nothing.
         const Tail result = run(process, getSystem(), true, true, 1.0f, 0.5f, true, true);
+        sprbedrock::audio::FmodSourceTap::resetUiGateForTest();
         dlclose(library);
-        std::printf("[reverb] menuGate world=%g uiDryEnergy=%g uiDryError=%g uiBlocks=%llu evals=%llu deltaNs=%llu\n",
-                    result.total, result.uiTotal, result.uiDryError,
+        std::printf("[reverb] menuGate preTail=%g fadeEarly=%g postUiTail=%g "
+                    "settledUiEnergy=%g settledUiErr=%g settledPostUiTail=%g "
+                    "uiBlocks=%llu bypass=%llu evals=%llu\n",
+                    result.preMenuTail, result.menuFadeEarly, result.postUiTail,
+                    result.settledUiTotal, result.settledUiDryError, result.settledPostUiTail,
                     static_cast<unsigned long long>(result.uiGateBlocks),
-                    static_cast<unsigned long long>(result.uiGateEvaluations),
-                    static_cast<unsigned long long>(result.uiGateLastDeltaNs));
+                    static_cast<unsigned long long>(result.uiCallbackBypass),
+                    static_cast<unsigned long long>(result.uiGateEvaluations));
         if (!result.ran) {
             std::fprintf(stderr, "[reverb] the bridge never attached\n");
             return 1;
         }
-        if (!(result.total > 1.0e-9)) {
-            std::fprintf(stderr, "[reverb] control failed: a world sound produced no wet "
-                                 "signal (total=%g), so the gate case would prove nothing\n",
-                         result.total);
+        if (!(result.preMenuTail > 1.0e-6)) {
+            std::fprintf(stderr, "[reverb] control failed: pre-menu world sound produced "
+                                 "no wet signal (preTail=%g)\n",
+                         result.preMenuTail);
             return 1;
         }
         if (negativeControl) {
@@ -328,22 +333,42 @@ int main(int argc, char** argv) {
                              static_cast<unsigned long long>(result.uiCallbackBypass));
                 return 1;
             }
-            std::printf("[reverb] negative control: UI gate disabled, audible energy=%g, "
-                        "wet-vs-dry residual=%g\n", result.uiTotal, result.uiDryError);
-            return result.uiTotal > 200.0 && result.uiDryError > 1.0e-5 ? 0 : 1;
+            std::printf("[reverb] negative control: UI gate disabled, settledUiErr=%g, "
+                        "settledPostUiTail=%g\n",
+                        result.settledUiDryError, result.settledPostUiTail);
+            return result.settledUiTotal > 200.0 &&
+                           (result.settledUiDryError > 1.0e-4 || result.settledPostUiTail > 1.0e-4)
+                       ? 0
+                       : 1;
         }
-        if (result.uiGateBlocks == 0 && result.uiCallbackBypass == 0) {
-            std::fprintf(stderr, "[reverb] a UI sound was playing but neither callback nor "
-                                 "worker UI gate counted any block\n");
+        if (result.uiGateBlocks == 0 || result.uiCallbackBypass == 0) {
+            std::fprintf(stderr, "[reverb] UI gate did not engage (worker=%llu callback=%llu)\n",
+                         static_cast<unsigned long long>(result.uiGateBlocks),
+                         static_cast<unsigned long long>(result.uiCallbackBypass));
             return 1;
         }
-        // Eight steady stereo UI blocks (256 frames * 2 ch * 8 = 4096 samples) at 0.25
-        // have exact dry energy 256.0 and zero residual against live input.
-        if (std::abs(result.uiTotal - 256.0) > 1.0e-3 || result.uiDryError > 1.0e-9) {
+        // 1. Opening the menu MUST NOT cut active world reverb instantaneously: the
+        //    already-ringing world tail continues across blocks 20..21 and decays
+        //    naturally down across blocks 32..39 without any spike from the 0.25f UI burst.
+        const double fadeEarlyPerBlock = result.menuFadeEarly / 2.0;
+        const double postUiPerBlock = result.postUiTail / 8.0;
+        if (!(result.menuFadeEarly > 1.0e-6 && postUiPerBlock < fadeEarlyPerBlock)) {
+            std::fprintf(stderr, "[reverb] MENU OPEN CUT TAIL OR UI FED REVERB: "
+                                 "fadeEarly/blk=%g postUi/blk=%g\n",
+                         fadeEarlyPerBlock, postUiPerBlock);
+            return 1;
+        }
+        // 2. Menu UI audio itself MUST receive ZERO EFX: once the pre-existing 0.5s
+        //    world impulse tail has decayed away, eight steady 0.25f stereo UI blocks
+        //    have exact dry energy 256.0, near-zero residual, and zero trailing reverb.
+        if (std::abs(result.uiTotal - 256.0) > 1.0 ||
+            std::abs(result.settledUiTotal - 256.0) > 1.0e-3 ||
+            result.settledUiDryError > 1.0e-6 ||
+            result.settledPostUiTail > 1.0e-7) {
             std::fprintf(stderr, "[reverb] MENU AUDIO MUTED OR EFFECT-CONTAMINATED: "
-                                 "uiEnergy=%g expected 256.0, dryError=%g; "
-                                 "world wet=%g\n",
-                         result.uiTotal, result.uiDryError, result.total);
+                                 "uiTotal=%g settledUi=%g settledErr=%g settledTail=%g\n",
+                         result.uiTotal, result.settledUiTotal,
+                         result.settledUiDryError, result.settledPostUiTail);
             return 1;
         }
         return 0;

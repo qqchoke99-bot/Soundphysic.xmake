@@ -673,7 +673,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                 audio::FmodSourceOcclusion::stop();
             }
         } else {
-            void* channel = audio::FmodSourceTap::latestChannel();
+            void* channel = audio::FmodSourceTap::consumePendingChannel();
             if (fmodSystem != nullptr) {
                 audio::FmodSourceOcclusion::setListenerPosition(position);
                 if (channel != nullptr &&
@@ -766,8 +766,8 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                 shownEcho = snap.acoustics.echoSendGain;
                 SPZR_LOGI(
                     "SPZR room: kind={} auth(in={},rev={},echo={}) "
-                    "horiz(w={}/8,cliff={}/8,pairs={},span={:.1f}m,corr={:.1f}m,rim={}/8) "
-                    "vert(ceil={}/9,unres={},h={:.1f}m,floor={:.1f}m) "
+                    "horiz(w={}/{},cliff={}/{},pairs={},span={:.1f}m,corr={:.1f}m,rim={}/{}) "
+                    "vert(ceil={}/{},unres={},h={:.1f}m,floor={}/{},fd={:.1f}m) "
                     "base(enc={:.2f},dist={:.1f}m) "
                     "spp(vis={}/{},e={:.2f},l={:.2f},t60={:.2f}s) "
                     "shape(t60={:.2f}s,dens={:.3f},hf={:.2f}) "
@@ -776,13 +776,20 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                     spr::spaceKindName(dir.spaceKind),
                     snap.inputAuthorized, snap.reverbAuthorized, snap.echoAuthorized,
                     static_cast<unsigned>(dir.wallHits),
+                    static_cast<unsigned>(spr::DirectionalRoomAnalysis::kHorizontalRays),
                     static_cast<unsigned>(dir.cliffHits),
+                    static_cast<unsigned>(spr::DirectionalRoomAnalysis::kHorizontalRays),
                     static_cast<unsigned>(dir.opposingWallPairs),
                     dir.minLateralSpan, dir.corridorLength,
                     static_cast<unsigned>(dir.horizonHits),
+                    static_cast<unsigned>(spr::DirectionalRoomAnalysis::kHorizonRays),
                     static_cast<unsigned>(dir.ceilingHits),
+                    static_cast<unsigned>(spr::DirectionalRoomAnalysis::kCeilingRays),
                     static_cast<unsigned>(dir.ceilingUnresolved),
-                    dir.meanCeilingHeight, dir.floorDistance,
+                    dir.meanCeilingHeight,
+                    static_cast<unsigned>(dir.floorHits),
+                    static_cast<unsigned>(spr::DirectionalRoomAnalysis::kFloorRays),
+                    dir.floorDistance,
                     snap.base.probe.enclosure, snap.base.meanHitDistance,
                     spp.visibleReturns, spp.hits,
                     spp.earlyVisibility, spp.lateVisibility, spp.decaySeconds,

@@ -54,6 +54,7 @@ struct Block {
     std::array<float, kMaxBlockFrames * kChannels> samples{};
     int frames{0};
     std::uint64_t sequence{0};
+    bool uiSilentInput{false};
 };
 
 // Single-producer / single-consumer lock-free ring. Producer never blocks.
@@ -188,13 +189,29 @@ bool validateAcoustics(const spr::AcousticResult& a, float& maxReverbSend) noexc
     return true;
 }
 
-void publishSilentWetBlock(int frames, std::uint64_t sequence) noexcept {
-    Block* out = g_outRing.producerSlot();
-    if (out == nullptr) return;
-    out->frames = frames;
-    out->sequence = sequence;
-    std::fill_n(out->samples.begin(), static_cast<std::size_t>(frames) * kChannels, 0.0f);
-    g_outRing.publish();
+// True when master-bus INPUT into OpenAL EFX must be muted so menu/UI audio stays
+// 100% dry while any already-ringing world reverb/echo tail in OpenAL decays naturally.
+bool isMenuInputGated(std::uint64_t nowNs, std::uint64_t& outDeltaNs) noexcept {
+    const std::uint64_t window = g_uiGateWindowNs.load(std::memory_order_relaxed);
+    const std::uint64_t lastUi = FmodSourceTap::lastUiSoundNs();
+    const std::uint64_t delta = (lastUi != 0 && nowNs >= lastUi) ? (nowNs - lastUi) : 0;
+    outDeltaNs = delta;
+    if (window == 0 || lastUi == 0 || nowNs < lastUi) return false;
+    const std::uint64_t lastWorld = FmodSourceTap::lastWorld3DSoundNs();
+    if (lastWorld > 0) {
+        if (lastWorld >= lastUi) {
+            // A 3D world sound started after the last UI click (gameplay resumed or
+            // active world next to inventory): keep input closed just long enough for
+            // the dry UI click transient to finish, then reopen smoothly.
+            constexpr std::uint64_t kPostResumeClickNs = 220'000'000ULL;
+            return delta <= std::min(window, kPostResumeClickNs);
+        }
+        // Inside pause/settings/menu screen (zero 3D world sounds since UI interaction):
+        // hold EFX input closed across the menu session while prior cave reverb decays.
+        constexpr std::uint64_t kMenuSessionHoldNs = 60'000'000'000ULL;
+        return delta <= std::max(window, kMenuSessionHoldNs);
+    }
+    return delta <= window;
 }
 
 void workerLoop() noexcept {
@@ -305,6 +322,12 @@ void workerLoop() noexcept {
     std::vector<short> pcm(static_cast<std::size_t>(kMaxBlockFrames) * kChannels, 0);
     std::array<float, 4> smoothedReverbSend{};
     float smoothedEchoSend = 0.0f;
+    float prevMixGain = 0.0f;
+    float dryRmsEnv = 0.0f;
+    float wetRmsEnv = 0.0f;
+    float autoLevelGain = 1.0f;
+    float menuHoldSeconds = 0.0f;
+    float menuTailGain = 1.0f;
     spzr::audio::AcousticPermission permission;
     bool pendingShapeDeferred = false;
     float deferredDecay = 0.0f;
@@ -324,6 +347,21 @@ void workerLoop() noexcept {
             continue;
         }
 
+        // Evaluate UI/menu input gate BEFORE stepping AcousticPermission or routing
+        // sends: menu/UI audio never enters Reverb or Echo, while any already-ringing
+        // world reverb tail from before opening the menu decays out naturally instead
+        // of being hard-cut mid-tail.
+        const std::uint64_t nowNs = FmodSourceTap::nowMonotonicNs();
+        std::uint64_t uiDeltaNs = 0;
+        const bool uiRecent = isMenuInputGated(nowNs, uiDeltaNs);
+        const bool uiGated = uiRecent || in->uiSilentInput;
+        g_uiGateLastDeltaNs.store(uiDeltaNs, std::memory_order_relaxed);
+        g_uiGateEvaluations.fetch_add(1, std::memory_order_relaxed);
+        g_uiGateActive.store(uiGated, std::memory_order_relaxed);
+        if (uiGated) {
+            g_uiGateBlocks.fetch_add(1, std::memory_order_relaxed);
+        }
+
         const auto now = std::chrono::steady_clock::now();
         spr::AcousticResult acoustics{};
         bool fresh = false;
@@ -340,16 +378,16 @@ void workerLoop() noexcept {
         const bool reverbOn = g_reverb.load(std::memory_order_relaxed);
         const bool echoOn = g_echo.load(std::memory_order_relaxed);
         const float rawWet = g_wet.load(std::memory_order_relaxed);
-        const float baseWet = std::isfinite(rawWet) ? std::clamp(rawWet, 0.0f, 0.90f) : 0.0f;
-        // Avoid quadratic wet attenuation (RoomAcousticController already shapes sendGain
-        // from reverbAuthority); preserve full spatial presence across rooms and caves.
+        const float baseWet = std::isfinite(rawWet) ? std::clamp(rawWet, 0.0f, 0.85f) : 0.0f;
+        // Balanced wet scaling: audible, natural spatial bloom across houses and caves
+        // without pushing overall game audio volume up inside large resonant caverns.
         const float reverbMix =
-            baseWet > 1.0e-5f ? std::clamp(0.45f + 0.55f * baseWet, 0.0f, 1.0f) : 0.0f;
+            baseWet > 1.0e-5f ? std::clamp(0.38f + 0.50f * baseWet, 0.0f, 0.88f) : 0.0f;
 
         const bool reverbAllowed =
-            valid && reverbOn && baseWet > 1.0e-5f && reverbEnergy > 1.0e-5f;
+            !uiGated && valid && reverbOn && baseWet > 1.0e-5f && reverbEnergy > 1.0e-5f;
         const bool echoAllowed =
-            valid && echoOn && acoustics.echoSendGain > 1.0e-5f;
+            !uiGated && valid && echoOn && acoustics.echoSendGain > 1.0e-5f;
         const bool allowed = reverbAllowed || echoAllowed;
 
         const float dt = rate > 0 ? static_cast<float>(frames) / static_cast<float>(rate) : 0.01f;
@@ -372,36 +410,9 @@ void workerLoop() noexcept {
             queued.erase(queued.begin());
         }
 
-        // Evaluate UI/menu gate before routing any sends so UI clicks never excite
-        // reverb or echo, regardless of surrounding world acoustics.
-        const std::uint64_t window = g_uiGateWindowNs.load(std::memory_order_relaxed);
-        const std::uint64_t lastUi = FmodSourceTap::lastUiSoundNs();
-        const std::uint64_t nowNs = FmodSourceTap::nowMonotonicNs();
-        g_uiGateLastDeltaNs.store(lastUi != 0 && nowNs >= lastUi ? nowNs - lastUi : 0,
-                                  std::memory_order_relaxed);
-        g_uiGateEvaluations.fetch_add(1, std::memory_order_relaxed);
-        const bool uiRecent = lastUi != 0 && nowNs >= lastUi && (nowNs - lastUi) <= window;
-        g_uiGateActive.store(uiRecent, std::memory_order_relaxed);
-
-        if (uiRecent) {
-            efx.applySilentSends(source);
-            alSourcei(source, AL_DIRECT_FILTER, static_cast<ALint>(muteDirect));
-            g_uiGateBlocks.fetch_add(1, std::memory_order_relaxed);
-            g_lastReverbSend.store(0.0f, std::memory_order_relaxed);
-            g_lastEchoSend.store(0.0f, std::memory_order_relaxed);
-            if (PushSourceRenderer::running())
-                PushSourceRenderer::pumpGated(rendered.data(), frames, false, false, false, 0.0f);
-            std::fill_n(rendered.begin(), static_cast<std::size_t>(frames) * kChannels, 0.0f);
-            renderSamples(efx.device(), rendered.data(), frames);
-            publishSilentWetBlock(frames, in->sequence);
-            g_inRing.release();
-            g_processed.fetch_add(1, std::memory_order_relaxed);
-            continue;
-        }
-
         // Capture any newly published room shape; commit to OpenAL slots only while
-        // reverb input is actively permitted so decaying tails after exit are never
-        // reshaped or truncated.
+        // reverb input is actively permitted so decaying tails (including when opening
+        // the pause menu or walking outdoors) are never reshaped or truncated.
         if (g_roomShapePending.exchange(false, std::memory_order_acq_rel)) {
             deferredDecay = g_roomDecay.load(std::memory_order_relaxed);
             deferredDensity = g_roomDensity.load(std::memory_order_relaxed);
@@ -505,38 +516,115 @@ void workerLoop() noexcept {
             smoothedEchoSend = 0.0f;
             g_lastReverbSend.store(0.0f, std::memory_order_relaxed);
             g_lastEchoSend.store(0.0f, std::memory_order_relaxed);
-            g_failClosedBlocks.fetch_add(1, std::memory_order_relaxed);
+            if (!uiGated) {
+                g_failClosedBlocks.fetch_add(1, std::memory_order_relaxed);
+            }
         }
 
         // Pump per-source channels BEFORE rendering so permitted channel sends feed
         // this block's EFX render and gated channels are drained silently.
         if (PushSourceRenderer::running()) {
             PushSourceRenderer::pumpGated(rendered.data(), frames, allowed,
-                                          reverbOn && baseWet > 1.0e-5f, echoOn,
-                                          reverbOn ? baseWet : 0.0f);
+                                          reverbAllowed, echoAllowed,
+                                          reverbAllowed ? baseWet : 0.0f);
         }
 
         // Advance the loopback mixer every block so accumulated tails drain cleanly,
         // buffer queues flush, and re-entry never replays stale effect memory.
-        std::fill_n(rendered.begin(), static_cast<std::size_t>(frames) * kChannels, 0.0f);
+        const std::size_t count = static_cast<std::size_t>(frames) * kChannels;
+        std::fill_n(rendered.begin(), count, 0.0f);
         renderSamples(efx.device(), rendered.data(), frames);
+
+        // Smooth distortion-free RMS level guard for sustained loud audio in large
+        // caves: transparent (gain = 1.0) on normal footsteps and decaying tails, while
+        // preventing multi-second FDN accumulation from boosting overall game volume
+        // when dense action/waterfalls/mining feed all 4 reverb bands continuously.
+        double drySq = 0.0;
+        double wetSq = 0.0;
+        if (allowed) {
+            for (std::size_t i = 0; i < count; ++i) {
+                const float d = std::isfinite(in->samples[i]) ? in->samples[i] : 0.0f;
+                drySq += static_cast<double>(d) * d;
+            }
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            const float w = std::isfinite(rendered[i]) ? rendered[i] : 0.0f;
+            wetSq += static_cast<double>(w) * w;
+        }
+        const float blockDryRms =
+            count > 0 ? static_cast<float>(std::sqrt(drySq / static_cast<double>(count))) : 0.0f;
+        const float blockWetRms =
+            count > 0 ? static_cast<float>(std::sqrt(wetSq / static_cast<double>(count))) : 0.0f;
+        const float dryTau = blockDryRms > dryRmsEnv ? 0.045f : 0.42f;
+        const float wetTau = blockWetRms > wetRmsEnv ? 0.025f : 0.20f;
+        dryRmsEnv += (blockDryRms - dryRmsEnv) * std::clamp(1.0f - std::exp(-dt / dryTau), 0.0f, 1.0f);
+        wetRmsEnv += (blockWetRms - wetRmsEnv) * std::clamp(1.0f - std::exp(-dt / wetTau), 0.0f, 1.0f);
+        // Keep wet steady-state RMS <= ~0.46 * dry RMS (~ -6.7 dB below dry -> total
+        // dry+wet loudness rise <= ~+0.9..+1.3 dB even inside huge resonant caverns),
+        // while letting quiet single-footstep tails (<= 0.052 RMS = -25.7 dBFS) decay
+        // at full unity gain with zero pumping or harmonic coloration.
+        const float maxWetRms = std::clamp(0.46f * dryRmsEnv, 0.052f, 0.16f);
+        const float targetAutoGain = (wetRmsEnv > maxWetRms && wetRmsEnv > 1.0e-5f)
+            ? std::clamp(maxWetRms / wetRmsEnv, 0.12f, 1.0f)
+            : 1.0f;
+        const float gainTau = targetAutoGain < autoLevelGain ? 0.020f : 0.24f;
+        autoLevelGain += (targetAutoGain - autoLevelGain) *
+                         std::clamp(1.0f - std::exp(-dt / gainTau), 0.0f, 1.0f);
+
+        // Smooth natural tail fade when opening the game/pause menu: let pre-menu room
+        // reverb ring completely unattenuated for the first 0.25 s (so quick inventory
+        // clicks never dip cave ambience and menu open never cuts abruptly), then glide
+        // smoothly via a raised-cosine curve to exact 0.0 by 1.65 s so even ultra-long
+        // cathedral caves melt away naturally behind the pause screen. Menu sounds
+        // themselves are zero-gated at input from sample 0 and never enter EFX.
+        if (uiGated) {
+            menuHoldSeconds = std::min(menuHoldSeconds + dt, 10.0f);
+            constexpr float kMenuNaturalHold = 0.25f;
+            constexpr float kMenuCosineFade = 1.40f;
+            if (menuHoldSeconds <= kMenuNaturalHold) {
+                menuTailGain = 1.0f;
+            } else if (menuHoldSeconds >= kMenuNaturalHold + kMenuCosineFade) {
+                menuTailGain = 0.0f;
+            } else {
+                const float u = (menuHoldSeconds - kMenuNaturalHold) / kMenuCosineFade;
+                menuTailGain = 0.5f * (1.0f + std::cos(3.14159265f * u));
+            }
+        } else {
+            menuHoldSeconds = 0.0f;
+            const float recover = std::clamp(dt / 0.055f, 0.0f, 1.0f);
+            menuTailGain = std::min(1.0f, menuTailGain + recover);
+        }
+
+        const float curMixGain =
+            std::clamp(outputPerm * autoLevelGain * menuTailGain, 0.0f, 1.0f);
 
         Block* out = g_outRing.producerSlot();
         if (out != nullptr) {
             out->frames = frames;
             out->sequence = in->sequence;
-            const std::size_t count = static_cast<std::size_t>(frames) * kChannels;
-            if (outputPerm <= 0.0f) {
+            out->uiSilentInput = false;
+            if (curMixGain <= 0.0f && prevMixGain <= 0.0f) {
                 std::fill_n(out->samples.begin(), count, 0.0f);
             } else {
-                for (std::size_t i = 0; i < count; ++i) {
-                    const float sample = rendered[i];
-                    out->samples[i] =
-                        std::isfinite(sample) ? softLimit(sample * outputPerm, 0.48f, 0.75f) : 0.0f;
+                // Sample-accurate linear gain ramp across the block prevents any step or
+                // zipper noise during menu-open fades, room exits, or level guarding.
+                const float invFrames = frames > 1 ? 1.0f / static_cast<float>(frames) : 1.0f;
+                const float deltaGain = (curMixGain - prevMixGain) * invFrames;
+                float g = prevMixGain;
+                for (int f = 0; f < frames; ++f) {
+                    g += deltaGain;
+                    const float gain = std::clamp(g, 0.0f, 1.0f);
+                    const std::size_t base = static_cast<std::size_t>(f) * kChannels;
+                    for (int ch = 0; ch < kChannels; ++ch) {
+                        const float sample = rendered[base + static_cast<std::size_t>(ch)];
+                        out->samples[base + static_cast<std::size_t>(ch)] =
+                            std::isfinite(sample) ? softLimit(sample * gain, 0.24f, 0.36f) : 0.0f;
+                    }
                 }
             }
             g_outRing.publish();
         }
+        prevMixGain = curMixGain;
 
         g_inRing.release();
         g_processed.fetch_add(1, std::memory_order_relaxed);
@@ -581,21 +669,18 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
     if (channels != kChannels || frames == 0 || frames > kMaxBlockFrames ||
         g_dryOnly.load(std::memory_order_acquire)) return 0;
 
-    // UI sound bypass: flush pending wet blocks and preserve dry menu audio verbatim.
-    const std::uint64_t lastUi = FmodSourceTap::lastUiSoundNs();
-    const std::uint64_t nowNs = FmodSourceTap::nowMonotonicNs();
-    const std::uint64_t uiWindow = g_uiGateWindowNs.load(std::memory_order_relaxed);
-    if (lastUi != 0 && nowNs >= lastUi && nowNs - lastUi <= uiWindow) {
-        Block* stale = g_outRing.consumerSlot();
-        while (stale != nullptr) {
-            g_outRing.release();
-            stale = g_outRing.consumerSlot();
-        }
+    // UI/menu input gate: NEVER feed menu audio into OpenAL EFX (send zeroed input
+    // instead so menu clicks/sliders/music stay 100% dry), while continuing to advance
+    // and sum the already-ringing OpenAL wet return so any pre-menu world reverb fades
+    // out naturally instead of cutting off abruptly.
+    std::uint64_t unusedDeltaNs = 0;
+    const bool uiSilentInput = isMenuInputGated(FmodSourceTap::nowMonotonicNs(), unusedDeltaNs);
+    if (uiSilentInput) {
         g_uiCallbackBypassBlocks.fetch_add(1, std::memory_order_relaxed);
-        return 0;
     }
 
     const int frameCount = static_cast<int>(frames);
+    const std::size_t sampleCount = static_cast<std::size_t>(frameCount) * kChannels;
     const std::uint64_t callbackSequence =
         g_callbackSequence.fetch_add(1, std::memory_order_relaxed) + 1;
     Block* slot = g_inRing.producerSlot();
@@ -605,12 +690,18 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
     }
     slot->frames = frameCount;
     slot->sequence = callbackSequence;
-    std::copy_n(in, static_cast<std::size_t>(frameCount) * kChannels, slot->samples.begin());
+    slot->uiSilentInput = uiSilentInput;
+    if (uiSilentInput) {
+        std::fill_n(slot->samples.begin(), sampleCount, 0.0f);
+    } else {
+        std::copy_n(in, sampleCount, slot->samples.begin());
+    }
     g_inRing.publish();
 
     // Drain ready wet outputs and select the newest bounded block matching frameCount.
     // Because `out` already holds untouched dry `in`, adding at most one pure-wet block
-    // never duplicates, delays, or drops dry game audio.
+    // never duplicates, delays, or drops dry game audio; during UI/menu open, only the
+    // pre-existing world reverb tail rings out naturally to exact zero.
     const Block* selected = nullptr;
     Block* done = g_outRing.consumerSlot();
     while (done != nullptr) {
@@ -624,11 +715,10 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
         done = g_outRing.consumerSlot();
     }
     if (selected != nullptr) {
-        const std::size_t count = static_cast<std::size_t>(frameCount) * kChannels;
-        for (std::size_t i = 0; i < count; ++i) {
+        for (std::size_t i = 0; i < sampleCount; ++i) {
             const float wetSample = selected->samples[i];
             if (wetSample != 0.0f && std::isfinite(wetSample)) {
-                out[i] = softLimit(out[i] + wetSample, 0.82f, 0.985f);
+                out[i] = softLimit(out[i] + wetSample, 0.88f, 0.99f);
             }
         }
     } else {

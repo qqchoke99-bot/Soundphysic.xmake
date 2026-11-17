@@ -31,9 +31,9 @@
 namespace sprbedrock::spr {
 
 struct RaycastSettings {
-    // Rays per measurement. Upstream uses 12-32 for the environment; 24 is enough to
-    // get a stable mean free path without a visible cost in a frame.
-    std::uint32_t rayCount = 24;
+    // Rays per measurement. 32 Fibonacci-sphere rays (>= 20 across every axis/sphere)
+    // give dense, jitter-free mean free path and enclosure in irregular voxel caves.
+    std::uint32_t rayCount = 32;
     // How far to look. Anything past this is treated as "escaped", i.e. outdoors.
     float maxDistance = 48.0f;
     // Ignore the block the listener is standing in, which would otherwise always hit.

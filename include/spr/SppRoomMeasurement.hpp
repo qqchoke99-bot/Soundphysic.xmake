@@ -54,9 +54,10 @@ inline SppRoomMeasurement measureSppRoom(
     unsigned upwardHits = 0, lateralHits = 0;
 
     // SPP casts from the listener, reflects across hit normals, and tests return
-    // visibility back to the listener. Bounded to 12 primary paths x 3 bounces;
-    // first leg reaches 96 m so large caverns (> 48 m) register visible returns.
-    constexpr unsigned kRayCount = 12;
+    // visibility back to the listener. Bounded to 24 Fibonacci-sphere primary paths
+    // x 3 bounces; first leg reaches 96 m so large and jagged caverns register smooth,
+    // position-consistent visible returns.
+    constexpr unsigned kRayCount = 24;
     constexpr unsigned kMaxBounces = 3;
     for (unsigned ray = 0; ray < kRayCount; ++ray) {
         Vec3 origin = listener;
@@ -104,9 +105,9 @@ inline SppRoomMeasurement measureSppRoom(
         }
     }
 
-    if (directional == nullptr && upwardHits >= 2) {
+    if (directional == nullptr && upwardHits >= 3) {
         out.roofCoverage = std::max(out.roofCoverage,
-                                    std::clamp(static_cast<float>(upwardHits) / 4.0f, 0.0f, 1.0f));
+                                    std::clamp(static_cast<float>(upwardHits) / 8.0f, 0.0f, 1.0f));
         out.roofDetected = out.roofCoverage >= 0.44f;
     }
 

@@ -466,7 +466,85 @@ int main() {
               "null region token withdraws permission");
     }
 
-    // 14. Game-thread ray count, voxel query count, and execution time budget.
+    // 14. High-density ray coverage (>= 20 rays in every direction) & continuous
+    //     multi-level jagged underground cave walkthrough (reproduces spzr-log-2.txt:
+    //     2-3 block thin cave ceiling separating stacked underground chambers under deep
+    //     overworld stone, stair-stepped cave arches, alcoves, and 1x1 stalagmites/pillars).
+    static_assert(DirectionalRoomAnalysis::kHorizontalRays >= 20,
+                  "horizontal ring must cast >= 20 rays");
+    static_assert(DirectionalRoomAnalysis::kHorizonRays >= 20,
+                  "upper-horizon ring must cast >= 20 rays");
+    static_assert(DirectionalRoomAnalysis::kCeilingRays >= 20,
+                  "ceiling dome must cast >= 20 rays");
+    static_assert(DirectionalRoomAnalysis::kFloorRays >= 20,
+                  "floor dome must cast >= 20 rays");
+    {
+        RaycastSettings defaultSphere{};
+        check(defaultSphere.rayCount >= 20,
+              "spherical environment probe casts >= 20 rays");
+
+        SyntheticWorld stackedJaggedCave([](BlockPos p) {
+            // Deep underground cave at y = -18 .. -9, separated by ONLY a 2-3 block
+            // stone bridge (y = -8 .. -6) from an upper cavern (y = -5 .. +4), with
+            // solid overworld rock at y >= +5 up to y = +64.
+            if (p.y <= -19) return kStone;
+            if (p.y >= 5 && p.y <= 64) return kStone;
+            // Jagged undulating cave walls + side alcoves
+            const int halfZ = 9 + ((p.x * 3 + 100) % 5) - ((p.y + 20) % 3);
+            if (p.x <= -32 || p.x >= 32 || std::abs(p.z) >= halfZ) return kStone;
+            // Stair-stepped 2-3 block stone ceiling bridge between lower & upper caves
+            const int bridgeLow = -9 + ((std::abs(p.x) + std::abs(p.z)) % 3);
+            const int bridgeHigh = bridgeLow + 2; // 3 blocks thick, air immediately above!
+            if (p.y >= bridgeLow && p.y <= bridgeHigh) return kStone;
+            // Scattered 1x1 cave stalagmites/dripstone pillars inside the lower chamber
+            if (p.y >= -18 && p.y <= -12 &&
+                ((p.x == -8 && p.z == 2) || (p.x == 0 && p.z == -2) ||
+                 (p.x == 7 && p.z == 1) || (p.x == 14 && p.z == -1))) {
+                return kStone;
+            }
+            return 0.0f;
+        });
+
+        RoomAcousticController caveWalker;
+        double ct = 50.0;
+        int caveSteps = 0;
+        int caveDropouts = 0;
+        float minCaveWet = 1.0f;
+        float minCaveBand = 1.0f;
+        float maxStepDelta = 0.0f;
+        float prevWet = -1.0f;
+        for (double cx = -22.5; cx <= 22.5; cx += 1.5) {
+            const double cz = 1.5 * std::sin(cx * 0.25);
+            const BlockPos eb{static_cast<int>(std::floor(cx)), -16,
+                              static_cast<int>(std::floor(cz))};
+            if (stackedJaggedCave.occlusion(eb) > 0.0f) continue;
+            const auto s = caveWalker.step(stackedJaggedCave, {cx, -16.38, cz}, 0x777u, ct);
+            ct += 0.5;
+            ++caveSteps;
+            check(s.base.raysCast >= 20 && s.spp.rays >= 20 &&
+                      s.acoustics.environmentRayCount >= 20 &&
+                      s.directional.raysCast >= 80,
+                  "every raycasting subsystem fires >= 20 rays per tick");
+            const float mb = maxBand(s.acoustics);
+            if (!s.reverbAuthorized || s.environmentWet < 0.45f || mb < 0.35f ||
+                s.directional.ceilingCoverage < 0.55f) {
+                ++caveDropouts;
+            }
+            minCaveWet = std::min(minCaveWet, s.environmentWet);
+            minCaveBand = std::min(minCaveBand, mb);
+            if (prevWet >= 0.0f) {
+                maxStepDelta = std::max(maxStepDelta, std::abs(s.environmentWet - prevWet));
+            }
+            prevWet = s.environmentWet;
+        }
+        std::printf("[room-ctrl] stacked jagged cave walk: steps=%d dropouts=%d "
+                    "minWet=%.3f minMaxBand=%.3f maxDeltaWet=%.3f\n",
+                    caveSteps, caveDropouts, minCaveWet, minCaveBand, maxStepDelta);
+        check(caveSteps >= 25 && caveDropouts == 0 && maxStepDelta <= 0.14f,
+              "stacked jagged cave with thin bridge & pillars has zero dropouts or abrupt dips");
+    }
+
+    // 15. Game-thread ray count, voxel query count, and execution time budget.
     struct BenchCase { const char* name; const SyntheticWorld* world; };
     const SyntheticWorld benchCave = makeBox(12, 12, kStone);
     const SyntheticWorld benchMega = makeBox(60, 82, kStone);
@@ -496,10 +574,11 @@ int main() {
                     static_cast<unsigned long long>(avgRays),
                     static_cast<unsigned long long>(avgVoxels),
                     avgUs);
-        // Hard upper bounds per 500ms tick (2 Hz): bounded segments, bounded voxel
-        // steps, and well under 2 ms game-thread cost (measured ~20..110 us).
-        check(avgRays <= 260 && avgVoxels <= 20000 && avgUs < 2000.0,
-              "game-thread ray/voxel/time budget stays strictly bounded");
+        // Hard upper bounds per 500ms tick (2 Hz) with >=20 rays in every direction:
+        // bounded segments, bounded voxel steps, and well under 2 ms game-thread cost
+        // (measured ~25..160 us = < 0.03% of one 500 ms evaluation interval).
+        check(avgRays >= 200 && avgRays <= 460 && avgVoxels <= 36000 && avgUs < 2000.0,
+              "game-thread high-density ray/voxel/time budget stays strictly bounded");
     }
 
     if (g_failures == 0) {

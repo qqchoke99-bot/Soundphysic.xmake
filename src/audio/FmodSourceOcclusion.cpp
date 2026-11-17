@@ -324,8 +324,19 @@ bool FmodSourceOcclusion::attach(void* fmodSystem, void* channel) noexcept {
     if (g_unlockDsp != nullptr) g_unlockDsp(fmodSystem);
 
     if (created != 0 || added != 0 || dsp == nullptr) {
+        // Clear the provisionally populated slot BEFORE releasing `dsp` so no stale
+        // channel/dsp pointer lingers for reapFinishedLocked().
+        g_slots[index].reset();
         if (dsp != nullptr && g_releaseDsp != nullptr) g_releaseDsp(dsp);
-        SPZR_LOGW("source occlusion: attach failed (create={}, add={})", created, added);
+        // FMOD_ERR_CHANNEL_STOLEN (11) and FMOD_ERR_INVALID_HANDLE (30) happen
+        // benignly when an ultra-short one-shot sound finishes between playSound and
+        // the next game tick; suppress log noise for those two normal lifecycle codes.
+        constexpr Result kFmodErrChannelStolen = 11;
+        constexpr Result kFmodErrInvalidHandle = 30;
+        if (created != 0 ||
+            (added != kFmodErrChannelStolen && added != kFmodErrInvalidHandle)) {
+            SPZR_LOGW("source occlusion: attach failed (create={}, add={})", created, added);
+        }
         return false;
     }
     if (g_attachLogCount < 4) {
@@ -357,7 +368,7 @@ void FmodSourceOcclusion::stop() noexcept {
         if (g_unlockDsp != nullptr && g_system != nullptr) g_unlockDsp(g_system);
         slot.reset();
     }
-    g_evaluated.store(0, std::memory_order_relaxed);
+    // Preserve monotonic g_evaluated (matching g_processed) for unload diagnostics.
     g_lastGain.store(1.0f, std::memory_order_relaxed);
     g_lastCutoff.store(1.0f, std::memory_order_relaxed);
     g_warnedFull = false;

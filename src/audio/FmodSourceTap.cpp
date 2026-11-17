@@ -61,6 +61,8 @@ std::atomic<std::uint64_t> g_uiSoundCalls{0};
 std::atomic<std::uint64_t> g_world3DCandidates{0};
 std::atomic<std::uint64_t> g_unknownModeCalls{0};
 std::atomic<std::uint64_t> g_lastUiSoundNs{0};
+std::atomic<std::uint64_t> g_lastWorld3DSoundNs{0};
+std::atomic<std::uintptr_t> g_pendingChannel{0};
 std::atomic<std::uint32_t> g_lastChannelMode{0};
 std::atomic<bool> g_modeQueryAvailable{false};
 std::atomic<bool> g_soundNameQueryAvailable{false};
@@ -176,8 +178,9 @@ Result playSoundDetour(void* system, void* sound, void* group, bool paused,
         // Only explicit 3D world channels may receive per-channel taps or occlusion;
         // 2D, menu, music, and unclassified streams remain untouched.
         if (explicit3D) {
-            g_lastChannel.store(reinterpret_cast<std::uintptr_t>(channel),
-                                std::memory_order_relaxed);
+            const auto chBits = reinterpret_cast<std::uintptr_t>(channel);
+            g_lastChannel.store(chBits, std::memory_order_relaxed);
+            g_pendingChannel.store(chBits, std::memory_order_release);
             FmodChannelTap::attach(system, channel, nullptr);
         }
 
@@ -186,6 +189,7 @@ Result playSoundDetour(void* system, void* sound, void* group, bool paused,
             g_lastUiSoundNs.store(monotonicNs(), std::memory_order_relaxed);
         } else if (explicit3D) {
             g_world3DCandidates.fetch_add(1, std::memory_order_relaxed);
+            g_lastWorld3DSoundNs.store(monotonicNs(), std::memory_order_relaxed);
         } else {
             g_unknownModeCalls.fetch_add(1, std::memory_order_relaxed);
         }
@@ -330,6 +334,7 @@ void FmodSourceTap::uninstall() noexcept {
     __atomic_store_n(&g_sourceOriginalRaw, nullptr, __ATOMIC_RELEASE);
     __atomic_store_n(&g_playOriginalRaw, nullptr, __ATOMIC_RELEASE);
     g_lastChannel.store(0, std::memory_order_relaxed);
+    g_pendingChannel.store(0, std::memory_order_relaxed);
     g_getChannelMode.store(nullptr, std::memory_order_release);
     g_getSoundName.store(nullptr, std::memory_order_release);
     g_modeQueryAvailable.store(false, std::memory_order_relaxed);
@@ -340,6 +345,10 @@ void FmodSourceTap::uninstall() noexcept {
 
 void* FmodSourceTap::latestChannel() noexcept {
     return reinterpret_cast<void*>(g_lastChannel.load(std::memory_order_relaxed));
+}
+
+void* FmodSourceTap::consumePendingChannel() noexcept {
+    return reinterpret_cast<void*>(g_pendingChannel.exchange(0, std::memory_order_acq_rel));
 }
 
 void* FmodSourceTap::latestSystem() noexcept {
@@ -360,10 +369,24 @@ std::uint64_t FmodSourceTap::lastUiSoundNs() noexcept {
     return g_lastUiSoundNs.load(std::memory_order_relaxed);
 }
 
+std::uint64_t FmodSourceTap::lastWorld3DSoundNs() noexcept {
+    return g_lastWorld3DSoundNs.load(std::memory_order_relaxed);
+}
+
 #if defined(SPZR_HOST_TEST)
 void FmodSourceTap::noteUiSoundForTest() noexcept {
     g_uiSoundCalls.fetch_add(1, std::memory_order_relaxed);
     g_lastUiSoundNs.store(monotonicNs(), std::memory_order_relaxed);
+}
+
+void FmodSourceTap::noteWorld3DSoundForTest() noexcept {
+    g_world3DCandidates.fetch_add(1, std::memory_order_relaxed);
+    g_lastWorld3DSoundNs.store(monotonicNs(), std::memory_order_relaxed);
+}
+
+void FmodSourceTap::resetUiGateForTest() noexcept {
+    g_lastUiSoundNs.store(0, std::memory_order_relaxed);
+    g_lastWorld3DSoundNs.store(0, std::memory_order_relaxed);
 }
 #endif
 

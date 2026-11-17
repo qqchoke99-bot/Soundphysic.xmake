@@ -33,7 +33,7 @@ struct SoundPhysicsConfig {
     std::uint32_t environmentEvaluationRayCount = 32;
     std::uint32_t environmentEvaluationRayBounces = 4;
     float nonFullBlockOcclusionFactor = 0.25f;
-    std::uint32_t maxOcclusionRays = 16;
+    std::uint32_t maxOcclusionRays = 20;
     float maxOcclusion = 64.0f;
     bool strictOcclusion = false;
     bool soundDirectionEvaluation = true;

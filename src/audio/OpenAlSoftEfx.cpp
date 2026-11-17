@@ -182,13 +182,14 @@ bool OpenAlSoftEfx::configureLoopbackVoicing(const spr::SoundPhysicsConfig& conf
     const auto c = spr::validated(config);
     const float scale = std::clamp(c.reverbGain, 0.1f, 1.30f);
     // Upstream ReverbParams.java assumes distance-attenuated per-source dry audio,
-    // which yields {0.12, 0.18, 0.30, 0.24} slot gains (-18..-10 dB) — far too faint
-    // behind full-level FMOD dry audio while AL_EFFECT_ECHO sums two unity-gain taps.
-    // Calibrate the 4 EAX reverb bands for warm, clearly audible spatial bloom and
-    // trim the Echo slot so echoes support rather than drown or distort the mix.
-    constexpr std::array<float, kReverbBands> kLoopbackGain{0.62f, 0.76f, 0.94f, 0.90f};
-    constexpr std::array<float, kReverbBands> kEarlyGain{2.80f, 1.15f, 0.60f, 0.32f};
-    constexpr std::array<float, kReverbBands> kLateGain{1.95f, 2.35f, 2.75f, 2.95f};
+    // which yields {0.12, 0.18, 0.30, 0.24} slot gains (-18..-10 dB). On the master
+    // wet-only return, all 4 EAX reverb bands run simultaneously and integrate steady-
+    // state energy linearly with T60. Calibrate the 4 bands for warm, natural, clearly
+    // audible room & cave presence while keeping sustained big-cave game volume smooth
+    // and un-hyped, and place Echo gently beneath the diffuse reverb tail.
+    constexpr std::array<float, kReverbBands> kLoopbackGain{0.60f, 0.70f, 0.80f, 0.74f};
+    constexpr std::array<float, kReverbBands> kEarlyGain{2.35f, 1.00f, 0.52f, 0.28f};
+    constexpr std::array<float, kReverbBands> kLateGain{1.85f, 2.08f, 2.25f, 2.22f};
     for (std::size_t i = 0; i < kReverbBands; ++i) {
         if (reverbs_[i] == 0) continue;
         alEffectf(reverbs_[i], AL_EAXREVERB_GAIN,
@@ -203,10 +204,10 @@ bool OpenAlSoftEfx::configureLoopbackVoicing(const spr::SoundPhysicsConfig& conf
         }
     }
     if (echoSlot_ != 0) {
-        // OpenAL Soft's EchoState mixes two full delay taps per pass; 0.75f slot gain
-        // keeps distant cave/canyon echo gently audible (~10..18 dB beneath diffuse
-        // reverb) with generous headroom against clipping or harshness.
-        alAuxiliaryEffectSlotf(echoSlot_, AL_EFFECTSLOT_GAIN, 0.75f);
+        // OpenAL Soft's EchoState mixes two full delay taps per pass; 0.72f slot gain
+        // keeps distant cave/canyon echo gently audible (~8..15 dB beneath diffuse
+        // reverb) without inflating big-cave loudness or clipping.
+        alAuxiliaryEffectSlotf(echoSlot_, AL_EFFECTSLOT_GAIN, 0.72f);
     }
     return alGetError() == AL_NO_ERROR;
 }

@@ -46,23 +46,27 @@ public:
     // information available at that point in the graph.
     static bool uiRecentlyPlayed(std::uint64_t windowNs) noexcept;
     static std::uint64_t lastUiSoundNs() noexcept;
+    // Monotonic timestamp of the most recent explicit 3D world sound, used to hold
+    // EFX input closed across entire menu/pause sessions while prior world tails fade.
+    static std::uint64_t lastWorld3DSoundNs() noexcept;
     // Same monotonic clock the UI timestamp is taken from, so a delta between the two
     // is meaningful. Exposed rather than duplicated to keep one clock authority.
     static std::uint64_t nowMonotonicNs() noexcept;
 #if defined(SPZR_HOST_TEST)
-    // Test seam: records a UI sound without needing a live FMOD playSound. Lets the
-    // menu gate be tested directly, which matters because the fake runtime cannot
-    // produce a real Channel.
+    // Test seam: records a UI or 3D world sound without needing a live FMOD playSound.
     static void noteUiSoundForTest() noexcept;
+    static void noteWorld3DSoundForTest() noexcept;
+    static void resetUiGateForTest() noexcept;
 #endif
     static bool installed() noexcept;
     // Last FMOD::System pointer seen on any tapped call, or null before the game
     // touches audio. Used to bootstrap the master EFX bridge from the update loop
     // without hooking FMOD::System::init.
     static void* latestSystem() noexcept;
-    // Most recent channel seen by the playSound tap. Occlusion adopts it so a source
-    // becomes trackable the moment it starts, instead of only after an update tick.
+    // Most recent 3D world channel seen by the playSound tap (for diagnostics), plus
+    // a one-shot consumer so FmodSourceOcclusion never re-adopts stale finished handles.
     static void* latestChannel() noexcept;
+    static void* consumePendingChannel() noexcept;
     // Lock-free lookup and incremental drain of per-channel 3D coordinates captured
     // in ChannelControl::set3DAttributes so FmodSourceOcclusion tracks real world sources.
     static bool findChannelPosition(void* channel, float& x, float& y, float& z) noexcept;

@@ -17,6 +17,7 @@
 
 #include "audio/FmodMasterEfxBridge.hpp"
 #include "audio/FmodSourceOcclusion.hpp"
+#include "audio/FmodSourceTap.hpp"
 #include "audio/OpenAlSoftEfx.hpp"
 #include "spr/RoomAcousticController.hpp"
 
@@ -431,7 +432,7 @@ void testReverbVsEchoBalance24kHz() {
 
         AcousticResult a = snap.acoustics;
         const float revMix = (revOn && snap.environmentWet > 0.0f)
-            ? std::clamp(0.45f + 0.55f * snap.environmentWet, 0.0f, 1.0f)
+            ? std::clamp(0.38f + 0.50f * snap.environmentWet, 0.0f, 0.88f)
             : 0.0f;
         for (float& g : a.sendGain) g = revOn ? std::clamp(g * revMix, 0.0f, 1.0f) : 0.0f;
         a.echoSendGain = echoOn ? a.echoSendGain : 0.0f;
@@ -505,24 +506,40 @@ void testReverbVsEchoBalance24kHz() {
     const double hugeRevDb = rmsDb(hugeRevOnly, w0, w1);
     const double hugeEchoDb = rmsDb(hugeEchoOnly, w0, w1);
 
-    std::fprintf(stderr,
-                 "[acoustic-balance] 24kHz PCM dBFS: caveReverb=%.1f dB (late=%.1f dB) | "
-                 "caveEcho=%.1f dB (late=%.1f dB) | rev-echo=+%.1f dB | houseReverb=%.1f dB | "
-                 "megaRev=%.1f dB megaEcho=%.1f dB (diff=+%.1f dB)\n",
-                 caveRevDb, caveRevLateDb, caveEchoDb, caveEchoLateDb,
-                 caveRevDb - caveEchoDb, houseRevDb,
-                 hugeRevDb, hugeEchoDb, hugeRevDb - hugeEchoDb);
+    // Compute integrated wet-to-dry acoustic energy ratio E_wet / E_dry so we verify
+    // BOTH clear audibility AND true passive room physics (E_wet < E_dry: big-cave
+    // reverb never acts as an active amplifier that swells game audio loudness).
+    // 80 ms input burst mean-square is ~0.0095 -> E_dry ~= 7.6e-4 s.
+    auto integratedEnergy = [&](const std::vector<float>& buf) -> double {
+        double sum = 0.0;
+        for (float v : buf) sum += static_cast<double>(v) * static_cast<double>(v);
+        return sum / (2.0 * static_cast<double>(kRate));
+    };
+    constexpr double kBurstDryEnergy = 7.59e-4;
+    const double caveWetToDry = integratedEnergy(caveReverbOnly) / kBurstDryEnergy;
+    const double megaWetToDry = integratedEnergy(hugeRevOnly) / kBurstDryEnergy;
+    const double houseWetToDry = integratedEnergy(houseReverbOnly) / kBurstDryEnergy;
 
-    expect(caveRevDb >= -26.0,
-           "big cave reverb-only tail is lush and unmistakably audible (>= -26 dBFS)");
-    expect(caveRevLateDb >= -38.0,
-           "big cave late reverb sustains a rich audible cavern decay (>= -38 dBFS at 0.65..1.5s)");
-    expect(houseRevDb >= -30.0,
-           "house reverb-only tail is warm and clearly audible (>= -30 dBFS)");
-    expect(caveRevDb - caveEchoDb >= 6.0,
-           "cave diffuse reverb sits at least +6 dB stronger than discrete cave echo");
-    expect(hugeRevDb - hugeEchoDb >= 6.0 && hugeEchoDb >= -46.0,
-           "mega-cavern echo is gently audible yet stays >= 6 dB beneath mega-cavern reverb");
+    std::fprintf(stderr,
+                 "[acoustic-balance] 24kHz PCM dBFS: caveReverb=%.1f dB (late=%.1f dB, Ewet/Edry=%.2f) | "
+                 "caveEcho=%.1f dB (late=%.1f dB) | rev-echo=+%.1f dB | "
+                 "houseReverb=%.1f dB (Ewet/Edry=%.2f) | "
+                 "megaRev=%.1f dB (Ewet/Edry=%.2f) megaEcho=%.1f dB (diff=+%.1f dB)\n",
+                 caveRevDb, caveRevLateDb, caveWetToDry,
+                 caveEchoDb, caveEchoLateDb, caveRevDb - caveEchoDb,
+                 houseRevDb, houseWetToDry,
+                 hugeRevDb, megaWetToDry, hugeEchoDb, hugeRevDb - hugeEchoDb);
+
+    expect(caveRevDb >= -36.0 && caveWetToDry >= 0.25 && caveWetToDry <= 0.85,
+           "big cave reverb is warm & clearly audible yet strictly passive (no volume boost)");
+    expect(caveRevLateDb >= -47.0,
+           "big cave late reverb sustains a smooth audible cavern decay (0.65..1.5s)");
+    expect(houseRevDb >= -36.0 && houseWetToDry >= 0.16 && houseWetToDry <= 0.70,
+           "house reverb is warm, clearly audible, and natural in level");
+    expect(caveRevDb - caveEchoDb >= 8.0,
+           "cave diffuse reverb sits at least +8 dB stronger than discrete cave echo");
+    expect(hugeRevDb - hugeEchoDb >= 7.0 && hugeEchoDb >= -48.0 && megaWetToDry <= 0.85,
+           "mega-cavern echo is gently audible, >= 7 dB below reverb, and mega-cavern stays passive");
     expect(caveEchoDb - caveEchoLateDb >= 12.0,
            "cave echo decays cleanly (>= 12 dB drop by 0.65s, no runaway ringing)");
 }
@@ -614,6 +631,143 @@ void testMasterBridgeZeroClippingAndForestSilence() {
     expect(maxWetDiff > 0.03f, "wet cavern tail actively rendered between loud bursts");
     expect(maxAbsOut < 0.99f,
            "soft limiter keeps dry + reverb + echo strictly below 0.99f (zero DAC clipping)");
+
+    // 3b. Sustained continuous gameplay loudness test inside mega-cavern at 24 kHz:
+    //     Stream 2.5 seconds of continuous multi-tone/noise game audio at normal (-12 dBFS)
+    //     level with full Reverb + Echo active, and verify total (dry + wet) RMS rises by
+    //     <= +1.8 dB over dry input (reverb adds spatial depth, never excessive volume).
+    double sustainedDrySq = 0.0;
+    double sustainedMixSq = 0.0;
+    double sustainedWetSq = 0.0;
+    std::uint32_t srng = 0x9E3779B9u;
+    for (int b = 0; b < 110; ++b) {
+        if ((b % 20) == 0) {
+            audio::FmodMasterEfxBridge::publishAcoustics(snap.acoustics);
+            audio::FmodMasterEfxBridge::tick(getSys(), true, true, snap.environmentWet);
+        }
+        for (unsigned int f = 0; f < kFrames; ++f) {
+            srng = srng * 1664525u + 1013904223u;
+            const float n = (static_cast<float>((srng >> 8) & 0xffffu) / 32767.5f) - 1.0f;
+            const float t = static_cast<float>(b * kFrames + f) / 24000.0f;
+            const float mod = 0.65f + 0.35f * std::sin(2.0f * 3.14159265f * 4.2f * t);
+            const float s = 0.36f * mod *
+                            (0.45f * n +
+                             0.35f * std::sin(2.0f * 3.14159265f * 260.0f * t) +
+                             0.20f * std::sin(2.0f * 3.14159265f * 640.0f * t));
+            in[f * 2] = s;
+            in[f * 2 + 1] = 0.92f * s;
+        }
+        const auto prevProc = audio::FmodMasterEfxBridge::status().processedBlocks;
+        expect(proc(in.data(), out.data(), kFrames, 2) == 0, "sustained cave process ok");
+        for (int spin = 0; spin < 80; ++spin) {
+            if (audio::FmodMasterEfxBridge::status().processedBlocks > prevProc) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (b >= 30) { // steady-state after FDN build-up
+            for (std::size_t i = 0; i < out.size(); ++i) {
+                const double d = in[i];
+                const double m = out[i];
+                const double w = m - d;
+                sustainedDrySq += d * d;
+                sustainedMixSq += m * m;
+                sustainedWetSq += w * w;
+            }
+        }
+    }
+    const double loudnessRiseDb =
+        10.0 * std::log10(std::max(sustainedMixSq, 1.0e-12) / std::max(sustainedDrySq, 1.0e-12));
+    const double wetRelDryDb =
+        10.0 * std::log10(std::max(sustainedWetSq, 1.0e-12) / std::max(sustainedDrySq, 1.0e-12));
+    std::fprintf(stderr,
+                 "[acoustic-balance] sustained mega-cave loudness: mix-dry=%+.2f dB, "
+                 "wet-vs-dry=%.1f dB\n",
+                 loudnessRiseDb, wetRelDryDb);
+    expect(wetRelDryDb >= -16.0 && wetRelDryDb <= -5.5 && loudnessRiseDb <= 1.60,
+           "sustained big-cave reverb stays spacious yet raises total loudness by <= +1.6 dB");
+
+    // 3c. Pause-menu open inside active cave: verify pre-menu cave reverb fades out
+    //     smoothly and naturally (no instant hard cut), menu UI sounds stay 100% dry
+    //     across multi-second menu hold, and resuming 3D gameplay restores cave reverb.
+    audio::FmodSourceTap::noteWorld3DSoundForTest();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    audio::FmodSourceTap::noteUiSoundForTest(); // player opens Pause Menu!
+
+    auto pumpBlock = [&](const std::array<float, kFrames * 2>& src,
+                         std::array<float, kFrames * 2>& dst) {
+        const auto prevProc = audio::FmodMasterEfxBridge::status().processedBlocks;
+        expect(proc(src.data(), dst.data(), kFrames, 2) == 0, "menu-fade DSP block ok");
+        for (int spin = 0; spin < 80; ++spin) {
+            if (audio::FmodMasterEfxBridge::status().processedBlocks > prevProc) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    };
+
+    std::array<float, kFrames * 2> silence{};
+    double fadeWin0 = 0.0; // 0..170 ms after menu open
+    double fadeWin1 = 0.0; // 340..510 ms after menu open
+    double fadeWin2 = 0.0; // 850..1020 ms after menu open
+    for (int b = 0; b < 55; ++b) {
+        pumpBlock(silence, out);
+        double e = 0.0;
+        for (float v : out) e += static_cast<double>(v) * v;
+        if (b >= 1 && b < 9) fadeWin0 += e;
+        if (b >= 16 && b < 24) fadeWin1 += e;
+        if (b >= 40 && b < 48) fadeWin2 += e;
+    }
+    // Wait past the 500ms default window WITHOUT calling noteUiSoundForTest() again:
+    // because lastUi > lastWorld3D (still in pause menu!), menu session hold must keep
+    // EFX input locked closed so a late Settings click receives ZERO reverb or echo!
+    std::this_thread::sleep_for(std::chrono::milliseconds(560));
+    audio::FmodMasterEfxBridge::publishAcoustics(snap.acoustics);
+    // Drain remaining cave tail completely
+    for (int b = 0; b < 110; ++b) pumpBlock(silence, out);
+
+    // Fire a loud menu button sound while held in the pause menu: must be bit-exact dry
+    // and leave zero trailing reverb or echo!
+    std::array<float, kFrames * 2> uiClick{};
+    for (unsigned int f = 0; f < kFrames; ++f) {
+        const float s = 0.45f * std::sin(2.0f * 3.14159265f * 880.0f *
+                                         static_cast<float>(f) / 24000.0f);
+        uiClick[f * 2] = s;
+        uiClick[f * 2 + 1] = s;
+    }
+    double menuClickWetErr = 0.0;
+    double menuClickAfterTail = 0.0;
+    for (int b = 0; b < 4; ++b) {
+        pumpBlock(uiClick, out);
+        for (std::size_t i = 0; i < out.size(); ++i) {
+            const double d = static_cast<double>(out[i]) - uiClick[i];
+            menuClickWetErr += d * d;
+        }
+    }
+    for (int b = 0; b < 14; ++b) {
+        pumpBlock(silence, out);
+        for (float v : out) menuClickAfterTail += static_cast<double>(v) * v;
+    }
+
+    // Resume gameplay: a 3D world footstep plays -> cave reverb smoothly wakes back up!
+    audio::FmodSourceTap::noteWorld3DSoundForTest();
+    audio::FmodMasterEfxBridge::publishAcoustics(snap.acoustics);
+    audio::FmodMasterEfxBridge::tick(getSys(), true, true, snap.environmentWet);
+    for (int b = 0; b < 6; ++b) pumpBlock(uiClick, out);
+    double resumedTail = 0.0;
+    for (int b = 0; b < 14; ++b) {
+        pumpBlock(silence, out);
+        for (float v : out) resumedTail += static_cast<double>(v) * v;
+    }
+    audio::FmodSourceTap::resetUiGateForTest();
+
+    std::fprintf(stderr,
+                 "[acoustic-balance] pause-menu fade: w0=%.4f -> w1=%.4f -> w2=%.4f | "
+                 "menuClickErr=%g menuAfterTail=%g | resumedCaveTail=%.4f\n",
+                 fadeWin0, fadeWin1, fadeWin2,
+                 menuClickWetErr, menuClickAfterTail, resumedTail);
+    expect(fadeWin0 > 0.02 && fadeWin0 > fadeWin1 && fadeWin1 > fadeWin2,
+           "opening pause menu fades active cave reverb naturally without instant cut");
+    expect(menuClickWetErr <= 1.0e-9 && menuClickAfterTail <= 1.0e-9,
+           "pause-menu UI sounds receive strictly ZERO EFX (both during and after click)");
+    expect(resumedTail > 0.005,
+           "resuming 3D world gameplay after closing menu cleanly restores cave reverb");
 
     audio::FmodMasterEfxBridge::stop();
     setRate(48000);
