@@ -111,13 +111,17 @@ inline bool isSignedOffsetSpStore(std::uint32_t insn) noexcept {
     return decodeSignedOffsetSpStore(insn, unused);
 }
 
-// Valid 4-byte-aligned canonical lower-half AArch64 userspace branch target.
-// Linux arm64 sets TCR_EL1.TBID0=1, so instruction pointers never carry top-byte
-// data tags; requiring bits [63:48] == 0 rejects non-address code/data words.
+// Valid 4-byte-aligned AArch64 userspace branch target.
+// Android 14+ Scudo allocates heap blocks with TBI top byte `0xb4` (bits [63:56]),
+// and GlossHook (`libpreloader.so`) places its executable detour stubs in Scudo
+// memory (e.g. `0xb4000073aae8cff0`). Strip the top TBI byte before range-checking,
+// while still requiring bits [55:48] == 0 so kernel VAs (`0xffff...` -> `0x00ff...`)
+// and arbitrary non-pointer words remain strictly rejected.
 inline bool isPlausibleDetourTarget(std::uint64_t target) noexcept {
-    if (target < 0x10000ULL) return false;
-    if ((target & 0xFFFF000000000000ULL) != 0ULL) return false;
-    if ((target & 0x3ULL) != 0ULL) return false;
+    const std::uint64_t untagged = target & 0x00FFFFFFFFFFFFFFULL;
+    if (untagged < 0x10000ULL) return false;
+    if ((untagged & 0x00FF000000000000ULL) != 0ULL) return false;
+    if ((untagged & 0x3ULL) != 0ULL) return false;
     return true;
 }
 

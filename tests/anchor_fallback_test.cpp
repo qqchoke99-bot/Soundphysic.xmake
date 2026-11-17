@@ -156,8 +156,8 @@ int main() {
         const std::size_t trueEntryOffset = fn.size();
         emit(fn, 0x58000052u); // ldr x18, #8
         emit(fn, 0xD61F0240u); // br  x18
-        emit(fn, 0x88123450u); // dest lo32
-        emit(fn, 0x0000006Eu); // dest hi32
+        emit(fn, 0xAAE8CFF0u); // exact Android 14 GlossHook dest lo32
+        emit(fn, 0xB4000073u); // exact Android 14 Scudo 0xb4 TBI dest hi32
         if (survivingPairs == 2) emit(fn, 0xA90457F6u); // stp x22, x21, [sp, #0x40]
         emit(fn, 0xA9054FF4u);                          // stp x20, x19, [sp, #0x50]
         emit(fn, 0x910003FDu);                          // mov x29, sp

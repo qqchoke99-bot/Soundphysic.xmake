@@ -243,15 +243,17 @@ void testArm64PrologueEntry() {
     constexpr auto kDetourLo = static_cast<std::uint32_t>(kOtherDetour & 0xFFFFFFFFu);
     constexpr auto kDetourHi = static_cast<std::uint32_t>(kOtherDetour >> 32);
 
-    // 9. GlossHook 16B Jump (`ldr x18, #8; br x18; .quad dest`) at +0x00 before
-    //    exact device tail `a90457f6 a9054ff4 910003fd d112c3ff` at 0x6e514676b4:
-    //    rewinds exactly 16B to true entry 0x6e514676a4 with existingStubBytes=16.
+    // 9. EXACT verbatim Android 14 device words from LeviLauncher logcat:
+    //    matched=0x709ce196b4,
+    //    prev=[58000052 d61f0240 aae8cff0 b4000073] (Scudo 0xb4 TBI-tagged GlossHook stub!),
+    //    words=[a90457f6 a9054ff4 910003fd d112c3ff].
+    //    Must rewind exactly 16B to true entry 0x709ce196a4 with existingStubBytes=16.
     {
-        constexpr std::uintptr_t kRealBase = 0x6E514676A0ULL; // ret at -4, entry at ...6a4
+        constexpr std::uintptr_t kRealBase = 0x709CE196A0ULL; // ret at -4, entry at ...6a4
         const std::vector<std::uint32_t> img = {
             kRet,
-            0x58000052u, 0xD61F0240u, kDetourLo, kDetourHi, // GlossHook Jump (X18)
-            kStp2221Off40, kStp2019Off50, kMovX29Sp, kSubSp4b0,
+            0x58000052u, 0xD61F0240u, 0xAAE8CFF0u, 0xB4000073u, // exact device prev[]
+            kStp2221Off40, kStp2019Off50, kMovX29Sp, kSubSp4b0, // exact device words[]
         };
         auto reader = [&](std::uintptr_t addr, std::uint32_t& out) noexcept -> bool {
             if (addr < kRealBase) return false;
@@ -260,10 +262,18 @@ void testArm64PrologueEntry() {
             out = img[idx];
             return true;
         };
-        const auto res = normalizeFunctionEntry(0x6E514676B4ULL, reader);
-        expect(res.ok && res.entry == 0x6E514676A4ULL &&
+        const auto res = normalizeFunctionEntry(0x709CE196B4ULL, reader);
+        expect(res.ok && res.entry == 0x709CE196A4ULL &&
                    res.rewoundBytes == 16u && res.existingStubBytes == 16u,
-               "GlossHook 16B X18 BR stub rewinds 0x6e514676b4 -> true entry 0x6e514676a4");
+               "exact Android 14 Scudo 0xb4 GlossHook stub rewinds 0x709ce196b4 -> 0x709ce196a4");
+
+        // Also verify Arm64Reloc handles the Scudo 0xb4-tagged stub verbatim.
+        std::vector<std::uint32_t> relocOut;
+        const auto reloc = relocateWindow(
+            reinterpret_cast<const unsigned char*>(&img[1]), 0x709CE196A4ULL, 16, relocOut);
+        expect(reloc.ok && reloc.selfContainedJump && relocOut.size() == 4 &&
+                   relocOut[2] == 0xAAE8CFF0u && relocOut[3] == 0xB4000073u,
+               "Arm64Reloc preserves Scudo 0xb4-tagged 16B GlossHook stub verbatim");
     }
 
     // 10. GlossHook 16B JumpRet (`ldr x18, #8; ret x18; .quad dest`) + Dobby X17 + SPZR X16.
