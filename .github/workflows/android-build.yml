@@ -133,16 +133,6 @@ jobs:
           print(f"::notice title=AndroidArtifacts::{msg}")
           PY
 
-      - name: Run host 37-test CTest suite
-        run: |
-          set -euo pipefail
-          cmake -S . -B build-host -G Ninja \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DSPRZ_BUILD_ANDROID_MOD=OFF \
-            -DSPRZ_BUILD_TESTS=ON
-          cmake --build build-host --parallel
-          ctest --test-dir build-host -j4 --output-on-failure
-
       - name: Upload Android build & source artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -155,3 +145,32 @@ jobs:
             dist/elf-report.txt
           if-no-files-found: error
           retention-days: 30
+
+  test-host:
+    name: SPRZ Host CTest Suite (37 tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Configure, build & run 37 host tests
+        env:
+          ALSOFT_DRIVERS: "null"
+        run: |
+          set -uo pipefail
+          emit_err() {
+            python3 - "$1" <<'PY'
+          import pathlib, sys
+          txt = pathlib.Path(sys.argv[1]).read_text(errors="replace")[-3500:]
+          enc = txt.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          print(f"::error title=HostTestFailure::{enc}")
+          PY
+          }
+          cmake -S . -B build-host -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DSPRZ_BUILD_ANDROID_MOD=OFF \
+            -DSPRZ_BUILD_TESTS=ON > host.log 2>&1 || { tail -n 80 host.log; emit_err host.log; exit 1; }
+          cmake --build build-host --parallel >> host.log 2>&1 || { tail -n 80 host.log; emit_err host.log; exit 1; }
+          ctest --test-dir build-host -j1 --output-on-failure > ctest.log 2>&1 || { cat ctest.log; emit_err ctest.log; exit 1; }
+          tail -n 45 ctest.log
