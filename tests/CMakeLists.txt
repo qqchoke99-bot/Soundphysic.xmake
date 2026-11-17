@@ -74,7 +74,8 @@ foreach(al_test fmod_openal_efx_bridge_test fmod_source_occlusion_test
                 per_source_render_test aux_send_count_test
                 channel_tap_wiring_test
                 android14_safety_test
-                acoustic_balance_and_forest_test)
+                acoustic_balance_and_forest_test
+                occlusion_and_doppler_test)
     add_executable(${al_test} ${al_test}.cpp
         ../src/audio/FmodMasterEfxBridge.cpp
         ../src/audio/FmodSourceOcclusion.cpp

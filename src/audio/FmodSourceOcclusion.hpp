@@ -1,6 +1,5 @@
 #pragma once
 
-#include <atomic>
 #include <cstdint>
 
 #include "spr/AcousticEvaluator.hpp"
@@ -12,31 +11,73 @@ struct FmodSourceOcclusionStatus {
     std::uint32_t attachedSources = 0;
     std::uint64_t processedBlocks = 0;
     std::uint64_t evaluatedSources = 0;
+    std::uint64_t dopplerUpdates = 0;
     float lastGain = 1.0f;
     float lastCutoff = 1.0f;
+    float lastDopplerPitch = 1.0f;
+    bool pitchControlAvailable = false;
 };
 
-// Per-source DSP that applies SPR occlusion to individual FMOD channels.
+// Per-source FMOD channel processor that applies:
+//  1. All SPZR direct-path occlusion modes (Occlusion master, Sound Occlusion
+//     multi-wall attenuation, Occlusion Lowpass 2-pole frequency muffling, and
+//     independent Occlusion Volume direct-loudness scaling), and
+//  2. Physical 3D radial-velocity Doppler pitch shifting (for both moving sources
+//     and moving listeners) controlled by the Doppler Effect module.
 //
-// Kept separate from FmodMasterEfxBridge on purpose: occlusion is a per-source
-// property (direct gain + lowpass) while reverb/echo are bus effects on the master
-// group. Splitting them is what lets "Occlusion Volume" be toggled without
-// disturbing the reverb tail.
-//
-// The DSP read callback never touches the world; it only ramps toward a target
-// published by update() from the game thread.
+// Kept separate from FmodMasterEfxBridge on purpose: occlusion and Doppler are
+// per-source 3D properties while reverb/echo are bus effects on the master group.
+// 2D UI/menu sounds are never attached. The mixer read callback never allocates,
+// locks, logs, or touches world memory.
 class FmodSourceOcclusion final {
 public:
     static bool attach(void* fmodSystem, void* channel) noexcept;
-    // Idempotent wrapper around attach() for a channel the tap just surfaced.
+    // Fast audio-thread entry called from playSoundDetour on explicit 3D channels:
+    // attaches immediately while paused when in-world processing is armed, without
+    // formatting logs or touching world state.
+    static bool attachIfArmed(void* fmodSystem, void* channel) noexcept;
+    static void setArmed(bool armed) noexcept;
+    static bool isArmed() noexcept;
+
+    // Idempotent wrapper around attach() for channels drained on the game thread.
     static bool adoptChannel(void* fmodSystem, void* channel) noexcept;
     static void detach(void* channel) noexcept;
     static void stop() noexcept;
+
     static void setListenerPosition(spr::Vec3 position) noexcept;
+    static void setListenerKinematics(spr::Vec3 position, spr::Vec3 velocity,
+                                      double nowSeconds) noexcept;
     static void setSourcePosition(void* channel, spr::Vec3 position) noexcept;
-    // Game thread: evaluates the world for every attached source and publishes
-    // new gain/cutoff targets. Bounded by config.maxOcclusionRays.
-    static void update(const spr::IBlockWorld& world, const spr::SoundPhysicsConfig& config) noexcept;
+    static void setSourceKinematics(void* channel, spr::Vec3 position,
+                                    spr::Vec3 velocity, bool hasExplicitVelocity,
+                                    double nowSeconds) noexcept;
+
+    // True when at least one attached channel has received its 3D position and is
+    // waiting for its immediate first-frame occlusion evaluation.
+    static bool hasPendingInitialOcclusion() noexcept;
+
+    // Resets direct occlusion gain/cutoff to unity on all attached slots without
+    // detaching channels (used when occlusion is turned off while Doppler stays on).
+    static void clearOcclusionTargets() noexcept;
+
+    // Game thread: evaluates direct world obstruction for attached 3D sources and
+    // publishes gain/cutoff targets honoring all active occlusion toggles.
+    static void update(const spr::IBlockWorld& world,
+                       const spr::SoundPhysicsConfig& config,
+                       spr::OcclusionModeFlags modes) noexcept;
+    static void update(const spr::IBlockWorld& world,
+                       const spr::SoundPhysicsConfig& config) noexcept;
+
+    // Game thread: updates smoothed 3D Doppler pitch ratio on all attached channels
+    // (or cleanly restores original base pitch when dopplerEnabled is false).
+    static void updateDoppler(double nowSeconds, bool dopplerEnabled) noexcept;
+
+#if defined(SPZR_HOST_TEST)
+    // Forces the built-in dual-grain DSP pitch-shifter fallback even when FMOD
+    // ChannelControl::setPitch is present so host PCM tests verify both paths.
+    static void setForceDspDopplerForTest(bool force) noexcept;
+#endif
+
     static FmodSourceOcclusionStatus status() noexcept;
 };
 

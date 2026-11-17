@@ -21,20 +21,23 @@ Vec3 reflect(Vec3 dir, Vec3 normal) noexcept {
 
 float clamp01(float v) noexcept { return std::clamp(v, 0.0f, 1.0f); }
 
-// Upstream runOcclusion: continue tracing from each collision and ignore the
-// just-hit voxel so shape-boundary hits cannot immediately hit the same block.
+// Upstream runOcclusion: continue tracing from each collision, advancing a tiny
+// epsilon along the ray into the just-hit voxel so negative-axis face boundaries
+// (e.g. x=6.0 between solid blocks 6 and 5) never ping-pong between the two blocks.
 double runOcclusion(const IBlockWorld& world, const SoundPhysicsConfig& c,
                     Vec3 from, Vec3 to, AcousticResult& result) noexcept {
     double accumulated = 0.0;
     Vec3 origin = from;
     BlockPos last = containing(from);
+    const Vec3 rayStep = (to - from).normalized() * 1.0e-4;
     for (std::uint32_t i = 0; i < c.maxOcclusionRays; ++i) {
+        if ((to - origin).lengthSquared() <= 1.0e-6) break;
         const RayHit hit = world.raycast(origin, to, &last);
         ++result.occlusionRayCount;
         if (!hit.hit) break;
         ++result.blockHitCount;
         last = hit.block;
-        origin = hit.point;
+        origin = hit.point + rayStep;
         float material = std::max(0.0f, world.occlusion(hit.block));
         if (!world.sturdyFace(hit.block, hit.normal)) {
             material *= c.nonFullBlockOcclusionFactor;
@@ -312,6 +315,154 @@ AcousticResult AcousticEvaluator::evaluate(const IBlockWorld& world,
         if (out.echoSendGain > 0.0f)
             out.echoWetDb = 20.0f * std::log10(out.echoSendGain);
     }
+    return out;
+}
+
+DirectOcclusionResult AcousticEvaluator::evaluateDirectOcclusion(
+    const IBlockWorld& world, const SoundPhysicsConfig& rawConfig,
+    const SoundInput& in, OcclusionModeFlags modes) noexcept {
+    DirectOcclusionResult out{};
+    const SoundPhysicsConfig c = validated(rawConfig);
+    if (!c.enabled || in.relative) return out;
+    if (in.ambient && !c.evaluateAmbientSounds) return out;
+    if (!std::isfinite(in.source.x) || !std::isfinite(in.source.y) ||
+        !std::isfinite(in.source.z) || !std::isfinite(in.listener.x) ||
+        !std::isfinite(in.listener.y) || !std::isfinite(in.listener.z)) {
+        return out;
+    }
+
+    const double maxDistance =
+        std::min(static_cast<double>(in.sourceMaxDistance), c.maxSoundProcessingDistance) *
+        c.soundDistanceAllowance;
+    const Vec3 delta = in.listener - in.source;
+    const double distSq = delta.lengthSquared();
+    if (distSq >= maxDistance * maxDistance) return out;
+
+    const bool sourceUnderwater = world.water(containing(in.source));
+    const bool submerged = in.listenerUnderwater || sourceUnderwater;
+
+    out.evaluated = true;
+    const bool needTrace = modes.soundOcclusionEnabled() || modes.lowpassEnabled() ||
+                           (modes.volumeEnabled() && c.occlusionVolume < 0.9999f);
+    if (!needTrace) {
+        if (submerged) {
+            out.directCutoff = clamp01(1.0f - c.underwaterFilter);
+            out.lowpassCutoff = out.directCutoff;
+        }
+        out.directGain = std::clamp(in.directGainScale, 0.0f, 1.0f);
+        return out;
+    }
+
+    // Co-located player self-sounds (inside the player's own 0.55 m head sphere) have
+    // no intervening world wall and stay unobstructed.
+    double occlusion = 0.0;
+    if (distSq > 0.30) {
+        const BlockPos listenerCell = containing(in.listener);
+        auto traceOne = [&](Vec3 from, Vec3 to) noexcept -> double {
+            double accumulated = 0.0;
+            Vec3 origin = from;
+            BlockPos last = containing(from);
+            // Advance 0.1 mm along the ray past each hit face so negative-axis hits
+            // on shared voxel faces (e.g. x=6.0 between blocks 6 and 5) enter the
+            // hit voxel cleanly instead of ping-ponging between adjacent blocks.
+            const Vec3 rayStep = (to - from).normalized() * 1.0e-4;
+            for (std::uint32_t i = 0; i < c.maxOcclusionRays; ++i) {
+                if ((to - origin).lengthSquared() <= 1.0e-6) break;
+                const RayHit hit = world.raycast(origin, to, &last);
+                ++out.rayCount;
+                if (!hit.hit) break;
+                last = hit.block;
+                origin = hit.point + rayStep;
+                // Do not let a door, stair, slab, or ladder occupying the listener's
+                // own eye voxel count as a separating wall right at the ray endpoint.
+                const bool isListenerCell =
+                    hit.block.x == listenerCell.x && hit.block.y == listenerCell.y &&
+                    hit.block.z == listenerCell.z &&
+                    (to - hit.point).lengthSquared() <= 1.25;
+                if (isListenerCell) continue;
+                float material = std::max(0.0f, world.occlusion(hit.block));
+                if (!world.sturdyFace(hit.block, hit.normal)) {
+                    material *= c.nonFullBlockOcclusionFactor;
+                }
+                accumulated += material;
+                if (accumulated > c.maxOcclusion) break;
+            }
+            return accumulated;
+        };
+
+        if (c.strictOcclusion) {
+            occlusion = std::min(traceOne(in.source, in.listener),
+                                 static_cast<double>(c.maxOcclusion));
+        } else {
+            double variation = c.occlusionVariation;
+            if (in.blockCategory) variation = std::max(variation, 0.49);
+            double best = traceOne(in.source, in.listener);
+            // Fast exit when the primary sightline is completely clear (saves 8x rays).
+            if (best > 1.0e-6 && variation > 0.0) {
+                for (int x : {-1, 1}) {
+                    for (int y : {-1, 1}) {
+                        for (int z : {-1, 1}) {
+                            const Vec3 offset{variation * x, variation * y, variation * z};
+                            best = std::min(best,
+                                            traceOne(in.source + offset, in.listener + offset));
+                            if (best <= 1.0e-6) break;
+                        }
+                        if (best <= 1.0e-6) break;
+                    }
+                    if (best <= 1.0e-6) break;
+                }
+            }
+            occlusion = std::min(best, static_cast<double>(c.maxOcclusion));
+        }
+    }
+
+    out.occlusion = occlusion;
+    const double blockAbs = std::clamp(static_cast<double>(c.blockAbsorption), 0.1, 4.0);
+    const double absorption = blockAbs * 3.0;
+    const float wallCutoff =
+        (occlusion <= 1.0e-6) ? 1.0f : clamp01(static_cast<float>(std::exp(-occlusion * absorption)));
+    out.wallCutoff = wallCutoff;
+
+    // Perceptual wall lowpass curve (normalized to 20 kHz):
+    //   0 walls -> 20000 Hz (1.0, exact bypass)
+    //   0.25    -> ~6850 Hz (glass / leaves / thin obstacle)
+    //   0.50    -> ~2840 Hz (doorway edge diffraction)
+    //   1 wall  -> ~1045 Hz (warm next-room muffling, ~-19.5 dB at 5 kHz)
+    //   2 walls ->  ~460 Hz (floor/ceiling or double wall)
+    //   3 walls ->  ~295 Hz (thick masonry/stone)
+    //   5+ walls->  ~218 Hz (deep cave subterranean rumble)
+    float lowpassNorm = 1.0f;
+    if (occlusion > 1.0e-6) {
+        const double eff = occlusion * blockAbs;
+        const double fcHz =
+            205.0 + 2120.0 * std::exp(-1.06 * eff) + 17675.0 * std::exp(-5.05 * eff);
+        lowpassNorm = static_cast<float>(std::clamp(fcHz / 20000.0, 0.01025, 1.0));
+    }
+    out.lowpassCutoff = lowpassNorm;
+
+    float directCutoff = modes.lowpassEnabled() ? lowpassNorm : 1.0f;
+    if (submerged) {
+        directCutoff *= clamp01(1.0f - c.underwaterFilter);
+    }
+    out.directCutoff = clamp01(directCutoff);
+
+    // 1. Sound Occlusion: progressive multi-wall physical transmission attenuation.
+    float soundOccGain = 1.0f;
+    if (modes.soundOcclusionEnabled() && occlusion > 1.0e-6) {
+        soundOccGain = static_cast<float>(
+            0.48 + 0.52 * std::exp(-occlusion * blockAbs * 0.54));
+    }
+
+    // 2. Occlusion Volume: independent EFX module scaling obstructed direct loudness
+    //    down toward c.occlusionVolume (0.35 in-game preset, 0.0 full mute, 1.0 off)
+    //    while leaving clear-path audio at exact unity.
+    float volumeGain = 1.0f;
+    if (modes.volumeEnabled() && occlusion > 1.0e-6) {
+        const float blockedAmount = clamp01(1.0f - wallCutoff);
+        volumeGain = 1.0f - blockedAmount * (1.0f - c.occlusionVolume);
+    }
+
+    out.directGain = std::clamp(in.directGainScale * soundOccGain * volumeGain, 0.0f, 1.0f);
     return out;
 }
 

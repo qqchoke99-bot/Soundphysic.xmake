@@ -92,6 +92,7 @@ void dumpState(const char* reason) {
     logPrint("I", line("reverb", yesNo(features.reverb).c_str()).c_str());
     logPrint("I", line("echo", yesNo(features.echo).c_str()).c_str());
     logPrint("I", line("occlusion", yesNo(features.occlusion).c_str()).c_str());
+    logPrint("I", line("soundOcclusion", yesNo(features.soundOcclusion).c_str()).c_str());
     logPrint("I", line("occlusionVolume", yesNo(features.occlusionVolume).c_str()).c_str());
     logPrint("I", line("occlusionLowpass", yesNo(features.occlusionLowpass).c_str()).c_str());
     logPrint("I", line("doppler", yesNo(features.doppler).c_str()).c_str());
@@ -173,10 +174,19 @@ void dumpState(const char* reason) {
                   static_cast<double>(efx.appliedRoomDensity));
     logPrint("I", bridgeSummary);
 
-    logPrint("I", "[source occlusion]");
+    logPrint("I", "[source occlusion & doppler]");
     logPrint("I", line("attachedSources", static_cast<long long>(occlusion.attachedSources)).c_str());
     logPrint("I", line("processedBlocks", static_cast<long long>(occlusion.processedBlocks)).c_str());
     logPrint("I", line("evaluatedSources", static_cast<long long>(occlusion.evaluatedSources)).c_str());
+    logPrint("I", line("dopplerUpdates", static_cast<long long>(occlusion.dopplerUpdates)).c_str());
+    logPrint("I", line("pitchControlAvailable", yesNo(occlusion.pitchControlAvailable).c_str()).c_str());
+    char occSummary[160]{};
+    std::snprintf(occSummary, sizeof(occSummary),
+                  "[source occlusion & doppler] lastGain=%.3f lastCutoff=%.3f lastDoppler=%.3f",
+                  static_cast<double>(occlusion.lastGain),
+                  static_cast<double>(occlusion.lastCutoff),
+                  static_cast<double>(occlusion.lastDopplerPitch));
+    logPrint("I", occSummary);
 
     logPrint("I", "--------------------");
 }

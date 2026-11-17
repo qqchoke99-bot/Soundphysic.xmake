@@ -79,6 +79,41 @@ struct AcousticResult {
     std::uint32_t sharedAirspaceCount = 0;
 };
 
+// Explicit feature-mode switches covering all SPZR occlusion controls:
+//  - occlusionModule  ("Occlusion" card)
+//  - soundOcclusion   ("Sound Occlusion" sub-toggle: multi-wall transmission loss)
+//  - occlusionLowpass ("Occlusion Lowpass" sub-toggle: 2-pole frequency muffling)
+//  - occlusionVolume  ("Occlusion Volume" independent EFX module: obstructed loudness)
+struct OcclusionModeFlags {
+    bool occlusionModule = true;
+    bool soundOcclusion = true;
+    bool occlusionLowpass = true;
+    bool occlusionVolume = true;
+
+    constexpr bool soundOcclusionEnabled() const noexcept {
+        return occlusionModule && soundOcclusion;
+    }
+    constexpr bool lowpassEnabled() const noexcept {
+        return occlusionModule && occlusionLowpass;
+    }
+    constexpr bool volumeEnabled() const noexcept {
+        return occlusionVolume;
+    }
+    constexpr bool anyEnabled() const noexcept {
+        return soundOcclusionEnabled() || lowpassEnabled() || volumeEnabled();
+    }
+};
+
+struct DirectOcclusionResult {
+    bool evaluated = false;
+    double occlusion = 0.0;
+    float wallCutoff = 1.0f;
+    float lowpassCutoff = 1.0f;
+    float directGain = 1.0f;
+    float directCutoff = 1.0f;
+    std::uint32_t rayCount = 0;
+};
+
 // Portable port of upstream SoundPhysics.evaluateEnvironment/calculateOcclusion/
 // runOcclusion/ReflectedAudio. Platform world access and OpenAL calls are separate.
 class AcousticEvaluator final {
@@ -86,6 +121,14 @@ public:
     static AcousticResult evaluate(const IBlockWorld& world,
                                    const SoundPhysicsConfig& config,
                                    const SoundInput& input) noexcept;
+
+    // Lightweight per-source direct obstruction evaluation (zero environment bounce
+    // rays) honoring every independent/combined SPZR occlusion toggle.
+    static DirectOcclusionResult evaluateDirectOcclusion(
+        const IBlockWorld& world,
+        const SoundPhysicsConfig& config,
+        const SoundInput& input,
+        OcclusionModeFlags modes) noexcept;
 };
 
 } // namespace sprbedrock::spr

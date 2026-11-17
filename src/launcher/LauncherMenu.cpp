@@ -123,7 +123,18 @@ bool retryReady() noexcept {
 }
 
 bool parseBool(std::string_view text) noexcept {
-    return text == "true" || text == "1" || text == "on";
+    if (text == "1") return true;
+    auto eqIgnoreCase = [](std::string_view a, std::string_view b) noexcept {
+        if (a.size() != b.size()) return false;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            char ca = a[i];
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+            if (ca != b[i]) return false;
+        }
+        return true;
+    };
+    return eqIgnoreCase(text, "true") || eqIgnoreCase(text, "on") ||
+           eqIgnoreCase(text, "yes");
 }
 
 abi::ConfigEntry toggleEntry(std::string key, std::string displayName) {
@@ -146,18 +157,36 @@ struct CardSpec {
     void (*applyKey)(std::string_view key, bool on); // config sink (may be null)
 };
 
-void applyReverb(bool on) { sprbedrock::bedrock::FeatureState::instance().setReverb(on); }
-void applyEcho(bool on) { sprbedrock::bedrock::FeatureState::instance().setEcho(on); }
-void applyOcclusion(bool on) { sprbedrock::bedrock::FeatureState::instance().setOcclusion(on); }
+void applyReverb(bool on) {
+    sprbedrock::bedrock::FeatureState::instance().setReverb(on);
+    SPZR_LOGI("feature toggle: spzr.reverb = {}", on);
+}
+void applyEcho(bool on) {
+    sprbedrock::bedrock::FeatureState::instance().setEcho(on);
+    SPZR_LOGI("feature toggle: spzr.echo = {}", on);
+}
+void applyOcclusion(bool on) {
+    sprbedrock::bedrock::FeatureState::instance().setOcclusion(on);
+    SPZR_LOGI("feature toggle: spzr.occlusion = {}", on);
+}
 void applyOcclusionVolume(bool on) {
     sprbedrock::bedrock::FeatureState::instance().setOcclusionVolume(on);
+    SPZR_LOGI("feature toggle: spzr.occlusion_volume = {}", on);
 }
-void applyDoppler(bool on) { sprbedrock::bedrock::FeatureState::instance().setDoppler(on); }
+void applyDoppler(bool on) {
+    sprbedrock::bedrock::FeatureState::instance().setDoppler(on);
+    SPZR_LOGI("feature toggle: spzr.doppler = {}", on);
+}
 
 void applyOcclusionConfig(std::string_view key, bool on) {
     auto& state = sprbedrock::bedrock::FeatureState::instance();
-    if (key == "soundOcclusion") state.setSoundOcclusion(on);
-    else if (key == "occlusionLowpass") state.setOcclusionLowpass(on);
+    if (key == "soundOcclusion") {
+        state.setSoundOcclusion(on);
+        SPZR_LOGI("feature toggle: spzr.occlusion.soundOcclusion = {}", on);
+    } else if (key == "occlusionLowpass") {
+        state.setOcclusionLowpass(on);
+        SPZR_LOGI("feature toggle: spzr.occlusion.occlusionLowpass = {}", on);
+    }
 }
 
 constexpr std::array<CardSpec, 5> kCards{{
@@ -166,13 +195,15 @@ constexpr std::array<CardSpec, 5> kCards{{
     {"spzr.echo", "Echo", "SPR reflected-echo feature toggle.", true, false,
      &applyEcho, nullptr},
     {"spzr.occlusion", "Occlusion",
-     "Controls obstruction and muffling. Occlusion Volume is a separate effect module.",
+     "Controls obstruction attenuation and low-pass wall muffling. "
+     "Occlusion Volume is a separate effect module.",
      true, true, &applyOcclusion, &applyOcclusionConfig},
     {"spzr.occlusion_volume", "Occlusion Volume",
-     "EFX: sets the direct loudness remaining for sounds behind obstacles. "
-     "Clear-path sounds are unchanged.",
+     "EFX: scales down direct loudness for 3D sounds behind walls and obstacles. "
+     "Clear-path and UI sounds stay untouched.",
      true, false, &applyOcclusionVolume, nullptr},
-    {"spzr.doppler", "Doppler Effect", "SPR moving-source Doppler feature toggle.", false,
+    {"spzr.doppler", "Doppler Effect",
+     "Physical 3D Doppler pitch shift for moving sounds and player movement.", true,
      false, &applyDoppler, nullptr},
 }};
 
@@ -273,9 +304,13 @@ bool configValue(std::string_view moduleId, std::string_view key, bool fallback)
     const sprbedrock::bedrock::FeatureSnapshot snap =
         sprbedrock::bedrock::FeatureState::instance().get();
     if (moduleId == "spzr.occlusion") {
+        if (key.empty()) return snap.occlusion;
         if (key == "soundOcclusion") return snap.soundOcclusion;
         if (key == "occlusionLowpass") return snap.occlusionLowpass;
     }
+    if (moduleId == "spzr.occlusion_volume" && key.empty()) return snap.occlusionVolume;
+    if (moduleId == "spzr.doppler" && key.empty()) return snap.doppler;
+    if (moduleId == "spzr.echo" && key.empty()) return snap.echo;
     if (moduleId == "spzr.reverb" && key.empty()) return snap.reverb;
     return fallback;
 }

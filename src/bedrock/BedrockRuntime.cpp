@@ -33,7 +33,6 @@ using SolidFn = BedrockBlockWorld::SolidFn;
 constexpr std::size_t kClientInstanceGetRegionSlot = 31;
 constexpr std::size_t kClientInstanceGetLocalPlayerSlot = 32;
 constexpr std::size_t kActorStateVectorComponentOffset = 0x208;
-constexpr double kEyeHeight = 1.62;
 constexpr double kWorldLimit = 30'000'000.0;
 
 // Uniquely verified against Bedrock 1.26.52.x AArch64 libminecraftpe.so.
@@ -193,6 +192,8 @@ bool BedrockRuntime::disable() noexcept {
     enabled_.store(false, std::memory_order_release);
     diagnosedHookRejected_ = false;
     roomController_.withdraw();
+    listenerVelocity_.reset();
+    hadOcclusionModeSnapshot_ = false;
     hadValidAcousticInputs_ = false;
     audio::FmodMasterEfxBridge::stop();
     audio::FmodSourceOcclusion::stop();
@@ -502,13 +503,19 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         }
         const auto occlusion = audio::FmodSourceOcclusion::status();
         static std::uint32_t shownOcclusionSources = 0;
+        static std::uint64_t shownDopplerUpdates = 0;
         static bool showedOcclusionProcessing = false;
         if (occlusion.attachedSources != shownOcclusionSources ||
+            occlusion.dopplerUpdates != shownDopplerUpdates ||
             (!showedOcclusionProcessing && occlusion.processedBlocks > 0)) {
-            SPZR_LOGI("FMOD source occlusion DSP: sources={}, processed={}, worldEvaluations={}",
+            SPZR_LOGI("FMOD source occlusion/doppler: sources={}, processed={}, "
+                      "evals={}, gain={:.2f}, cutoff={:.2f}, doppler={:.3f} (updates={}, pitchCtrl={})",
                       occlusion.attachedSources, occlusion.processedBlocks,
-                      occlusion.evaluatedSources);
+                      occlusion.evaluatedSources, occlusion.lastGain,
+                      occlusion.lastCutoff, occlusion.lastDopplerPitch,
+                      occlusion.dopplerUpdates, occlusion.pitchControlAvailable);
             shownOcclusionSources = occlusion.attachedSources;
+            shownDopplerUpdates = occlusion.dopplerUpdates;
             showedOcclusionProcessing = occlusion.processedBlocks > 0;
         }
     }
@@ -519,6 +526,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
     player_.store(player, std::memory_order_release);
 
     spr::Vec3 position{};
+    spr::Vec3 velocityAnchor{};
     bool havePosition = false;
     void* component = nullptr;
     GamePosition raw{};
@@ -530,8 +538,29 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                           std::isfinite(raw.z) && std::abs(raw.x) < kWorldLimit &&
                           std::abs(raw.y) < kWorldLimit && std::abs(raw.z) < kWorldLimit;
     if (valuesOk) {
-        position = {raw.x, raw.y + kEyeHeight, raw.z};
+        // Bedrock LocalPlayer StateVectorComponent::mPos already includes the 1.62 m
+        // standing height offset (verified against FMOD listener coordinates in live
+        // 1.26.52 telemetry). Do not add a second +1.62 m offset or the listener ends
+        // up inside the ceiling of 2-3 block rooms and misses ceiling/wall occlusion.
+        position = {raw.x, raw.y, raw.z};
+        velocityAnchor = position;
         havePosition = true;
+        // In first-person sneaking/swimming/crawling, FMOD's listener tracks the true
+        // lowered camera ear height while remaining horizontally co-located with the
+        // player; ignore third-person cameras displaced > 1.2 m from the player body.
+        if (audio::FmodSourceTap::installed()) {
+            const auto tap = audio::FmodSourceTap::snapshot();
+            if (tap.listenerUpdates > 0 && std::isfinite(tap.listenerX) &&
+                std::isfinite(tap.listenerY) && std::isfinite(tap.listenerZ) &&
+                (tap.listenerX != 0.0f || tap.listenerY != 0.0f || tap.listenerZ != 0.0f)) {
+                const double dx = static_cast<double>(tap.listenerX) - position.x;
+                const double dy = static_cast<double>(tap.listenerY) - position.y;
+                const double dz = static_cast<double>(tap.listenerZ) - position.z;
+                if ((dx * dx + dz * dz) <= (1.2 * 1.2) && std::abs(dy) <= 1.5) {
+                    position = {tap.listenerX, tap.listenerY, tap.listenerZ};
+                }
+            }
+        }
     }
 
     void* region = (player != nullptr)
@@ -582,6 +611,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                 (candidate.x != 0.0 || candidate.y != 0.0 || candidate.z != 0.0);
             if (plausible) {
                 position = candidate;
+                velocityAnchor = candidate;
                 havePosition = true;
                 listenerFromFmod = true;
                 static bool announcedFmodListener = false;
@@ -658,50 +688,120 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
     const auto measurementNow = std::chrono::steady_clock::now();
     const double nowSeconds =
         std::chrono::duration<double>(measurementNow.time_since_epoch()).count();
+    // Use the exact same CLOCK_MONOTONIC timebase as FmodSourceTap so per-source
+    // idle decay and finite-difference velocities share one clock authority.
+    const std::uint64_t monoNs = audio::FmodSourceTap::nowMonotonicNs();
+    const double kinNowSec =
+        (monoNs > 0) ? (static_cast<double>(monoNs) * 1.0e-9) : nowSeconds;
     const auto features = FeatureState::instance().get();
     void* fmodSystem = audio::FmodSourceTap::latestSystem();
+    const bool inLoadedWorld = havePosition && player != nullptr && region != nullptr;
     const bool inputsValid = havePosition && region != nullptr && world_.available();
     const bool regionChanged = (region != priorRegion);
 
-    // Only adopt/evaluate per-channel occlusion when actively inside a valid world and
-    // occlusion is enabled; main-menu clicks and menu music stay untouched.
-    if (inputsValid && audio::FmodSourceTap::installed()) {
-        const bool wantOcclusion = features.occlusion && features.soundOcclusion &&
-                                   (features.occlusionVolume || features.occlusionLowpass);
-        if (!wantOcclusion) {
-            if (audio::FmodSourceOcclusion::status().attachedSources > 0) {
-                audio::FmodSourceOcclusion::stop();
-            }
-        } else {
-            void* channel = audio::FmodSourceTap::consumePendingChannel();
-            if (fmodSystem != nullptr) {
-                audio::FmodSourceOcclusion::setListenerPosition(position);
-                if (channel != nullptr &&
-                    audio::FmodSourceOcclusion::adoptChannel(fmodSystem, channel)) {
-                    float sx = 0.0f;
-                    float sy = 0.0f;
-                    float sz = 0.0f;
-                    if (audio::FmodSourceTap::findChannelPosition(channel, sx, sy, sz)) {
-                        audio::FmodSourceOcclusion::setSourcePosition(
-                            channel, spr::Vec3{sx, sy, sz});
-                    }
-                }
-                audio::FmodSourceTap::drainChannelPositions(
-                    [](void* ch, float sx, float sy, float sz) noexcept {
-                        audio::FmodSourceOcclusion::setSourcePosition(
-                            ch, spr::Vec3{sx, sy, sz});
-                    });
-            }
-            if ((frame % 5U) == 0U) {
-                const auto config = FeatureState::instance().applyTo(spr::SoundPhysicsConfig{});
-                audio::FmodSourceOcclusion::update(world_, config);
+    // Compute smooth, teleport-safe listener velocity for 3D Doppler. Reset on world
+    // exit or dimension/region transitions so teleports never produce pitch spikes.
+    spr::Vec3 listenerVel{};
+    if (!inLoadedWorld) {
+        listenerVelocity_.reset();
+    } else if (regionChanged || !listenerVelocity_.initialized()) {
+        listenerVelocity_.resetTo(velocityAnchor, kinNowSec);
+    } else {
+        listenerVel = listenerVelocity_.observe(
+            velocityAnchor, kinNowSec, audio::doppler::kMaxListenerSpeed);
+        // Honor explicit non-zero FMOD listener velocity if the host ever provides one.
+        if (listenerVel.lengthSquared() < 1.0e-4 && audio::FmodSourceTap::installed()) {
+            const auto tap = audio::FmodSourceTap::snapshot();
+            const spr::Vec3 fv{tap.listenerVx, tap.listenerVy, tap.listenerVz};
+            if (audio::doppler::finiteVec(fv) && fv.lengthSquared() > 0.25 &&
+                fv.lengthSquared() <=
+                    audio::doppler::kMaxListenerSpeed * audio::doppler::kMaxListenerSpeed) {
+                listenerVel = fv;
             }
         }
+    }
+
+    // Drive ALL per-source occlusion modes (Occlusion, Sound Occlusion, Occlusion
+    // Lowpass, independent Occlusion Volume) and 3D Doppler Effect strictly on explicit
+    // 3D world channels while in a loaded world; 2D/UI/menu sounds are never attached.
+    const spr::OcclusionModeFlags occModes = inputsValid
+        ? features.occlusionModes()
+        : spr::OcclusionModeFlags{false, false, false, false};
+    const bool wantOcclusion = inputsValid && occModes.anyEnabled();
+    const bool wantDoppler = inLoadedWorld && features.doppler;
+    const bool wantPerSource =
+        audio::FmodSourceTap::installed() && (wantOcclusion || wantDoppler);
+
+    audio::FmodSourceOcclusion::setArmed(wantPerSource);
+
+    if (!wantPerSource) {
+        hadOcclusionModeSnapshot_ = false;
+        if (audio::FmodSourceOcclusion::status().attachedSources > 0) {
+            audio::FmodSourceOcclusion::stop();
+        }
+    } else {
+        if (fmodSystem != nullptr) {
+            audio::FmodSourceOcclusion::setListenerKinematics(
+                position, listenerVel, kinNowSec);
+            static std::atomic<void*> s_adoptSystem{nullptr};
+            s_adoptSystem.store(fmodSystem, std::memory_order_release);
+            audio::FmodSourceTap::drainPendingChannels([](void* ch) noexcept {
+                void* sys = s_adoptSystem.load(std::memory_order_acquire);
+                if (sys == nullptr || ch == nullptr) return;
+                if (audio::FmodSourceOcclusion::adoptChannel(sys, ch)) {
+                    audio::FmodChannelKinematics kin{};
+                    if (audio::FmodSourceTap::findChannelKinematics(ch, kin)) {
+                        audio::FmodSourceOcclusion::setSourceKinematics(
+                            ch, spr::Vec3{kin.x, kin.y, kin.z},
+                            spr::Vec3{kin.vx, kin.vy, kin.vz},
+                            kin.hasVelocity, kin.timeSeconds);
+                    }
+                }
+            });
+            audio::FmodSourceTap::drainChannelKinematics(
+                [](void* ch, const audio::FmodChannelKinematics& kin) noexcept {
+                    audio::FmodSourceOcclusion::setSourceKinematics(
+                        ch, spr::Vec3{kin.x, kin.y, kin.z},
+                        spr::Vec3{kin.vx, kin.vy, kin.vz},
+                        kin.hasVelocity, kin.timeSeconds);
+                });
+        }
+
+        const bool modesChanged =
+            !hadOcclusionModeSnapshot_ ||
+            occModes.occlusionModule != lastOcclusionModes_.occlusionModule ||
+            occModes.soundOcclusion != lastOcclusionModes_.soundOcclusion ||
+            occModes.occlusionLowpass != lastOcclusionModes_.occlusionLowpass ||
+            occModes.occlusionVolume != lastOcclusionModes_.occlusionVolume;
+        lastOcclusionModes_ = occModes;
+        hadOcclusionModeSnapshot_ = true;
+
+        if (wantOcclusion) {
+            // Evaluate immediately on first frame for newly positioned 3D sounds and
+            // on any live Mod Menu toggle change, plus every 3 frames (~20 Hz) for
+            // continuous wall/doorway/moving-entity tracking.
+            if (modesChanged ||
+                audio::FmodSourceOcclusion::hasPendingInitialOcclusion() ||
+                (frame % 3U) == 0U) {
+                const auto config =
+                    FeatureState::instance().applyTo(spr::SoundPhysicsConfig{});
+                audio::FmodSourceOcclusion::update(world_, config, occModes);
+            }
+        } else if (modesChanged) {
+            // All occlusion modes toggled off while Doppler stays enabled: restore
+            // flat unity direct gain and open filter immediately.
+            audio::FmodSourceOcclusion::clearOcclusionTargets();
+        }
+
+        // Frame-rate 3D Doppler update (zero world raycasts; restores original channel
+        // base pitch immediately when Doppler is toggled off).
+        audio::FmodSourceOcclusion::updateDoppler(kinNowSec, wantDoppler);
     }
 
     if (!inputsValid) {
         if (hadValidAcousticInputs_ || regionChanged) {
             hadValidAcousticInputs_ = false;
+            hadOcclusionModeSnapshot_ = false;
             roomController_.withdraw();
             // Stop new wet input immediately; AcousticPermission preserves any active
             // tail across its bounded 3 s window and fades the wet return to zero.

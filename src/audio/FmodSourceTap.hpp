@@ -5,6 +5,13 @@
 
 namespace sprbedrock::audio {
 
+struct FmodChannelKinematics {
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    float vx = 0.0f, vy = 0.0f, vz = 0.0f;
+    bool hasVelocity = false;
+    double timeSeconds = 0.0;
+};
+
 struct FmodSourceTapSnapshot {
     std::uint64_t playSoundCalls = 0;
     std::uint64_t positionedSources = 0;
@@ -12,6 +19,7 @@ struct FmodSourceTapSnapshot {
     std::uintptr_t lastChannel = 0;
     float sourceX = 0.0f, sourceY = 0.0f, sourceZ = 0.0f;
     float listenerX = 0.0f, listenerY = 0.0f, listenerZ = 0.0f;
+    float listenerVx = 0.0f, listenerVy = 0.0f, listenerVz = 0.0f;
     std::uint64_t uiSoundCalls = 0;
     std::uint64_t explicit3DWorldCandidates = 0;
     std::uint64_t unknownModeCalls = 0;
@@ -67,11 +75,25 @@ public:
     // a one-shot consumer so FmodSourceOcclusion never re-adopts stale finished handles.
     static void* latestChannel() noexcept;
     static void* consumePendingChannel() noexcept;
-    // Lock-free lookup and incremental drain of per-channel 3D coordinates captured
-    // in ChannelControl::set3DAttributes so FmodSourceOcclusion tracks real world sources.
+    // Lock-free drain of ALL newly spawned explicit 3D channels (never drops multi-sound
+    // same-tick bursts and never replays stale finished handles).
+    static void drainPendingChannels(void (*visitor)(void* channel) noexcept) noexcept;
+    // Lock-free lookup and incremental drain of per-channel 3D position + velocity
+    // captured in ChannelControl::set3DAttributes for occlusion and Doppler tracking.
     static bool findChannelPosition(void* channel, float& x, float& y, float& z) noexcept;
+    static bool findChannelKinematics(void* channel, FmodChannelKinematics& out) noexcept;
     static void drainChannelPositions(
         void (*visitor)(void* channel, float x, float y, float z) noexcept) noexcept;
+    static void drainChannelKinematics(
+        void (*visitor)(void* channel, const FmodChannelKinematics& kin) noexcept) noexcept;
+#if defined(SPZR_HOST_TEST)
+    // Host-test seams exercising the exact lock-free 3D channel & kinematics rings.
+    static void recordWorld3DChannelForTest(void* channel) noexcept;
+    static void recordChannel3DForTest(void* channel, float x, float y, float z,
+                                       float vx, float vy, float vz, bool hasVel,
+                                       double timeSec) noexcept;
+    static void resetChannelRingsForTest() noexcept;
+#endif
     static FmodSourceTapSnapshot snapshot() noexcept;
 };
 
