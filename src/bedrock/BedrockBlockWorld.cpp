@@ -11,6 +11,8 @@ namespace sprbedrock::bedrock {
 namespace {
 constexpr double kEpsilon = 1.0e-9;
 constexpr int kMaxVoxelSteps = 4096;
+constexpr int kMinBuildY = -64;
+constexpr int kMaxBuildYExclusive = 320;
 
 int floorToInt(double v) noexcept {
     if (!std::isfinite(v) || v < static_cast<double>(std::numeric_limits<int>::min()) ||
@@ -52,12 +54,12 @@ bool BedrockBlockWorld::solidAt(spr::BlockPos block) const noexcept {
     const auto fn = solidFunction_.load(std::memory_order_acquire);
     void* region = region_.load(std::memory_order_acquire);
     if (!fn || !region || !onGameThread()) return false;
-    if (std::abs(static_cast<long long>(block.x)) > 30'000'000LL ||
-        std::abs(static_cast<long long>(block.y)) > 4096LL ||
+    if (block.y < kMinBuildY || block.y >= kMaxBuildYExclusive ||
+        std::abs(static_cast<long long>(block.x)) > 30'000'000LL ||
         std::abs(static_cast<long long>(block.z)) > 30'000'000LL) {
         return false;
     }
-    const std::int32_t position[3] = {block.x, block.y, block.z};
+    alignas(4) const std::int32_t position[3] = {block.x, block.y, block.z};
     return fn(region, position);
 }
 
@@ -87,6 +89,10 @@ spr::RayHit BedrockBlockWorld::raycast(spr::Vec3 from, spr::Vec3 to,
     double t = 0.0;
     spr::Vec3 normal{};
     for (int i = 0; i < kMaxVoxelSteps && t <= 1.0; ++i) {
+        if ((cell.y >= kMaxBuildYExclusive && stepY >= 0) ||
+            (cell.y < kMinBuildY && stepY <= 0)) {
+            return miss;
+        }
         if ((!ignore || !same(cell, *ignore)) && solidAt(cell)) {
             if (normal.lengthSquared() < kEpsilon) {
                 const double ax = std::abs(d.x), ay = std::abs(d.y), az = std::abs(d.z);

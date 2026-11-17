@@ -95,13 +95,15 @@ UnlockDspFn g_unlockDsp = nullptr;
 // DSP read callback: runs on FMOD's mixer thread. No allocation, no locks, no
 // world access, no logging.
 Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
-                    int channels, int* /*outChannels*/) noexcept {
-    if (out == nullptr) return 1;
+                    int channels, int* outChannels) noexcept {
+    if (out == nullptr || channels <= 0) return 1;
+    if (outChannels != nullptr) *outChannels = channels;
+    if (frames == 0) return 0;
     // FMOD normally passes the same buffer for in/out, but the host harness passes
     // separate ones. Normalise both cases: `out` always starts as a true copy of the
     // input, so the flat pass-through path below cannot leave stale audio behind.
     const std::size_t sampleCount = static_cast<std::size_t>(frames) * static_cast<std::size_t>(channels);
-    if (in != nullptr && in != out) std::memcpy(out, in, sampleCount * sizeof(float));
+    if (in != nullptr && in != out) std::memmove(out, in, sampleCount * sizeof(float));
     const float* src = out;
     auto* slot = (state != nullptr) ? static_cast<Slot*>(state->pluginData) : nullptr;
     if (slot == nullptr) return 0; // pass-through

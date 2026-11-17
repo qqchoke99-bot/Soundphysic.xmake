@@ -40,11 +40,13 @@ void* g_library = nullptr;
 void* g_playTarget = nullptr;
 void* g_sourceTarget = nullptr;
 void* g_listenerTarget = nullptr;
-std::atomic<PlaySoundFn> g_playOriginal{nullptr};
+// Static-lifetime raw pointers published BEFORE each detour goes live and kept
+// valid across any preloader hook-chain updates.
+void* g_playOriginalRaw = nullptr;
+void* g_sourceOriginalRaw = nullptr;
+void* g_listenerOriginalRaw = nullptr;
 std::atomic<GetChannelModeFn> g_getChannelMode{nullptr};
 std::atomic<GetSoundNameFn> g_getSoundName{nullptr};
-std::atomic<Set3DAttributesFn> g_sourceOriginal{nullptr};
-std::atomic<Set3DListenerFn> g_listenerOriginal{nullptr};
 std::atomic<bool> g_installed{false};
 std::atomic<void*> g_latestSystem{nullptr};
 std::atomic<std::uint64_t> g_playCalls{0};
@@ -96,14 +98,20 @@ std::uint64_t monotonicNs() noexcept {
 }
 
 Result playSoundDetour(void* system, void* sound, void* group, bool paused,
-                       void** channelOut) {
-    const auto original = g_playOriginal.load(std::memory_order_acquire);
-    if (!original) return -1;
-    g_latestSystem.store(system, std::memory_order_release);
+                       void** channelOut) noexcept {
+    const auto original = reinterpret_cast<PlaySoundFn>(
+        __atomic_load_n(&g_playOriginalRaw, __ATOMIC_ACQUIRE));
+    if (!original) {
+        if (channelOut) *channelOut = nullptr;
+        return 1;
+    }
+    if (system != nullptr) {
+        g_latestSystem.store(system, std::memory_order_release);
+    }
     const Result result = original(system, sound, group, paused, channelOut);
+    if (!g_installed.load(std::memory_order_acquire)) return result;
     if (result == 0 && channelOut && *channelOut) {
         void* const channel = *channelOut;
-        g_lastChannel.store(reinterpret_cast<std::uintptr_t>(channel), std::memory_order_relaxed);
         g_playCalls.fetch_add(1, std::memory_order_relaxed);
 
         unsigned int mode = 0;
@@ -121,27 +129,20 @@ Result playSoundDetour(void* system, void* sound, void* group, bool paused,
         }
         const bool uiName = nameKnown && isMenuOrUiSoundId(soundName);
         const bool ui2D = modeKnown && (mode & kFmodMode2D) != 0;
+        const bool explicit3D = modeKnown && (mode & kFmodMode3D) != 0 && !(ui2D || uiName);
 
-        // Attach a per-channel DSP so this channel's audio can be rendered on its own.
-        //
-        // This is the step that was missing, and it is why the per-source renderer has
-        // reported rendered=0 on every device session: FmodChannelTap::attach() existed
-        // and worked, but nothing ever called it, so no channel ever carried a tap and
-        // the renderer was never handed a single block. Per-source rendering needs
-        // positions from the world query; attaching a tap needs only the Channel pointer
-        // and the System pointer, both of which are right here.
-        //
-        // 2D/menu channels are deliberately EXCLUDED: a tap exists so a sound can be
-        // given its own room, and menu audio must never get one. Skipping them here is
-        // the per-sound decision the master bus can never make.
-        if (!(ui2D || uiName) && modeKnown) {
+        // Only explicit 3D world channels may receive per-channel taps or occlusion;
+        // 2D, menu, music, and unclassified streams remain untouched.
+        if (explicit3D) {
+            g_lastChannel.store(reinterpret_cast<std::uintptr_t>(channel),
+                                std::memory_order_relaxed);
             FmodChannelTap::attach(system, channel, nullptr);
         }
 
         if (ui2D || uiName) {
             g_uiSoundCalls.fetch_add(1, std::memory_order_relaxed);
             g_lastUiSoundNs.store(monotonicNs(), std::memory_order_relaxed);
-        } else if (modeKnown && (mode & kFmodMode3D) != 0) {
+        } else if (explicit3D) {
             g_world3DCandidates.fetch_add(1, std::memory_order_relaxed);
         } else {
             g_unknownModeCalls.fetch_add(1, std::memory_order_relaxed);
@@ -151,10 +152,12 @@ Result playSoundDetour(void* system, void* sound, void* group, bool paused,
 }
 
 Result set3DAttributesDetour(void* control, const FmodVector* position,
-                             const FmodVector* velocity) {
-    const auto original = g_sourceOriginal.load(std::memory_order_acquire);
-    if (!original) return -1;
+                             const FmodVector* velocity) noexcept {
+    const auto original = reinterpret_cast<Set3DAttributesFn>(
+        __atomic_load_n(&g_sourceOriginalRaw, __ATOMIC_ACQUIRE));
+    if (!original) return 0;
     const Result result = original(control, position, velocity);
+    if (!g_installed.load(std::memory_order_acquire)) return result;
     if (result == 0 && position) {
         g_sourceX.store(position->x, std::memory_order_relaxed);
         g_sourceY.store(position->y, std::memory_order_relaxed);
@@ -166,12 +169,16 @@ Result set3DAttributesDetour(void* control, const FmodVector* position,
 
 Result set3DListenerDetour(void* system, int listener,
                            const FmodVector* position, const FmodVector* velocity,
-                           const FmodVector* forward, const FmodVector* up) {
-    const auto original = g_listenerOriginal.load(std::memory_order_acquire);
-    if (!original) return -1;
-    g_latestSystem.store(system, std::memory_order_release);
+                           const FmodVector* forward, const FmodVector* up) noexcept {
+    const auto original = reinterpret_cast<Set3DListenerFn>(
+        __atomic_load_n(&g_listenerOriginalRaw, __ATOMIC_ACQUIRE));
+    if (!original) return 0;
+    if (system != nullptr) {
+        g_latestSystem.store(system, std::memory_order_release);
+    }
     const Result result = original(system, listener, position, velocity, forward, up);
-    if (result == 0 && position) {
+    if (!g_installed.load(std::memory_order_acquire)) return result;
+    if (result == 0 && position && listener == 0) {
         g_listenerX.store(position->x, std::memory_order_relaxed);
         g_listenerY.store(position->y, std::memory_order_relaxed);
         g_listenerZ.store(position->z, std::memory_order_relaxed);
@@ -180,8 +187,9 @@ Result set3DListenerDetour(void* system, int listener,
     return result;
 }
 
-bool installOne(void* target, void* detour, void** original) noexcept {
-    return target && sprbedrock::memory::hook(target, detour, original) == 0 && *original;
+bool installOne(void* target, void* detour, void** originalSlot) noexcept {
+    return target && sprbedrock::memory::hook(target, detour, originalSlot) == 0 &&
+           __atomic_load_n(originalSlot, __ATOMIC_ACQUIRE) != nullptr;
 }
 
 } // namespace
@@ -217,30 +225,40 @@ bool FmodSourceTap::install() noexcept {
     recordWords(g_playWords, play);
     recordWords(g_sourceWords, source3D);
 
-    void* originalPlay = nullptr;
-    void* originalSource = nullptr;
-    void* originalListener = nullptr;
-    if (!installOne(play, reinterpret_cast<void*>(&playSoundDetour), &originalPlay)) {
+    // Publish optional classification exports before any detour goes live.
+    g_getChannelMode.store(reinterpret_cast<GetChannelModeFn>(getMode), std::memory_order_release);
+    g_getSoundName.store(reinterpret_cast<GetSoundNameFn>(getSoundName), std::memory_order_release);
+    g_modeQueryAvailable.store(getMode != nullptr, std::memory_order_relaxed);
+    g_soundNameQueryAvailable.store(getSoundName != nullptr, std::memory_order_relaxed);
+
+    __atomic_store_n(&g_playOriginalRaw, nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_sourceOriginalRaw, nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_listenerOriginalRaw, nullptr, __ATOMIC_RELEASE);
+
+    if (!installOne(play, reinterpret_cast<void*>(&playSoundDetour), &g_playOriginalRaw)) {
         recordFailure("playSound detour refused");
         SPRZ_LOGW("FMOD tap: detour install failed on playSound at {} (see prologue words)",
                   play);
         dlclose(library);
         return false;
     }
-    if (!installOne(source3D, reinterpret_cast<void*>(&set3DAttributesDetour), &originalSource)) {
+    if (!installOne(source3D, reinterpret_cast<void*>(&set3DAttributesDetour), &g_sourceOriginalRaw)) {
         recordFailure("set3DAttributes detour refused");
         SPRZ_LOGW("FMOD tap: detour install failed on set3DAttributes at {} (see prologue words)",
                   source3D);
         sprbedrock::memory::unhook(play, reinterpret_cast<void*>(&playSoundDetour));
+        __atomic_store_n(&g_playOriginalRaw, nullptr, __ATOMIC_RELEASE);
         dlclose(library);
         return false;
     }
-    if (!installOne(listener3D, reinterpret_cast<void*>(&set3DListenerDetour), &originalListener)) {
+    if (!installOne(listener3D, reinterpret_cast<void*>(&set3DListenerDetour), &g_listenerOriginalRaw)) {
         recordFailure("set3DListenerAttributes detour refused");
         SPRZ_LOGW("FMOD tap: detour install failed on set3DListenerAttributes at {} "
                   "(see prologue words)", listener3D);
         sprbedrock::memory::unhook(source3D, reinterpret_cast<void*>(&set3DAttributesDetour));
         sprbedrock::memory::unhook(play, reinterpret_cast<void*>(&playSoundDetour));
+        __atomic_store_n(&g_sourceOriginalRaw, nullptr, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_playOriginalRaw, nullptr, __ATOMIC_RELEASE);
         dlclose(library);
         return false;
     }
@@ -249,13 +267,6 @@ bool FmodSourceTap::install() noexcept {
     g_playTarget = play;
     g_sourceTarget = source3D;
     g_listenerTarget = listener3D;
-    g_playOriginal.store(reinterpret_cast<PlaySoundFn>(originalPlay), std::memory_order_release);
-    g_getChannelMode.store(reinterpret_cast<GetChannelModeFn>(getMode), std::memory_order_release);
-    g_getSoundName.store(reinterpret_cast<GetSoundNameFn>(getSoundName), std::memory_order_release);
-    g_modeQueryAvailable.store(getMode != nullptr, std::memory_order_relaxed);
-    g_soundNameQueryAvailable.store(getSoundName != nullptr, std::memory_order_relaxed);
-    g_sourceOriginal.store(reinterpret_cast<Set3DAttributesFn>(originalSource), std::memory_order_release);
-    g_listenerOriginal.store(reinterpret_cast<Set3DListenerFn>(originalListener), std::memory_order_release);
     g_installed.store(true, std::memory_order_release);
     recordFailure("");
     return true;
@@ -268,9 +279,10 @@ void FmodSourceTap::uninstall() noexcept {
     if (g_sourceTarget) sprbedrock::memory::unhook(g_sourceTarget, reinterpret_cast<void*>(&set3DAttributesDetour));
     if (g_playTarget) sprbedrock::memory::unhook(g_playTarget, reinterpret_cast<void*>(&playSoundDetour));
     g_listenerTarget = g_sourceTarget = g_playTarget = nullptr;
-    g_listenerOriginal.store(nullptr, std::memory_order_release);
-    g_sourceOriginal.store(nullptr, std::memory_order_release);
-    g_playOriginal.store(nullptr, std::memory_order_release);
+    __atomic_store_n(&g_listenerOriginalRaw, nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_sourceOriginalRaw, nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_playOriginalRaw, nullptr, __ATOMIC_RELEASE);
+    g_lastChannel.store(0, std::memory_order_relaxed);
     g_getChannelMode.store(nullptr, std::memory_order_release);
     g_getSoundName.store(nullptr, std::memory_order_release);
     g_modeQueryAvailable.store(false, std::memory_order_relaxed);

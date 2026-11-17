@@ -26,6 +26,10 @@ public:
     bool enable() noexcept;
     bool disable() noexcept;
     bool unload() noexcept;
+    bool isHookActive() const noexcept {
+        return hookInstalled_.load(std::memory_order_acquire) &&
+               enabled_.load(std::memory_order_acquire);
+    }
     RuntimeState state() const noexcept;
     BedrockBlockWorld& world() noexcept { return world_; }
     // Invoked only by the ClientInstanceUpdate detour, on Bedrock's game thread.

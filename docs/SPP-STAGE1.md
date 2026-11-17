@@ -48,3 +48,15 @@ Untouched upstream baselines `SPRZ-EFX-0.1.8.6-beta-source.zip` and `SPRZ-EFX-0.
 - Game-thread budget benchmark (`directional_room_controller_test`): 118–232 ray segments, 1,157–16,102 voxel checks, ~15–110 us average host execution time per 500 ms update (2 Hz).
 - AddressSanitizer + UndefinedBehaviorSanitizer (`-fsanitize=address,undefined -UNDEBUG`): PASS on directional room controller, SPP stage 1, acoustic permission, multi-VMA segment clip, signature gap, Bedrock world adapter, probe, raycast, send smoothing, live multi-threaded OpenAL gate lifecycle (`core` + `tail`), and per-source renderer (`wet` + `cap`).
 - Android `arm64-v8a` NDK cross-compile & `.levipack` packaging verified via GitHub Actions workflow (`c++_static`, `-Wl,-z,max-page-size=16384`, `-Wl,--no-undefined`).
+
+## Android 14 crash & stability fixes in 0.1.8.9
+
+1. **Seccomp `SIGSYS` fix (`include/sprz/SafeRead.hpp`, `src/bedrock/BedrockRuntime.cpp`):** Removed `syscall(SYS_process_vm_readv, ...)` — blocked by Android 14 `untrusted_app` seccomp-BPF, which killed the process immediately on frame 1 of `onClientUpdate()` right after `ClientInstanceUpdate` attached for the first time in `0.1.8.8`. Replaced with a thread-local nonblocking POSIX `pipe2`/`write`/`read` probe supporting ARM64 TBI / Scudo `0xb4` tagged pointers and rejecting null, misaligned, `PROT_NONE`, and unmapped pages cleanly via `EFAULT` with zero signals.
+2. **Hook chaining, ARMv9 BTI & zero-window trampoline publication (`src/bedrock/InlineHook.cpp`, `src/bedrock/Arm64Prologue.hpp`, `src/bedrock/Arm64Reloc.hpp`, `src/bedrock/BedrockRuntime.cpp`, `src/audio/FmodSourceTap.cpp`):**
+   - Delegate Android detours to LeviLauncher's `pl::memory::hook`/`unhook` when present (chained multi-mod hooks + BTI/PAC-safe GlossHook), with hardened inline fallback scanning 4 MiB steps inside `±124 MiB` for BTI-exempt direct `B` returns, pre-publishing static trampoline pointers before live code patching, atomic reverse-order stub writes, and rejecting intra-window branch targets.
+   - Ordered `ClientInstanceUpdate` variants from 7 -> 6 -> 5 store pairs and added `arm64::normalizeFunctionEntry()` to rewind over any leading `SUB SP`, SIMD `STP`, or `PACIASP` (while preserving leading `BTI c` landing pads) so a suffix match can never hook mid-prologue.
+3. **Main-menu, world-exit & DSP hardening (`BedrockRuntime.cpp`, `BedrockBlockWorld.cpp`, `FmodSourceTap.cpp`, `FmodChannelTap.cpp`, `FmodSourceOcclusion.cpp`, `FmodMasterEfxBridge.cpp`, `Log.hpp`):**
+   - Added `ClientInstanceGetLocalPlayer` signature with vtable slot 32 fallback; gated `getRegion` (slot 31) strictly on `player != nullptr` and per-channel occlusion/taps strictly on explicit 3D in-world channels; clean `FmodSourceOcclusion::stop()` on world exit.
+   - Clamped `BedrockBlockWorld` raycast/solid queries to `Y in [-64, 320)`.
+   - Fixed `FmodChannelTap` full-frame dry passthrough when FMOD block size exceeds 512 frames (e.g. 1024 on Android), guarded non-positive channel counts, made `FmodMasterEfxBridge::tick()` non-blocking on Android's game thread, and routed all `BedrockRuntime` diagnostics into `sprz-log.txt`.
+

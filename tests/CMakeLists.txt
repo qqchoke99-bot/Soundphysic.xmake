@@ -72,7 +72,8 @@ foreach(al_test fmod_openal_efx_bridge_test fmod_source_occlusion_test
                 openal_soft_efx_effects_test openal_soft_efx_loopback_test
                 efx_reverb_audible_test efx_gate_lifecycle_integration_test
                 per_source_render_test aux_send_count_test
-                channel_tap_wiring_test)
+                channel_tap_wiring_test
+                android14_safety_test)
     add_executable(${al_test} ${al_test}.cpp
         ../src/audio/FmodMasterEfxBridge.cpp
         ../src/audio/FmodSourceOcclusion.cpp
@@ -117,3 +118,5 @@ foreach(al_test fmod_openal_efx_bridge_test fmod_source_occlusion_test
             "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fake_fmod>:${CMAKE_BINARY_DIR}/vendor/openal-soft-full")
     endif()
 endforeach()
+
+target_sources(android14_safety_test PRIVATE ../src/bedrock/BedrockBlockWorld.cpp)

@@ -82,7 +82,7 @@ inline ::pl::log::Logger& engineLogger() {
         try {                                                                          \
             const std::string sprintzLine = ::fmt::format(__VA_ARGS__);                \
             ::sprz::diag::logPrint(level_char, sprintzLine.c_str());                   \
-            ::sprz::log::engineLogger().level_token(sprintzLine);                      \
+            ::sprz::log::engineLogger().level_token("{}", sprintzLine);                \
         } catch (...) {                                                                \
             /* Logging must never take the mod down. */                                \
         }                                                                              \
