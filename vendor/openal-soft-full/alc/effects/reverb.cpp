@@ -62,7 +62,7 @@ struct BufferStorage;
 namespace {
 
 constexpr auto MinDecayTime = 0.1f;
-constexpr auto MaxDecayTime = 20.0f;
+constexpr auto MaxDecayTime = 30.0f;
 constexpr auto MaxModulationTime = 4.0f;
 constexpr auto DefaultModulationTime = 0.25f;
 constexpr auto MaxHFReference = 20'000.0f;

@@ -143,7 +143,8 @@ inline SppRoomMeasurement measureSppRoom(
     }
 
     const double rawT60 = 0.161 * volume / (surface * alpha) * coupling;
-    out.decaySeconds = static_cast<float>(std::clamp(rawT60, 0.0, 12.0));
+    out.decaySeconds = static_cast<float>(
+        std::clamp(rawT60, 0.0, static_cast<double>(kMaxReverbDecaySeconds)));
     out.valid = out.decaySeconds > 0.01f;
     return out;
 }

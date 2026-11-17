@@ -113,6 +113,7 @@ private:
     int maxAuxSends_ = 0;
     int outputRate_ = 0;
     bool loopback_ = false;
+    bool loopbackVoiced_ = false;
     std::array<ALuint, kReverbBands> slots_{};
     std::array<ALuint, kReverbBands> reverbs_{};
     ALuint directFilter_ = 0;

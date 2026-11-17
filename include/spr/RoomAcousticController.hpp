@@ -254,31 +254,37 @@ private:
 
             if (effectiveKind == AcousticSpaceKind::LargeCavern &&
                 out.base.probe.enclosure < 0.55f) {
-                // Large cavern beyond 48 m: favor long-range directional + SPP Sabine.
-                const float wDir = 0.62f;
-                const float wSpp = sppDecay > 0.02f ? 0.38f : 0.0f;
-                const float wSum = wDir + wSpp;
-                targetDecay = (wDir * dirDecay + wSpp * sppDecay) / wSum;
+                // Large cavern beyond 48 m: long-range directional Sabine (96 m walls +
+                // 128 m roof) captures the full 3D cavity span (up to 30.0 s); align SPP's
+                // single-sided ray radius (2*r = full span) so both estimators agree.
+                if (sppDecay > 0.02f && dirDecay > 0.02f) {
+                    const float spanSpp =
+                        std::clamp(2.0f * sppDecay, 0.0f, kMaxReverbDecaySeconds);
+                    targetDecay = 0.72f * dirDecay + 0.28f * std::max(spanSpp, dirDecay);
+                } else {
+                    targetDecay = std::max(dirDecay, sppDecay);
+                }
             } else {
                 float num = 0.0f, den = 0.0f;
                 if (baseDecay > 0.02f) { num += 0.30f * baseDecay; den += 0.30f; }
-                if (dirDecay > 0.02f)  { num += 0.45f * dirDecay;  den += 0.45f; }
-                if (sppDecay > 0.02f)  { num += 0.25f * sppDecay;  den += 0.25f; }
+                if (dirDecay > 0.02f)  { num += 0.50f * dirDecay;  den += 0.50f; }
+                if (sppDecay > 0.02f)  { num += 0.20f * sppDecay;  den += 0.20f; }
                 targetDecay = den > 0.0f ? (num / den) : std::max(dirDecay, baseDecay);
             }
 
             // Physical archetype ceilings prevent open-sided spaces from developing
-            // unrealistic indoor cathedral tails.
+            // unrealistic indoor cathedral tails, while full enclosed rooms and massive
+            // subterranean caverns scale freely all the way up to 30.0 s.
             if (effectiveKind == AcousticSpaceKind::Shelter) {
                 targetDecay = std::clamp(targetDecay, 0.14f, 0.55f);
             } else if (effectiveKind == AcousticSpaceKind::Canyon) {
-                targetDecay = std::clamp(targetDecay, 0.20f, 1.25f);
+                targetDecay = std::clamp(targetDecay, 0.20f, 1.35f);
             } else if (effectiveKind == AcousticSpaceKind::Tunnel) {
-                targetDecay = std::clamp(targetDecay, 0.22f, 2.80f);
+                targetDecay = std::clamp(targetDecay, 0.22f, 5.50f);
             } else if (dir.listenerUnderwater) {
                 targetDecay = std::clamp(targetDecay, 0.12f, 0.35f);
             } else {
-                targetDecay = std::clamp(targetDecay, 0.14f, 14.0f);
+                targetDecay = std::clamp(targetDecay, 0.14f, kMaxReverbDecaySeconds);
             }
 
             // Characteristic size -> OpenAL EFX modal density.
@@ -378,22 +384,27 @@ private:
                     break;
             }
 
-            // Constant-loudness compensation for multi-band long-T60 caves:
-            // Steady-state FDN tail power integrates linearly with decay time T60 and sums
-            // across all 4 parallel EAX reverb slots. Attenuating input sends gently as
-            // T60 grows above ~1.1 s and capping the 4-band Euclidean power norm keeps big
-            // caves spacious with a full-length 2.5..10 s decay tail while preventing game
-            // audio volume from swelling uncomfortably loud during continuous sounds.
-            const float t60Comp = std::clamp(
-                1.0f / std::sqrt(1.0f + 0.30f * std::max(0.0f, targetDecay - 1.10f)),
+            // Asymmetric early-vs-late balance across decay times up to 30.0 s:
+            // OpenAL Soft's LateReverb already applies sqrt(1 - a^2) DensityGain to
+            // normalize integrated FDN energy across T60, whereas EarlyReflections does
+            // not. Gently moderating early bands (0..1) prevents close-slap bloat while
+            // keeping late tail bands (2..3) full and lush so decay tails stay clearly
+            // audible throughout multi-second to 30-second reverberation.
+            const float earlyComp = std::clamp(
+                1.0f / std::sqrt(1.0f + 0.28f * std::max(0.0f, targetDecay - 1.15f)),
                 0.60f, 1.0f);
+            const float lateComp = std::clamp(
+                1.0f / std::sqrt(1.0f + 0.08f * std::max(0.0f, targetDecay - 1.80f)),
+                0.76f, 1.0f);
+            const std::array<float, 4> bandComp{
+                earlyComp, 0.60f * earlyComp + 0.40f * lateComp, lateComp, lateComp};
             float sendPowerSum = 0.0f;
-            for (float& g : targetSend) {
-                g = std::clamp(g * t60Comp, 0.0f, 0.90f);
-                sendPowerSum += g * g;
+            for (std::size_t b = 0; b < 4; ++b) {
+                targetSend[b] = std::clamp(targetSend[b] * bandComp[b], 0.0f, 0.92f);
+                sendPowerSum += targetSend[b] * targetSend[b];
             }
             const float maxSendNorm =
-                std::clamp(1.22f * t60Comp * std::min(reverbScale, 1.35f), 0.72f, 1.32f);
+                std::clamp(1.22f * lateComp * std::min(reverbScale, 1.35f), 0.95f, 1.36f);
             const float sendNorm = std::sqrt(sendPowerSum);
             if (sendNorm > maxSendNorm && sendNorm > 1.0e-5f) {
                 const float normScale = maxSendNorm / sendNorm;
@@ -407,37 +418,38 @@ private:
                 targetWet = std::clamp((0.14f + 0.56f * revAuth) * std::min(reverbScale, 1.25f),
                                        0.0f, 0.50f);
             } else {
-                // Keep enclosed rooms warm and present while moderating wet scale in very
-                // long-decay caverns so direct game sounds remain clear at natural volume.
+                // Preserve full, audible decay-tail presence in rooms and long caverns
+                // while keeping the overall wet envelope balanced and continuous.
                 const float longCaveTrim =
-                    1.0f - 0.20f * detail::smoothstep01(1.5f, 5.5f, targetDecay);
+                    1.0f - 0.16f * detail::smoothstep01(1.6f, 7.5f, targetDecay);
                 targetWet = std::clamp(
-                    (0.22f + 0.58f * revAuth) * longCaveTrim * std::min(reverbScale, 1.35f),
+                    (0.22f + 0.56f * revAuth) * longCaveTrim * std::min(reverbScale, 1.35f),
                     0.0f, 0.76f);
             }
         } else {
             targetCutoff.fill(1.0f);
         }
 
-        // Blend discrete Echo conservatively so it stays a realistic, warm, distortion-free
-        // distant reflection sitting beneath the diffuse reverb tail rather than masking it.
+        // Blend discrete Echo a gentle step louder (~+4 dB vs 0.1.9.4) so canyon, cliff,
+        // gallery, and distant cave-wall reflections are easy to notice while staying
+        // natural, unclipped, and comfortably beneath diffuse cave reverb.
         float targetEchoSend = 0.0f;
         float echoDelay = 0.12f;
         float echoLrDelay = 0.09f;
-        float echoDamping = 0.74f;
+        float echoDamping = 0.70f;
         float echoFeedback = 0.0f;
         float echoSpread = -0.35f;
 
         if (echoAuth > 0.0f) {
-            const float geoSend = std::clamp(0.32f * echoAuth, 0.0f, 0.22f);
-            const float sprSend = std::clamp(eval.echoSendGain * echoAuth, 0.0f, 0.18f);
+            const float geoSend = std::clamp(0.38f * echoAuth, 0.0f, 0.27f);
+            const float sprSend = std::clamp(eval.echoSendGain * echoAuth, 0.0f, 0.22f);
             targetEchoSend = std::max(geoSend, sprSend);
-            // Inside large enclosed caves, scale echo proportionally below reverb so
-            // diffuse cavern reverb always leads by >= 8 dB and loudness stays natural.
+            // Inside large enclosed caves, keep echo clearly perceptible as a distant
+            // wall bounce while staying >= 8 dB below the diffuse reverb tail.
             if (effectiveKind == AcousticSpaceKind::LargeCavern ||
                 effectiveKind == AcousticSpaceKind::EnclosedRoom) {
                 const float caveEchoTrim =
-                    0.68f * (1.0f - 0.25f * detail::smoothstep01(1.8f, 6.0f, targetDecay));
+                    0.72f * (1.0f - 0.18f * detail::smoothstep01(2.2f, 12.0f, targetDecay));
                 targetEchoSend *= caveEchoTrim;
             }
 
@@ -453,10 +465,10 @@ private:
                 echoDelay = physDelay;
                 echoLrDelay = physLrDelay;
             }
-            const float distAirDamp = std::clamp(dir.echoDistance / 150.0f, 0.0f, 0.22f);
-            echoDamping = std::clamp(0.58f + 0.32f * dir.meanAbsorption + distAirDamp,
-                                     0.58f, 0.92f);
-            echoFeedback = std::clamp(dir.echoFeedbackTarget, 0.07f, 0.26f);
+            const float distAirDamp = std::clamp(dir.echoDistance / 155.0f, 0.0f, 0.21f);
+            echoDamping = std::clamp(0.53f + 0.30f * dir.meanAbsorption + distAirDamp,
+                                     0.53f, 0.89f);
+            echoFeedback = std::clamp(dir.echoFeedbackTarget * 1.08f, 0.08f, 0.29f);
             echoSpread = (dir.opposingWallPairs >= 4 || dir.opposingCliffPairs >= 4) ? -0.50f : -0.30f;
         }
 
@@ -512,7 +524,7 @@ private:
                 }
             } else {
                 openReverbStreak_ = 0;
-                smoothedWet_ = smoothValue(smoothedWet_, targetWet, dt, 0.32f, 0.68f);
+                smoothedWet_ = smoothValue(smoothedWet_, targetWet, dt, 0.42f, 0.88f);
                 smoothedDecay_ = smoothedDecay_ > 0.02f
                     ? smoothValue(smoothedDecay_, targetDecay, dt, 0.40f, 0.72f)
                     : targetDecay;
@@ -582,7 +594,7 @@ private:
             out.gainHF = 1.0f;
         } else {
             out.environmentWet = std::clamp(smoothedWet_, 0.0f, 0.88f);
-            out.decaySeconds = std::clamp(smoothedDecay_, 0.10f, 20.0f);
+            out.decaySeconds = std::clamp(smoothedDecay_, 0.10f, kMaxReverbDecaySeconds);
             out.density = std::clamp(smoothedDensity_, 0.0f, 1.0f);
             out.gainHF = std::clamp(smoothedGainHF_, 0.0f, 1.0f);
         }

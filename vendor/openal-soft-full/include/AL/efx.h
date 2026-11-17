@@ -276,7 +276,7 @@ extern "C" {
 #define AL_REVERB_DEFAULT_GAINHF                 0.89f
 
 #define AL_REVERB_MIN_DECAY_TIME                 0.1f
-#define AL_REVERB_MAX_DECAY_TIME                 20.0f
+#define AL_REVERB_MAX_DECAY_TIME                 30.0f
 #define AL_REVERB_DEFAULT_DECAY_TIME             1.49f
 
 #define AL_REVERB_MIN_DECAY_HFRATIO              0.1f
@@ -333,7 +333,7 @@ extern "C" {
 #define AL_EAXREVERB_DEFAULT_GAINLF              1.0f
 
 #define AL_EAXREVERB_MIN_DECAY_TIME              0.1f
-#define AL_EAXREVERB_MAX_DECAY_TIME              20.0f
+#define AL_EAXREVERB_MAX_DECAY_TIME              30.0f
 #define AL_EAXREVERB_DEFAULT_DECAY_TIME          1.49f
 
 #define AL_EAXREVERB_MIN_DECAY_HFRATIO           0.1f

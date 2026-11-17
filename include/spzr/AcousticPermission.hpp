@@ -12,6 +12,7 @@ namespace spzr::audio {
 // 3.0 s window, and the wet output gain fades linearly to exact zero over 200 ms.
 struct AcousticPermission {
     static constexpr double kTailSeconds = 3.0;
+    static constexpr double kMaxTailSeconds = 30.0;
     static constexpr float kAttackSeconds = 0.05f;
     static constexpr float kFadeSeconds = 0.20f;
 
@@ -27,7 +28,8 @@ struct AcousticPermission {
         tailActive = false;
     }
 
-    float step(bool allowed, double now, float dt) noexcept {
+    float step(bool allowed, double now, float dt,
+               double tailWindowSeconds = kTailSeconds) noexcept {
         if (!std::isfinite(now)) {
             inputAllowed = false;
             tailActive = false;
@@ -35,10 +37,13 @@ struct AcousticPermission {
             return 0.0f;
         }
         const float safeDt = std::isfinite(dt) && dt > 0.0f ? dt : 0.0f;
+        const double holdSec = std::isfinite(tailWindowSeconds)
+            ? std::clamp(tailWindowSeconds, kTailSeconds, kMaxTailSeconds)
+            : kTailSeconds;
         inputAllowed = allowed;
         if (allowed) lastAllowed = now;
         tailActive = !allowed && lastAllowed > -1.0e20 &&
-                     now >= lastAllowed && (now - lastAllowed) < kTailSeconds;
+                     now >= lastAllowed && (now - lastAllowed) < holdSec;
         const float target = (allowed || tailActive) ? 1.0f : 0.0f;
         if (target > output) {
             const float delta = kAttackSeconds > 0.0f ? safeDt / kAttackSeconds : 1.0f;

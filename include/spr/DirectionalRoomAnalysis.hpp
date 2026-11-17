@@ -373,6 +373,7 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
     // open forests still resolve cleanly to free field.
     double wallDistSum = 0.0;
     std::uint8_t nearWalls = 0;
+    std::uint8_t deepRockWalls = 0;
     float minWall = hRange;
     float maxWall = 0.0f;
     std::size_t clearestSector = 0;
@@ -423,6 +424,7 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
                     out.wallReflectivity[i] = sampleSurface(hit, 1.25);
                     ++out.wallHits;
                     if (prof.sheerCliff) ++out.cliffHits;
+                    if (prof.deepRock) ++deepRockWalls;
                     ++out.totalHits;
                     if (df <= 24.0f) ++nearWalls;
                     wallDistSum += static_cast<double>(df);
@@ -845,11 +847,16 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
     // Boundary solid fraction across all 6 faces of a reference enclosure:
     //   4 lateral walls (weight 0.56), 1 roof (weight 0.30), 1 floor (weight 0.14).
     // Floor contributes only in proportion to overhead/lateral opposition so flat
-    // open ground cannot trap acoustic energy by itself.
+    // open ground cannot trap acoustic energy by itself. Inside huge sealed caverns
+    // where both the 360-deg wall ring and overhead ceiling dome resolve, +24 deg
+    // horizon rays that outrun the shorter upper-horizon range represent distant upper
+    // cavern walls rather than open-sky leaks.
     const float floorOpposition =
         std::clamp(std::max(out.ceilingCoverage, out.lateralEnclosure), 0.0f, 1.0f);
+    const float enclosedWallSolid =
+        std::max(out.lateralEnclosure, out.wallCoverage * out.ceilingCoverage);
     const float solidBoundaryFraction = std::clamp(
-        0.56f * out.lateralEnclosure +
+        0.56f * enclosedWallSolid +
         0.30f * out.ceilingCoverage +
         0.14f * (out.floorCoverage * floorOpposition),
         0.0f, 1.0f);
@@ -1020,9 +1027,29 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
                     (1.0f - tunnelOpen) * out.meanAbsorption + tunnelOpen, 0.03f, 1.0f);
                 out.effectiveAbsorption = effectiveAlpha;
             }
+            // When enclosed by deep solid underground rock mass (>= 4 blocks thick)
+            // under a roofed cavity and using platform default reflectivity (where exact
+            // block material IDs are unavailable), scale boundary absorption toward real
+            // monolithic stone/deepslate so huge natural caverns reach their full physical
+            // multi-second Sabine T60 (up to 30 s) while thin 1-block houses stay cozy.
+            if (!isRoofedTunnel && out.wallHits > 0 && cavityStrength >= 0.45f &&
+                out.meanReflectivity >= 0.65f && out.meanReflectivity <= 1.00f) {
+                const float deepRockFrac =
+                    static_cast<float>(deepRockWalls) / static_cast<float>(out.wallHits);
+                if (deepRockFrac >= 0.55f) {
+                    const float rockScale =
+                        1.0f - 0.64f * deepRockFrac * cavityStrength;
+                    const float rockAlpha =
+                        std::clamp(out.meanAbsorption * rockScale, 0.062f, out.meanAbsorption);
+                    effectiveAlpha = std::clamp(
+                        solidBoundaryFraction * rockAlpha + out.openApertureFraction * 1.0f,
+                        0.03f, 1.0f);
+                    out.effectiveAbsorption = effectiveAlpha;
+                }
+            }
             float t60 = 0.161f * volume / (area * std::clamp(effectiveAlpha, 0.03f, 0.99f));
             if (out.listenerUnderwater) t60 = std::min(t60, 0.35f);
-            out.sabineDecaySeconds = std::clamp(t60, 0.0f, 20.0f);
+            out.sabineDecaySeconds = std::clamp(t60, 0.0f, kMaxReverbDecaySeconds);
         }
     }
 

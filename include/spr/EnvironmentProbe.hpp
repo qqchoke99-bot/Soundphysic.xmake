@@ -116,10 +116,16 @@ inline bool isOpenTerrain(const EnvironmentProbe& p) noexcept {
     return probeIsSane(p) && p.openSky >= 0.75f && p.enclosure < 0.60f;
 }
 
+// Maximum supported reverberation decay time (T60) across the room evaluators and
+// the vendored OpenAL Soft EAX reverb FDN (keeps FDN poles strictly inside the unit
+// circle in float32 while allowing massive subterranean caverns and halls to sustain
+// full 30-second natural decay tails).
+inline constexpr float kMaxReverbDecaySeconds = 30.0f;
+
 // Sabine reverberation time, T60 = 0.161 * V / (S * alpha).
 //
 // This is the equation the whole feature hangs on: a big hard room rings, a small soft
-// one does not. The engine accepts any decay in 0.1..20 s, so the job is to compute it
+// one does not. The engine accepts any decay in 0.1..30 s, so the job is to compute it
 // honestly and let the room decide rather than picking a constant.
 //
 // Returns 0 when the geometry cannot support a tail (no volume, no surfaces, fully
@@ -145,7 +151,7 @@ inline float sabineDecaySeconds(const EnvironmentProbe& p) noexcept {
     // high frequencies fast, so the audible tail collapses. Modelled as a hard cap.
     if (p.listenerUnderwater) t60 = std::min(t60, 0.35f);
 
-    return std::clamp(t60, 0.0f, 20.0f);
+    return std::clamp(t60, 0.0f, kMaxReverbDecaySeconds);
 }
 
 // Characteristic room dimension in metres, used to drive EFX density (which is a

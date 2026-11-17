@@ -19,6 +19,7 @@
 #include <AL/efx.h>
 #include "audio/OpenAlSoftEfx.hpp"
 #include "audio/PushSourceRenderer.hpp"
+#include "spr/EnvironmentProbe.hpp"
 #include "spr/SoundPhysicsConfig.hpp"
 #include "spzr/AcousticPermission.hpp"
 #include "spzr/Log.hpp"
@@ -392,8 +393,18 @@ void workerLoop() noexcept {
 
         const float dt = rate > 0 ? static_cast<float>(frames) / static_cast<float>(rate) : 0.01f;
         const double nowSeconds = std::chrono::duration<double>(now.time_since_epoch()).count();
+        // While live world acoustics are fresh and valid (e.g. stepping out of a huge
+        // cave mouth into open air), let the previously accumulated room tail decay for
+        // up to its full measured T60 (up to 30.0 s) while blocking all new outdoor
+        // input. When measurements expire or the world unloads (!valid), enforce the
+        // strict 3.0 s bounded fail-close tail + 200 ms fade to exact zero.
+        const double tailHoldSeconds = (valid && !uiGated)
+            ? std::clamp(static_cast<double>(efx.roomDecay()) * 1.15,
+                         spzr::audio::AcousticPermission::kTailSeconds,
+                         spzr::audio::AcousticPermission::kMaxTailSeconds)
+            : spzr::audio::AcousticPermission::kTailSeconds;
         const float outputPerm = (reverbOn || echoOn)
-            ? permission.step(allowed, nowSeconds, dt)
+            ? permission.step(allowed, nowSeconds, dt, tailHoldSeconds)
             : (permission.reset(), 0.0f);
 
         g_inputPermitted.store(permission.inputAllowed, std::memory_order_relaxed);
@@ -559,15 +570,23 @@ void workerLoop() noexcept {
         const float wetTau = blockWetRms > wetRmsEnv ? 0.025f : 0.20f;
         dryRmsEnv += (blockDryRms - dryRmsEnv) * std::clamp(1.0f - std::exp(-dt / dryTau), 0.0f, 1.0f);
         wetRmsEnv += (blockWetRms - wetRmsEnv) * std::clamp(1.0f - std::exp(-dt / wetTau), 0.0f, 1.0f);
-        // Keep wet steady-state RMS <= ~0.46 * dry RMS (~ -6.7 dB below dry -> total
-        // dry+wet loudness rise <= ~+0.9..+1.3 dB even inside huge resonant caverns),
-        // while letting quiet single-footstep tails (<= 0.052 RMS = -25.7 dBFS) decay
-        // at full unity gain with zero pumping or harmonic coloration.
-        const float maxWetRms = std::clamp(0.46f * dryRmsEnv, 0.052f, 0.16f);
-        const float targetAutoGain = (wetRmsEnv > maxWetRms && wetRmsEnv > 1.0e-5f)
-            ? std::clamp(maxWetRms / wetRmsEnv, 0.12f, 1.0f)
+        // Monotonic steady-state loud-mix guard with elevated free-tail headroom:
+        //   * Free-decaying reverb tails and discrete echo repeats up to 0.060 RMS
+        //     (-24.4 dBFS) pass at exact unity gain (1.0) with zero compression, zero
+        //     upward swell on note-off, and zero pumping all the way across 30 s decays.
+        //   * During dense continuous loud game audio, sustained wet RMS is held at
+        //     <= ~0.48 * dry RMS (~ -6.4 dB below dry -> total dry+wet loudness rise
+        //     <= ~+1.2..+1.5 dB even in huge 30 s caverns, strictly clip-free).
+        //   * While pause/menu fade is active (uiGated), autoLevelGain never ramps up so
+        //     the pre-menu reverb tail decays strictly monotonically to zero.
+        const float maxWetRms = std::clamp(0.46f * dryRmsEnv, 0.060f, 0.165f);
+        float targetAutoGain = (wetRmsEnv > maxWetRms && wetRmsEnv > 1.0e-5f)
+            ? std::clamp(maxWetRms / wetRmsEnv, 0.10f, 1.0f)
             : 1.0f;
-        const float gainTau = targetAutoGain < autoLevelGain ? 0.020f : 0.24f;
+        if (uiGated) {
+            targetAutoGain = std::min(targetAutoGain, autoLevelGain);
+        }
+        const float gainTau = targetAutoGain < autoLevelGain ? 0.020f : 0.26f;
         autoLevelGain += (targetAutoGain - autoLevelGain) *
                          std::clamp(1.0f - std::exp(-dt / gainTau), 0.0f, 1.0f);
 
@@ -875,7 +894,7 @@ void FmodMasterEfxBridge::publishRoomShape(float decaySeconds, float density,
                                            float gainHF) noexcept {
     const bool valid = std::isfinite(decaySeconds) && decaySeconds > 0.0f &&
                        std::isfinite(density) && std::isfinite(gainHF);
-    g_roomDecay.store(valid ? std::clamp(decaySeconds, 0.1f, 20.0f) : 0.0f,
+    g_roomDecay.store(valid ? std::clamp(decaySeconds, 0.1f, spr::kMaxReverbDecaySeconds) : 0.0f,
                       std::memory_order_relaxed);
     g_roomDensity.store(valid ? std::clamp(density, 0.0f, 1.0f) : 0.0f,
                         std::memory_order_relaxed);

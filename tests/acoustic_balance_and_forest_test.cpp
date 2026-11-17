@@ -530,16 +530,16 @@ void testReverbVsEchoBalance24kHz() {
                  houseRevDb, houseWetToDry,
                  hugeRevDb, megaWetToDry, hugeEchoDb, hugeRevDb - hugeEchoDb);
 
-    expect(caveRevDb >= -36.0 && caveWetToDry >= 0.25 && caveWetToDry <= 0.85,
+    expect(caveRevDb >= -34.0 && caveWetToDry >= 0.45 && caveWetToDry <= 1.00,
            "big cave reverb is warm & clearly audible yet strictly passive (no volume boost)");
-    expect(caveRevLateDb >= -47.0,
-           "big cave late reverb sustains a smooth audible cavern decay (0.65..1.5s)");
-    expect(houseRevDb >= -36.0 && houseWetToDry >= 0.16 && houseWetToDry <= 0.70,
+    expect(caveRevLateDb >= -41.5,
+           "big cave late reverb sustains a rich, clearly audible cavern decay tail (0.65..1.5s)");
+    expect(houseRevDb >= -36.0 && houseWetToDry >= 0.20 && houseWetToDry <= 0.72,
            "house reverb is warm, clearly audible, and natural in level");
     expect(caveRevDb - caveEchoDb >= 8.0,
            "cave diffuse reverb sits at least +8 dB stronger than discrete cave echo");
-    expect(hugeRevDb - hugeEchoDb >= 7.0 && hugeEchoDb >= -48.0 && megaWetToDry <= 0.85,
-           "mega-cavern echo is gently audible, >= 7 dB below reverb, and mega-cavern stays passive");
+    expect(hugeRevDb - hugeEchoDb >= 7.0 && hugeEchoDb >= -43.5 && megaWetToDry <= 1.00,
+           "mega-cavern echo is clearly noticeable, >= 7 dB below reverb, and mega-cavern stays passive");
     expect(caveEchoDb - caveEchoLateDb >= 12.0,
            "cave echo decays cleanly (>= 12 dB drop by 0.65s, no runaway ringing)");
 }
