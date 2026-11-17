@@ -407,10 +407,11 @@ bool testRealClangPrologue() {
 bool testWindowBeyondStub() {
     bool ok = true;
     constexpr std::uint64_t pc = 0x20000;
-    const std::vector<std::uint32_t> prologue = {arm64::encodeBl(0x100), arm64::encodeCbz(
-        0, 0x30, true)};
+    const std::vector<std::uint32_t> prologue = {
+        arm64::encodeBl(0x100), arm64::encodeCbz(0, 0x30, true), arm64::kNop, arm64::kNop};
+    const auto bytes = toBytes(prologue);
     std::vector<std::uint32_t> out;
-    const auto result = arm64::relocateWindow(toBytes(prologue).data(), pc, 16, out);
+    const auto result = arm64::relocateWindow(bytes.data(), pc, 16, out);
     ok &= check(result.ok, "two-branch window is accepted");
     ok &= check(result.displacedBytes == 16, "window covers both instructions");
     ok &= check(selfContained(out), "two-branch window leaves no PC-relative word");

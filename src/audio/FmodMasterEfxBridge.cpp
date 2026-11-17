@@ -702,14 +702,22 @@ void FmodMasterEfxBridge::tick(void* fmodSystem, bool reverb, bool echo,
         g_inRing.reset();
         g_outRing.reset();
         g_dryOnly.store(true, std::memory_order_release);
-        g_worker = std::thread(workerLoop);
+        try {
+            g_worker = std::thread(workerLoop);
+        } catch (...) {
+            g_workerRun.store(false, std::memory_order_release);
+            SPRZ_LOGE("failed to start OpenAL Soft EFX worker thread");
+            return;
+        }
     }
+#if defined(SPRZ_HOST_TEST)
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
     while (!g_workerReady.load(std::memory_order_acquire) &&
            g_workerRun.load(std::memory_order_acquire) &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
+#endif
     if (!g_workerReady.load(std::memory_order_acquire)) return;
 
     if (attachDsp(fmodSystem, group))

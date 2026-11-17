@@ -298,18 +298,50 @@ struct WindowResult {
     const char* reason{"ok"};
 };
 
+// Extracts the target address when `insn` at `insnPc` is a PC-relative branch.
+inline bool branchTarget(std::uint32_t insn, std::uint64_t insnPc,
+                         std::uint64_t& targetOut) noexcept {
+    std::int64_t imm = 0;
+    switch (classify(insn)) {
+    case Kind::Branch:
+    case Kind::BranchLink:
+        imm = signExtend(insn & 0x3FFFFFFu, 26) << 2;
+        break;
+    case Kind::CondBranch:
+    case Kind::CompareBranch:
+        imm = signExtend((insn >> 5) & 0x7FFFFu, 19) << 2;
+        break;
+    case Kind::TestBranch:
+        imm = signExtend((insn >> 5) & 0x3FFFu, 14) << 2;
+        break;
+    default:
+        return false;
+    }
+    targetOut = static_cast<std::uint64_t>(static_cast<std::int64_t>(insnPc) + imm);
+    return true;
+}
+
 // Relocates whole instructions until at least `windowBytes` are covered.
 inline WindowResult relocateWindow(const unsigned char* code, std::uint64_t pc,
                                    std::size_t windowBytes,
                                    std::vector<std::uint32_t>& out) {
     WindowResult result;
+    const std::uint64_t windowEnd = pc + static_cast<std::uint64_t>(windowBytes);
     std::size_t consumed = 0;
     while (consumed < windowBytes) {
         std::uint32_t insn = 0;
         for (int i = 0; i < 4; ++i)
             insn |= static_cast<std::uint32_t>(code[consumed + i]) << (8 * i);
+        const std::uint64_t insnPc = pc + consumed;
+        std::uint64_t target = 0;
+        if (branchTarget(insn, insnPc, target) && target > pc && target < windowEnd) {
+            // A branch into the middle of [pc, pc + windowBytes) would jump
+            // straight into the overwritten 16-byte detour stub / address data.
+            result.reason = "branch target lands inside overwritten patch window";
+            return result;
+        }
         const bool pcRel = isPcRelative(insn);
-        const RelocStep step = relocate(insn, pc + consumed, out);
+        const RelocStep step = relocate(insn, insnPc, out);
         if (!step.ok) {
             result.reason = step.reason;
             return result;

@@ -62,24 +62,26 @@ std::atomic<std::uint64_t> g_attachFailures{0};
 std::atomic<std::uint32_t> g_capHits{0};
 
 Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
-                    int channels, int* /*outChannels*/) noexcept {
-    // Passthrough first, always: the tap must never alter what the game hears. The
-    // per-source renderer contributes wet only, so nothing here can duplicate dry.
-    if (out != nullptr && in != nullptr && out != in) {
-        const int count = std::min(static_cast<int>(frames), sprbedrock::audio::PushSourceRenderer::kMaxFrames);
-        const int chans = std::max(1, channels);
-        std::memcpy(out, in, static_cast<std::size_t>(count) * chans * sizeof(float));
+                    int channels, int* outChannels) noexcept {
+    if (out == nullptr || in == nullptr || channels <= 0) return 1;
+    if (outChannels != nullptr) *outChannels = channels;
+    // Full-block passthrough first, even when FMOD's mix block exceeds kMaxFrames
+    // (e.g. 1024 frames on Android), so trailing dry frames are never left stale.
+    const std::size_t nframes = static_cast<std::size_t>(frames);
+    const std::size_t nchannels = static_cast<std::size_t>(channels);
+    if (nframes > 0 && out != in) {
+        std::memmove(out, in, nframes * nchannels * sizeof(float));
     }
-    if (state == nullptr || state->pluginData == nullptr || in == nullptr) return 0;
+    if (frames == 0 || state == nullptr || state->pluginData == nullptr) return 0;
 
     auto* tap = static_cast<Tap*>(state->pluginData);
     if (!tap->active.load(std::memory_order_relaxed)) return 0;
 
     // No allocation, no locks, no logging: this is FMOD's mixer thread. submit()
     // copies into the renderer's pre-sized ring and returns immediately.
-    if (PushSourceRenderer::submit(tap->channelId, in, std::min(static_cast<int>(frames),
-                                                               sprbedrock::audio::PushSourceRenderer::kMaxFrames),
-                                   channels, 1.0f)) {
+    const int cappedFrames = static_cast<int>(std::min<std::size_t>(
+        nframes, static_cast<std::size_t>(sprbedrock::audio::PushSourceRenderer::kMaxFrames)));
+    if (PushSourceRenderer::submit(tap->channelId, in, cappedFrames, channels, 1.0f)) {
         g_callbacks.fetch_add(1, std::memory_order_relaxed);
     } else {
         g_ringFull.fetch_add(1, std::memory_order_relaxed);
