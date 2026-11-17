@@ -46,10 +46,14 @@ int g_master = 0;
 FakeDsp g_dsp{};
 bool g_active = false;
 int g_lastOutputChannels = 0;
+int g_sampleRate = 48000;
+std::uintptr_t g_finishedBelow = 0;
 }
 
 extern "C" void* fakeFmodSystem() { return &g_system; }
 extern "C" bool fakeFmodDspAttached() { return g_active; }
+extern "C" void fakeFmodSetSampleRate(int rate) { g_sampleRate = rate > 0 ? rate : 48000; }
+extern "C" void fakeFmodSetFinishedBelow(std::uintptr_t threshold) { g_finishedBelow = threshold; }
 extern "C" std::int32_t fakeFmodProcess(const float* in, float* out,
                                           unsigned int frames, int channels) {
     if (!g_active || !g_dsp.hasDescription || !g_dsp.description ||
@@ -70,7 +74,7 @@ extern "C" int fakeGetSoftwareFormat(void*, int* rate, int* speakerMode, int* ra
     __asm__("_ZN4FMOD6System17getSoftwareFormatEPiP16FMOD_SPEAKERMODES1_");
 extern "C" int fakeGetSoftwareFormat(void*, int* rate, int* speakerMode, int* rawSpeakers) {
     if (!rate || !speakerMode || !rawSpeakers) return 3;
-    *rate = 48000; *speakerMode = 2; *rawSpeakers = 2; return 0;
+    *rate = g_sampleRate; *speakerMode = 2; *rawSpeakers = 2; return 0;
 }
 extern "C" int fakeGetMaster(void*, void** group)
     __asm__("_ZN4FMOD6System21getMasterChannelGroupEPPNS_12ChannelGroupE");
@@ -110,3 +114,18 @@ extern "C" int fakeLock(void*) __asm__("_ZN4FMOD6System7lockDSPEv");
 extern "C" int fakeLock(void*) { return 0; }
 extern "C" int fakeUnlock(void*) __asm__("_ZN4FMOD6System9unlockDSPEv");
 extern "C" int fakeUnlock(void*) { return 0; }
+extern "C" int fakeIsPlaying(void* ch, bool* playing)
+    __asm__("_ZN4FMOD14ChannelControl9isPlayingEPb");
+extern "C" int fakeIsPlaying(void* ch, bool* playing) {
+    if (!playing) return 3;
+    const auto id = reinterpret_cast<std::uintptr_t>(ch);
+    *playing = !(g_finishedBelow != 0 && id < g_finishedBelow);
+    return 0;
+}
+extern "C" int fakeGetPaused(void*, bool* paused)
+    __asm__("_ZN4FMOD14ChannelControl9getPausedEPb");
+extern "C" int fakeGetPaused(void*, bool* paused) {
+    if (!paused) return 3;
+    *paused = false;
+    return 0;
+}

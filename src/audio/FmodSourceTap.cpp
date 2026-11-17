@@ -8,6 +8,8 @@
 #include <dlfcn.h>
 #include <link.h>
 
+#include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -62,6 +64,33 @@ std::atomic<std::uint64_t> g_lastUiSoundNs{0};
 std::atomic<std::uint32_t> g_lastChannelMode{0};
 std::atomic<bool> g_modeQueryAvailable{false};
 std::atomic<bool> g_soundNameQueryAvailable{false};
+
+// Lock-free recent per-channel 3D coordinate cache populated in set3DAttributesDetour
+// (zero allocation, zero locks) and read on the game thread by FmodSourceOcclusion.
+constexpr std::size_t kChannelPosRing = 64;
+struct ChannelPosEntry {
+    std::atomic<std::uint64_t> stamp{0}; // odd while writing, even (seq*2) when committed
+    std::atomic<std::uintptr_t> channel{0};
+    std::atomic<float> x{0.0f};
+    std::atomic<float> y{0.0f};
+    std::atomic<float> z{0.0f};
+};
+std::array<ChannelPosEntry, kChannelPosRing> g_channelPos{};
+std::atomic<std::uint64_t> g_lastDrainedSeq{0};
+
+void recordChannelPos(std::uintptr_t ch, float x, float y, float z,
+                      std::uint64_t seq) noexcept {
+    ChannelPosEntry& e = g_channelPos[seq % kChannelPosRing];
+    const std::uint64_t odd = seq * 2u - 1u;
+    const std::uint64_t even = seq * 2u;
+    e.stamp.store(odd, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    e.channel.store(ch, std::memory_order_relaxed);
+    e.x.store(x, std::memory_order_relaxed);
+    e.y.store(y, std::memory_order_relaxed);
+    e.z.store(z, std::memory_order_relaxed);
+    e.stamp.store(even, std::memory_order_release);
+}
 
 // Diagnostics: kept in plain memory instead of being formatted inside install(),
 // because install() can run on whichever thread first notices FMOD.
@@ -175,7 +204,12 @@ Result set3DAttributesDetour(void* control, const FmodVector* position,
         g_sourceX.store(position->x, std::memory_order_relaxed);
         g_sourceY.store(position->y, std::memory_order_relaxed);
         g_sourceZ.store(position->z, std::memory_order_relaxed);
-        g_sourceUpdates.fetch_add(1, std::memory_order_relaxed);
+        const std::uint64_t seq = g_sourceUpdates.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (control != nullptr && std::isfinite(position->x) &&
+            std::isfinite(position->y) && std::isfinite(position->z)) {
+            recordChannelPos(reinterpret_cast<std::uintptr_t>(control),
+                             position->x, position->y, position->z, seq);
+        }
     }
     return result;
 }
@@ -335,6 +369,57 @@ void FmodSourceTap::noteUiSoundForTest() noexcept {
 
 bool FmodSourceTap::installed() noexcept {
     return g_installed.load(std::memory_order_acquire);
+}
+
+bool FmodSourceTap::findChannelPosition(void* channel, float& x, float& y, float& z) noexcept {
+    if (channel == nullptr) return false;
+    const auto target = reinterpret_cast<std::uintptr_t>(channel);
+    std::uint64_t bestStamp = 0;
+    bool found = false;
+    for (const ChannelPosEntry& e : g_channelPos) {
+        const std::uint64_t s1 = e.stamp.load(std::memory_order_acquire);
+        if (s1 == 0 || (s1 & 1u) != 0u || s1 <= bestStamp) continue;
+        const std::uintptr_t ch = e.channel.load(std::memory_order_relaxed);
+        const float px = e.x.load(std::memory_order_relaxed);
+        const float py = e.y.load(std::memory_order_relaxed);
+        const float pz = e.z.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const std::uint64_t s2 = e.stamp.load(std::memory_order_relaxed);
+        if (s1 == s2 && ch == target) {
+            bestStamp = s1;
+            x = px;
+            y = py;
+            z = pz;
+            found = true;
+        }
+    }
+    return found;
+}
+
+void FmodSourceTap::drainChannelPositions(
+    void (*visitor)(void* channel, float x, float y, float z) noexcept) noexcept {
+    if (visitor == nullptr) return;
+    const std::uint64_t latest = g_sourceUpdates.load(std::memory_order_acquire);
+    std::uint64_t last = g_lastDrainedSeq.load(std::memory_order_relaxed);
+    if (latest <= last) return;
+    const std::uint64_t first =
+        (latest - last > kChannelPosRing) ? (latest - kChannelPosRing + 1u) : (last + 1u);
+    for (std::uint64_t seq = first; seq <= latest; ++seq) {
+        const ChannelPosEntry& e = g_channelPos[seq % kChannelPosRing];
+        const std::uint64_t expected = seq * 2u;
+        const std::uint64_t s1 = e.stamp.load(std::memory_order_acquire);
+        if (s1 != expected) continue;
+        const std::uintptr_t ch = e.channel.load(std::memory_order_relaxed);
+        const float px = e.x.load(std::memory_order_relaxed);
+        const float py = e.y.load(std::memory_order_relaxed);
+        const float pz = e.z.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const std::uint64_t s2 = e.stamp.load(std::memory_order_relaxed);
+        if (s2 == expected && ch != 0) {
+            visitor(reinterpret_cast<void*>(ch), px, py, pz);
+        }
+    }
+    g_lastDrainedSeq.store(latest, std::memory_order_relaxed);
 }
 
 FmodSourceTapSnapshot FmodSourceTap::snapshot() noexcept {

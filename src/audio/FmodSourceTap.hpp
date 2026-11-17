@@ -63,6 +63,11 @@ public:
     // Most recent channel seen by the playSound tap. Occlusion adopts it so a source
     // becomes trackable the moment it starts, instead of only after an update tick.
     static void* latestChannel() noexcept;
+    // Lock-free lookup and incremental drain of per-channel 3D coordinates captured
+    // in ChannelControl::set3DAttributes so FmodSourceOcclusion tracks real world sources.
+    static bool findChannelPosition(void* channel, float& x, float& y, float& z) noexcept;
+    static void drainChannelPositions(
+        void (*visitor)(void* channel, float x, float y, float z) noexcept) noexcept;
     static FmodSourceTapSnapshot snapshot() noexcept;
 };
 

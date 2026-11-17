@@ -67,3 +67,16 @@ Untouched upstream baselines `SPZR-EFX-0.1.8.6-beta-source.zip` and `SPZR-EFX-0.
    - `arm64::normalizeFunctionEntry()` detects verified AArch64 function-head detour stubs (including Android 14 Scudo `0xb4` TBI-tagged trampoline targets while still rejecting kernel `0xffff...` and invalid words) and rewinds to the exact original function entry (`base + 0x98036a4`).
    - `hookWithExistingStub()` chains onto the recovered entry through `pl::memory::hook` / `pl_hook` (via `libpreloader.so` or `RTLD_DEFAULT`), with an architecturally atomic single-word `B` island fallback for verified 16-byte stubs, bounded `waitOriginalPtr()` spin protection across chain updates, and one-shot watcher latch on hard hook/entry refusal (eliminating repeated scans and log spam).
 
+## Acoustic precision, Reverb/Echo balance & zero-clipping upgrade in 0.1.9.2
+
+1. **Forest, foliage & terrain false-echo elimination (`include/spr/DirectionalRoomAnalysis.hpp`, `src/bedrock/BedrockRuntime.cpp`):**
+   - Added constant-cost structural surface filters (`classifyWallHit`, `classifyHorizonHit`, and multi-layer foliage-crown rejection on the overhead dome) so 1x1/2x2 tree trunks, floating leaf canopies under partial sky, low terrain mounds, stepped hills, wooded banks, village streets, and 1x1 open dig pits stay strictly echo-free and reverb-free even under solid-only block queries.
+   - Restricted discrete Echo strictly to large enclosed caves/caverns, deep sheer-walled rock canyons (`>= 9 m` continuously backed solid cliffs), wide underground galleries, and tall sheer mountain cliffs; small rooms, houses, porches, and narrow 1x2/3x3 strip mines produce clean reverb with zero slapback echo.
+2. **Reverb vs Echo loudness balance (`include/spr/RoomAcousticController.hpp`, `src/audio/OpenAlSoftEfx.{hpp,cpp}`, `src/audio/FmodMasterEfxBridge.cpp`):**
+   - Raised `ALC_MAX_AUXILIARY_SENDS` to 5 so all 4 independent SPR EAX-Reverb bands plus the dedicated Echo slot run concurrently; added `configureLoopbackVoicing()` for warm, clearly audible indoor/tunnel/cave diffuse reverb over full-scale FMOD dry audio, removed quadratic `baseWet` attenuation, enriched cave modal density, and toned down Echo send (`<= 0.30`), feedback (`<= 0.28`), and HF brightness (`damping 0.55..0.90`) so Echo sits naturally beneath Reverb.
+3. **Distortion & clipping elimination (`src/audio/FmodMasterEfxBridge.cpp`, `src/audio/OpenAlSoftEfx.cpp`):**
+   - Upgraded loopback input streaming to `AL_FORMAT_STEREO_FLOAT32` (with int16 fallback), added delay smoothing + 18 ms active-echo delay hysteresis to prevent un-crossfaded tap-jump zippering, and added C1-continuous soft-knee limiting on input, pure-wet return, and active dry+wet output (`peak < 0.99`).
+4. **Source occlusion recycling & stereo isolation (`src/audio/FmodSourceOcclusion.cpp`, `src/audio/FmodChannelTap.cpp`, `src/audio/FmodSourceTap.{hpp,cpp}`):**
+   - Reaps finished one-shot FMOD channels via `ChannelControl::isPlaying`/`getPaused`, rate-limits slot-full notices, forwards live 3D channel coordinates from `set3DAttributes`, isolates L/R one-pole filter states, and uses FMOD's live software sample rate.
+
+

@@ -75,26 +75,35 @@ struct DirectionalRoomAnalysis {
     // Horizontal (level wall ring, 8 sectors = 4 opposing axes)
     std::array<float, kHorizontalRays> wallDistances{};
     std::array<bool, kHorizontalRays> wallHitMask{};
+    std::array<bool, kHorizontalRays> cliffHitMask{};
     std::array<float, kHorizontalRays> wallReflectivity{};
     std::uint8_t wallHits = 0;
+    std::uint8_t cliffHits = 0;             // tall, grounded, deep-backed, continuous cliff faces
     std::uint8_t wallUnresolved = 0;        // missed within horizontalRange
-    std::uint8_t opposingWallPairs = 0;     // 0..4 axes with hits on both sides
+    std::uint8_t opposingWallPairs = 0;     // 0..4 axes with continuous walls on both sides
+    std::uint8_t opposingCliffPairs = 0;    // 0..4 axes with sheer cliffs on both sides
     std::uint8_t openCorridorAxes = 0;      // 0..4 axes with >= 1 long/unresolved end
     float wallCoverage = 0.0f;              // 0..1
+    float cliffCoverage = 0.0f;             // 0..1
     float nearWallCoverage = 0.0f;          // fraction within 24 m
     float minWallDistance = 0.0f;
     float maxWallDistance = 0.0f;
     float meanWallDistance = 0.0f;
     float minLateralSpan = 0.0f;            // narrowest opposing-wall separation
     float meanLateralSpan = 0.0f;           // average opposing-wall separation
+    float minCliffSpan = 0.0f;              // narrowest opposing-cliff separation
+    float meanCliffSpan = 0.0f;             // average opposing-cliff separation
     float corridorLength = 0.0f;            // longest horizontal axis span (bounded)
     float corridorAspect = 1.0f;            // corridorLength / minLateralSpan
 
     // Upper-horizon (+24 deg interleaved ring, detects cliff rims, domes, doorways)
     std::uint8_t horizonHits = 0;
+    std::uint8_t cliffRimHits = 0;          // deep-backed tall cliff rims (excludes foliage)
     std::uint8_t horizonUnresolved = 0;
     std::uint8_t opposingHorizonPairs = 0;
+    std::uint8_t opposingCliffRimPairs = 0;
     float horizonCoverage = 0.0f;           // 0..1
+    float cliffRimCoverage = 0.0f;          // 0..1
     float meanHorizonDistance = 0.0f;
 
     // Vertical upward (overhead ceiling dome)
@@ -153,6 +162,158 @@ inline Vec3 azimuthElevationDir(double azimuthRad, double elevationRad) noexcept
     return Vec3{ce * std::cos(azimuthRad), std::sin(elevationRad), ce * std::sin(azimuthRad)};
 }
 
+struct WallHitProfile {
+    bool structuralWall = false;  // laterally continuous grounded/roofed boundary (not a trunk/leaf)
+    bool sheerCliff = false;      // tall (>=8m), grounded, deep-backed, continuous outdoor cliff face
+    bool floatingCanopy = false;  // mid-air thin layer (e.g. tree foliage) with air below & above
+    bool deepRock = false;        // backed by >=4 blocks of solid terrain mass
+};
+
+inline bool probeSolid(const IBlockWorld& world, int x, int y, int z) noexcept {
+    return world.sturdyFace(BlockPos{x, y, z}, Vec3{0.0, 1.0, 0.0});
+}
+
+// O(1) voxel-neighborhood check (no raycasts) separating real room walls, cave walls,
+// and tall canyon/mountain cliffs from forest tree trunks, floating leaf crowns, and
+// gentle low outdoor hills — even when the platform block adapter reports uniform
+// default reflectivity for every solid block.
+inline WallHitProfile classifyWallHit(const IBlockWorld& world, const RayHit& hit) noexcept {
+    WallHitProfile p{};
+    const BlockPos b = hit.block;
+    const int inX = hit.normal.x < -0.5 ? 1 : (hit.normal.x > 0.5 ? -1 : 0);
+    const int inZ = hit.normal.z < -0.5 ? 1 : (hit.normal.z > 0.5 ? -1 : 0);
+    const int tanX = (inX != 0 || inZ != 0) ? -inZ : 1;
+    const int tanZ = (inX != 0 || inZ != 0) ?  inX : 0;
+
+    // 1. Lateral continuity: >= 3 contiguous blocks along the wall plane rejects 1x1
+    // and 2x2 tree trunks, fence posts, and narrow pillars while preserving room walls
+    // (including corners), tunnels, caves, and cliffs.
+    const bool l1 = probeSolid(world, b.x - tanX, b.y, b.z - tanZ);
+    const bool r1 = probeSolid(world, b.x + tanX, b.y, b.z + tanZ);
+    const bool l2 = l1 && probeSolid(world, b.x - 2 * tanX, b.y, b.z - 2 * tanZ);
+    const bool r2 = r1 && probeSolid(world, b.x + 2 * tanX, b.y, b.z + 2 * tanZ);
+    bool lateral = (l1 && r1) || l2 || r2;
+
+    // Backed by solid terrain (rejects 2x2 trunks and 1-block exterior walls for cliffs,
+    // and rescues 1-block protruding stones on jagged natural cave walls).
+    const bool back1 = (inX != 0 || inZ != 0) && probeSolid(world, b.x + inX, b.y, b.z + inZ);
+    const bool back2 = back1 && probeSolid(world, b.x + 2 * inX, b.y, b.z + 2 * inZ);
+    const bool back3 = back2 && probeSolid(world, b.x + 3 * inX, b.y, b.z + 3 * inZ);
+    p.deepRock = back3;
+    if (!lateral && back2) {
+        const int rx = b.x + inX;
+        const int rz = b.z + inZ;
+        lateral = probeSolid(world, rx - tanX, b.y, rz - tanZ) &&
+                  probeSolid(world, rx + tanX, b.y, rz + tanZ);
+    }
+
+    // 2. Vertical continuity: tree leaf crowns float 3-8 m above ground with open air
+    // underneath AND open sky within 4-5 blocks above.
+    const bool down1 = probeSolid(world, b.x, b.y - 1, b.z) ||
+                       (back1 && probeSolid(world, b.x + inX, b.y - 1, b.z + inZ));
+    const bool down2 = down1 && (probeSolid(world, b.x, b.y - 2, b.z) ||
+                                 (back1 && probeSolid(world, b.x + inX, b.y - 2, b.z + inZ)));
+    const bool down3 = down2 && (probeSolid(world, b.x, b.y - 3, b.z) ||
+                                 (back1 && probeSolid(world, b.x + inX, b.y - 3, b.z + inZ)));
+    const bool above5 = probeSolid(world, b.x, b.y + 5, b.z) ||
+                        (back1 && probeSolid(world, b.x + inX, b.y + 5, b.z + inZ));
+
+    if (!down3 && !above5) {
+        // Distinguish a grounded architectural wall (solid down to floor at y-1, y-2)
+        // from a floating 2-3 block leaf canopy (air at y-1, y-2, or y-3 with open sky above).
+        if (!down2) {
+            p.floatingCanopy = true;
+            return p;
+        }
+    }
+
+    // Real room, house, tunnel, and cave walls extend at least 2 blocks above eye height
+    // (to meet the roof/ceiling or upper wall); low 1..3-block outdoor terrain mounds,
+    // fences, hedges, and curbs end right at eye level under open sky.
+    const bool wallHeight =
+        probeSolid(world, b.x, b.y + 2, b.z) ||
+        probeSolid(world, b.x + inX, b.y + 2, b.z + inZ);
+
+    p.structuralWall = wallHeight && lateral && (down2 || above5);
+    if (!p.structuralWall) return p;
+
+    // 3. Sheer outdoor cliff check (required for open-sky Canyon / Cliff classification
+    // and outdoor Echo): must be continuously grounded, >= 4 blocks deep, and rise at
+    // least 8 blocks above the hit as solid backed rock (rejects 2-6 block hills,
+    // hillsides topped by trees, 1-block house exterior walls, and shallow pits).
+    if (down2 && back3) {
+        const bool mid4 =
+            probeSolid(world, b.x, b.y + 4, b.z) ||
+            probeSolid(world, b.x + inX, b.y + 4, b.z + inZ);
+        const bool mid6 =
+            mid4 && (probeSolid(world, b.x, b.y + 6, b.z) ||
+                     probeSolid(world, b.x + inX, b.y + 6, b.z + inZ) ||
+                     probeSolid(world, b.x + 2 * inX, b.y + 6, b.z + 2 * inZ));
+        const bool mid7Wall =
+            mid6 &&
+            probeSolid(world, b.x + inX + tanX, b.y + 7, b.z + inZ + tanZ) &&
+            probeSolid(world, b.x + inX - tanX, b.y + 7, b.z + inZ - tanZ) &&
+            probeSolid(world, b.x + 3 * inX, b.y + 7, b.z + 3 * inZ);
+        const bool tall9 =
+            mid7Wall &&
+            ((probeSolid(world, b.x, b.y + 9, b.z) &&
+              probeSolid(world, b.x + 2 * inX, b.y + 9, b.z + 2 * inZ)) ||
+             (probeSolid(world, b.x + inX, b.y + 9, b.z + inZ) &&
+              probeSolid(world, b.x + 3 * inX, b.y + 9, b.z + 3 * inZ)));
+        p.sheerCliff = tall9;
+    }
+    return p;
+}
+
+struct HorizonHitProfile {
+    bool validRim = false;     // continuous wall/arch upper boundary (excludes foliage & trunks)
+    bool cliffRim = false;     // deep-backed tall outdoor cliff/ravine rim
+};
+
+inline HorizonHitProfile classifyHorizonHit(const IBlockWorld& world,
+                                            const RayHit& hit) noexcept {
+    HorizonHitProfile p{};
+    const BlockPos b = hit.block;
+    const int inX = hit.normal.x < -0.5 ? 1 : (hit.normal.x > 0.5 ? -1 : 0);
+    const int inZ = hit.normal.z < -0.5 ? 1 : (hit.normal.z > 0.5 ? -1 : 0);
+    const int tanX = (inX != 0 || inZ != 0) ? -inZ : 1;
+    const int tanZ = (inX != 0 || inZ != 0) ?  inX : 0;
+
+    const bool back1 = (inX != 0 || inZ != 0) && probeSolid(world, b.x + inX, b.y, b.z + inZ);
+    const bool back2 = back1 && probeSolid(world, b.x + 2 * inX, b.y, b.z + 2 * inZ);
+    const bool back3 = back2 && probeSolid(world, b.x + 3 * inX, b.y, b.z + 3 * inZ);
+
+    // Floating canopy filter: +24 deg rays in forests routinely hit oak/birch/jungle
+    // leaf crowns 4-9 m above ground, which have open air below (y-3) AND sky above (y+5).
+    const bool down1 = probeSolid(world, b.x, b.y - 1, b.z) ||
+                       (back1 && probeSolid(world, b.x + inX, b.y - 1, b.z + inZ));
+    const bool down3 = down1 && (probeSolid(world, b.x, b.y - 3, b.z) ||
+                                 (back1 && probeSolid(world, b.x + inX, b.y - 3, b.z + inZ)));
+    const bool above5 = probeSolid(world, b.x, b.y + 5, b.z) ||
+                        (back1 && probeSolid(world, b.x + inX, b.y + 5, b.z + inZ));
+    if (!down3 && !above5) {
+        return p; // Floating tree canopy or low detached overhang: never a canyon rim.
+    }
+
+    const bool l1 = probeSolid(world, b.x - tanX, b.y, b.z - tanZ);
+    const bool r1 = probeSolid(world, b.x + tanX, b.y, b.z + tanZ);
+    const bool l2 = l1 && probeSolid(world, b.x - 2 * tanX, b.y, b.z - 2 * tanZ);
+    const bool r2 = r1 && probeSolid(world, b.x + 2 * tanX, b.y, b.z + 2 * tanZ);
+    bool lateral = (l1 && r1) || l2 || r2;
+    if (!lateral && back2) {
+        lateral = probeSolid(world, b.x + inX - tanX, b.y, b.z + inZ - tanZ) &&
+                  probeSolid(world, b.x + inX + tanX, b.y, b.z + inZ + tanZ);
+    }
+    if (!lateral) return p; // Tree trunk / branch / pillar.
+
+    p.validRim = true;
+    const bool above3 = above5 ||
+                        probeSolid(world, b.x, b.y + 3, b.z) ||
+                        (back2 && probeSolid(world, b.x + 2 * inX, b.y + 3, b.z + 2 * inZ));
+    p.cliffRim = down3 && back3 && above3;
+    return p;
+}
+
 } // namespace detail
 
 inline DirectionalRoomAnalysis measureDirectionalRoom(
@@ -207,23 +368,39 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
             const double d = (hit.point - listener).length();
             if (std::isfinite(d) && d >= static_cast<double>(minHit)) {
                 const float df = std::min(static_cast<float>(d), hRange);
-                out.wallHitMask[i] = true;
-                out.wallDistances[i] = df;
-                out.wallReflectivity[i] = sampleSurface(hit, 1.25);
-                ++out.wallHits;
-                ++out.totalHits;
-                if (df <= 24.0f) ++nearWalls;
-                wallDistSum += static_cast<double>(df);
-                minWall = std::min(minWall, df);
-                maxWall = std::max(maxWall, df);
+                // Always track clearest obstacle-free sector against raw hits so the
+                // virtual probe never lands inside a nearby tree trunk or pillar.
                 if (df > clearestDist) {
                     clearestDist = df;
                     clearestSector = i;
                 }
+                const auto prof = detail::classifyWallHit(world, hit);
+                if (prof.structuralWall) {
+                    out.wallHitMask[i] = true;
+                    out.cliffHitMask[i] = prof.sheerCliff;
+                    out.wallDistances[i] = df;
+                    out.wallReflectivity[i] = sampleSurface(hit, 1.25);
+                    ++out.wallHits;
+                    if (prof.sheerCliff) ++out.cliffHits;
+                    ++out.totalHits;
+                    if (df <= 24.0f) ++nearWalls;
+                    wallDistSum += static_cast<double>(df);
+                    minWall = std::min(minWall, df);
+                    maxWall = std::max(maxWall, df);
+                    continue;
+                }
+                // Tree trunks, fence posts, and floating leaf crowns scatter sound into
+                // open air rather than enclosing a room or forming a canyon/echo wall.
+                out.wallHitMask[i] = false;
+                out.cliffHitMask[i] = false;
+                out.wallDistances[i] = hRange;
+                out.wallReflectivity[i] = 0.0f;
+                ++out.wallUnresolved;
                 continue;
             }
         }
         out.wallHitMask[i] = false;
+        out.cliffHitMask[i] = false;
         out.wallDistances[i] = hRange;
         out.wallReflectivity[i] = 0.0f;
         ++out.wallUnresolved;
@@ -235,6 +412,8 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
 
     out.wallCoverage = static_cast<float>(out.wallHits) /
                        static_cast<float>(DirectionalRoomAnalysis::kHorizontalRays);
+    out.cliffCoverage = static_cast<float>(out.cliffHits) /
+                        static_cast<float>(DirectionalRoomAnalysis::kHorizontalRays);
     out.nearWallCoverage = static_cast<float>(nearWalls) /
                            static_cast<float>(DirectionalRoomAnalysis::kHorizontalRays);
     if (out.wallHits > 0) {
@@ -251,9 +430,11 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
         out.clearProbeOffset = Vec3{std::cos(az) * step, 0.0, std::sin(az) * step};
     }
 
-    // Opposing wall pairs and corridor aspect across the 4 horizontal axes.
+    // Opposing wall/cliff pairs and corridor aspect across the 4 horizontal axes.
     float minPair = 2.0f * hRange;
     float pairSum = 0.0f;
+    float minCliffPair = 2.0f * hRange;
+    float cliffPairSum = 0.0f;
     float maxAxis = 0.0f;
     for (std::size_t axis = 0; axis < 4; ++axis) {
         const std::size_t opp = axis + 4;
@@ -267,6 +448,11 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
             ++out.opposingWallPairs;
             minPair = std::min(minPair, axisSpan);
             pairSum += axisSpan;
+            if (out.cliffHitMask[axis] && out.cliffHitMask[opp]) {
+                ++out.opposingCliffPairs;
+                minCliffPair = std::min(minCliffPair, axisSpan);
+                cliffPairSum += axisSpan;
+            }
         }
         if ((!hitA || dA >= 24.0f) && (!hitB || dB >= 24.0f)) {
             ++out.openCorridorAxes;
@@ -281,10 +467,17 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
         out.corridorAspect =
             out.corridorLength / std::max(out.minLateralSpan, 1.0f);
     }
+    if (out.opposingCliffPairs > 0) {
+        out.minCliffSpan = minCliffPair;
+        out.meanCliffSpan = cliffPairSum / static_cast<float>(out.opposingCliffPairs);
+    }
 
     // 2. Upper-horizon ring: 8 interleaved sectors at +24 deg elevation.
+    // Filters out floating forest leaf canopies and isolated tree trunks so open-sky
+    // woods never masquerade as rocky canyons or cliff rims.
     constexpr double kHorizonElev = 24.0 * (kPi / 180.0);
     std::array<bool, DirectionalRoomAnalysis::kHorizonRays> horizonMask{};
+    std::array<bool, DirectionalRoomAnalysis::kHorizonRays> cliffRimMask{};
     std::array<float, DirectionalRoomAnalysis::kHorizonRays> horizonDist{};
     std::array<float, DirectionalRoomAnalysis::kHorizonRays> horizonRefl{};
     double horizonDistSum = 0.0;
@@ -299,8 +492,6 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
         if (hit.hit) {
             const double d = (hit.point - listener).length();
             if (std::isfinite(d) && d >= static_cast<double>(minHit)) {
-                // Distinguish a vertical upper wall / cliff face from the flat underside
-                // of a low open-sided porch roof (normal.y < -0.5 with no wall below).
                 const bool verticalFace = std::abs(hit.normal.y) < 0.5;
                 const std::size_t nearSecA = i;
                 const std::size_t nearSecB =
@@ -308,14 +499,19 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
                 const bool backedByWall =
                     out.wallHitMask[nearSecA] || out.wallHitMask[nearSecB];
                 if (verticalFace || backedByWall) {
-                    const float df = std::min(static_cast<float>(d), uRange);
-                    horizonMask[i] = true;
-                    horizonDist[i] = df;
-                    horizonRefl[i] = sampleSurface(hit, 1.15);
-                    ++out.horizonHits;
-                    ++out.totalHits;
-                    horizonDistSum += static_cast<double>(df);
-                    continue;
+                    const auto hProf = detail::classifyHorizonHit(world, hit);
+                    if (hProf.validRim) {
+                        const float df = std::min(static_cast<float>(d), uRange);
+                        horizonMask[i] = true;
+                        cliffRimMask[i] = hProf.cliffRim;
+                        horizonDist[i] = df;
+                        horizonRefl[i] = sampleSurface(hit, 1.15);
+                        ++out.horizonHits;
+                        if (hProf.cliffRim) ++out.cliffRimHits;
+                        ++out.totalHits;
+                        horizonDistSum += static_cast<double>(df);
+                        continue;
+                    }
                 }
             }
         }
@@ -324,12 +520,15 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
     }
     out.horizonCoverage = static_cast<float>(out.horizonHits) /
                           static_cast<float>(DirectionalRoomAnalysis::kHorizonRays);
+    out.cliffRimCoverage = static_cast<float>(out.cliffRimHits) /
+                           static_cast<float>(DirectionalRoomAnalysis::kHorizonRays);
     if (out.horizonHits > 0) {
         out.meanHorizonDistance =
             static_cast<float>(horizonDistSum / static_cast<double>(out.horizonHits));
     }
     for (std::size_t axis = 0; axis < 4; ++axis) {
         if (horizonMask[axis] && horizonMask[axis + 4]) ++out.opposingHorizonPairs;
+        if (cliffRimMask[axis] && cliffRimMask[axis + 4]) ++out.opposingCliffRimPairs;
     }
 
     // 3. Vertical upward dome: zenith + 4 rays at 24 deg tilt + 4 rays at 42 deg tilt.
@@ -378,22 +577,46 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
                     (i > 0 && i <= 4) && out.zenithHit && out.wallCoverage >= 0.75f &&
                     (hit.point.y - listener.y) >= 0.50 * static_cast<double>(out.zenithDistance);
                 if (i == 0 || downwardFace || overhangingStep || enclosedUpperShaft) {
-                    const float height = std::clamp(
-                        enclosedUpperShaft
-                            ? out.zenithDistance
-                            : static_cast<float>(std::max(hit.point.y - listener.y, d * dir.y)),
-                        minHit, cRange);
-                    sampleSurface(hit, 1.25);
-                    ++out.ceilingHits;
-                    ++out.totalHits;
-                    if (i == 0) {
-                        out.zenithHit = true;
-                        out.zenithDistance = height;
+                    // Reject multi-layer tree crowns (2-4 blocks of leaves floating
+                    // below open sky) even when terrain mounds sit in the distance, so
+                    // oak/birch/spruce/dark-oak/jungle forests never trigger cave acoustics.
+                    // 1-block architectural roofs, small enclosed houses with pitched roofs,
+                    // and caves/overhangs with >=5 blocks of continuous rock pass untouched.
+                    const BlockPos cb = hit.block;
+                    const bool continuousOverburden =
+                        detail::probeSolid(world, cb.x, cb.y + 1, cb.z) &&
+                        detail::probeSolid(world, cb.x, cb.y + 2, cb.z) &&
+                        detail::probeSolid(world, cb.x, cb.y + 3, cb.z) &&
+                        detail::probeSolid(world, cb.x, cb.y + 5, cb.z);
+                    const bool tightWalledHouse =
+                        out.wallCoverage >= 0.75f && out.opposingWallPairs >= 3 &&
+                        out.meanWallDistance > 0.0f && out.meanWallDistance <= 11.0f;
+                    const bool multiLayerCrown =
+                        !continuousOverburden && !tightWalledHouse &&
+                        (detail::probeSolid(world, cb.x, cb.y + 1, cb.z) ||
+                         (out.wallCoverage < 0.62f &&
+                          (detail::probeSolid(world, cb.x + 1, cb.y + 1, cb.z) ||
+                           detail::probeSolid(world, cb.x - 1, cb.y + 1, cb.z) ||
+                           detail::probeSolid(world, cb.x, cb.y + 1, cb.z + 1) ||
+                           detail::probeSolid(world, cb.x, cb.y + 1, cb.z - 1))));
+                    if (!multiLayerCrown) {
+                        const float height = std::clamp(
+                            enclosedUpperShaft
+                                ? out.zenithDistance
+                                : static_cast<float>(std::max(hit.point.y - listener.y, d * dir.y)),
+                            minHit, cRange);
+                        sampleSurface(hit, 1.25);
+                        ++out.ceilingHits;
+                        ++out.totalHits;
+                        if (i == 0) {
+                            out.zenithHit = true;
+                            out.zenithDistance = height;
+                        }
+                        ceilHeightSum += static_cast<double>(height);
+                        minCeil = std::min(minCeil, height);
+                        maxCeil = std::max(maxCeil, height);
+                        continue;
                     }
-                    ceilHeightSum += static_cast<double>(height);
-                    minCeil = std::min(minCeil, height);
-                    maxCeil = std::max(maxCeil, height);
-                    continue;
                 }
             }
         }
@@ -484,7 +707,8 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
             ? std::min(out.ceilingCoverage, std::max(out.floorCoverage, 0.5f))
             : 0.45f * out.ceilingCoverage;
     const float pairRatio = static_cast<float>(out.opposingWallPairs) / 4.0f;
-    const float horizonPairRatio = static_cast<float>(out.opposingHorizonPairs) / 4.0f;
+    const float cliffPairRatio = static_cast<float>(out.opposingCliffPairs) / 4.0f;
+    const float cliffRimPairRatio = static_cast<float>(out.opposingCliffRimPairs) / 4.0f;
 
     // Boundary solid fraction across all 6 faces of a reference enclosure:
     //   4 lateral walls (weight 0.56), 1 roof (weight 0.30), 1 floor (weight 0.14).
@@ -529,17 +753,22 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
         shelterProximity *
         (0.55f + 0.45f * surfaceHardness);
 
-    // Canyon / ravine / courtyard / tall-walled chasm: opposing lateral walls with
-    // substantial vertical rim presence (+24 deg horizon hits), even when ceiling rays
-    // escape or remain unresolved beyond 128 m.
+    // Canyon / ravine / tall-walled chasm: strictly requires verified sheer cliffs
+    // (>= 8 m tall, grounded, >= 4 blocks deep, laterally continuous) with real canyon
+    // separation (>= 8 m). Forests, tree canopies, low hills, villages, and 1x1 open
+    // dig pits stay strictly at zero canyonStrength.
     const float canyonOpposition =
-        std::max(detail::smoothstep01(0.20f, 0.75f, pairRatio),
-                 detail::smoothstep01(0.20f, 0.75f, horizonPairRatio));
+        std::max(detail::smoothstep01(0.20f, 0.75f, cliffPairRatio),
+                 detail::smoothstep01(0.20f, 0.75f, cliffRimPairRatio));
     const float canyonRim =
-        detail::smoothstep01(0.18f, 0.70f, out.horizonCoverage);
+        detail::smoothstep01(0.22f, 0.72f, out.cliffRimCoverage);
     const float canyonWalls =
-        detail::smoothstep01(0.30f, 0.85f, out.wallCoverage);
-    const float canyonStrength = canyonOpposition * (0.45f * canyonWalls + 0.55f * canyonRim);
+        detail::smoothstep01(0.32f, 0.85f, out.cliffCoverage);
+    const float canyonSpanGate = (out.opposingCliffPairs > 0 && out.minCliffSpan >= 8.0f)
+        ? detail::smoothstep01(8.0f, 16.0f, out.minCliffSpan)
+        : 0.0f;
+    const float canyonStrength =
+        canyonSpanGate * canyonOpposition * (0.45f * canyonWalls + 0.55f * canyonRim);
 
     // Full 3D cavity coupling (rooms, houses, caves, and massive underground caverns).
     const float cavityStrength =
@@ -554,11 +783,14 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
           (1.0f - detail::smoothstep01(7.0f, 14.0f, out.minLateralSpan))
         : 0.0f;
 
-    // Single or multi-sided distant hard cliff detection for outdoor slapback echo.
-    // Requires a substantial reflective face (hard surface at >= 10 m confirmed by
-    // horizontal and/or upper-horizon hit) so low fences and soft foliage stay dry.
+    // Distant sheer hard cliff & opposing canyon cliff detection for outdoor echo.
+    // Every outdoor echo reflector MUST pass sheerCliff + cliffRim (>= 8 m tall, grounded,
+    // >= 4 blocks solid rock backing, laterally continuous) so trees, leaves, rolling
+    // hills, and house exteriors under open sky NEVER trigger echo.
     float primaryEchoDist = 0.0f;
     float secondaryEchoDist = 0.0f;
+    float primaryCavernDist = 0.0f;
+    float secondaryCavernDist = 0.0f;
     std::uint8_t distantHardSectors = 0;
     std::uint8_t opposingEchoAxes = 0;
 
@@ -567,25 +799,20 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
         const float d = out.wallDistances[i];
         const float refl = out.wallReflectivity[i];
         const float alpha = detail::absorptionFromReflectivity(refl);
-        const bool tallFace = horizonMask[i] ||
-                              horizonMask[(i + DirectionalRoomAnalysis::kHorizonRays - 1) %
-                                          DirectionalRoomAnalysis::kHorizonRays];
-        if (d >= 10.0f && alpha <= 0.42f && (tallFace || out.ceilingCoverage >= 0.44f)) {
-            ++distantHardSectors;
-            if (d > primaryEchoDist) {
-                secondaryEchoDist = primaryEchoDist;
-                primaryEchoDist = d;
-            } else if (d > secondaryEchoDist) {
-                secondaryEchoDist = d;
+        if (d >= 10.0f && alpha <= 0.42f && out.ceilingCoverage >= 0.55f) {
+            if (d > primaryCavernDist) {
+                secondaryCavernDist = primaryCavernDist;
+                primaryCavernDist = d;
+            } else if (d > secondaryCavernDist) {
+                secondaryCavernDist = d;
             }
         }
-    }
-    // Also admit tall horizon cliffs when a slight slope hides level rays.
-    for (std::size_t i = 0; i < DirectionalRoomAnalysis::kHorizonRays; ++i) {
-        if (!horizonMask[i]) continue;
-        const float d = horizonDist[i];
-        const float alpha = detail::absorptionFromReflectivity(horizonRefl[i]);
-        if (d >= 12.0f && alpha <= 0.40f) {
+        const bool verifiedCliffRim =
+            cliffRimMask[i] ||
+            cliffRimMask[(i + DirectionalRoomAnalysis::kHorizonRays - 1) %
+                         DirectionalRoomAnalysis::kHorizonRays];
+        if (out.cliffHitMask[i] && verifiedCliffRim && d >= 15.0f && alpha <= 0.35f) {
+            ++distantHardSectors;
             if (d > primaryEchoDist) {
                 secondaryEchoDist = primaryEchoDist;
                 primaryEchoDist = d;
@@ -596,12 +823,12 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
     }
     for (std::size_t axis = 0; axis < 4; ++axis) {
         const std::size_t opp = axis + 4;
-        if (out.wallHitMask[axis] && out.wallHitMask[opp]) {
+        if (out.cliffHitMask[axis] && out.cliffHitMask[opp]) {
             const float span = out.wallDistances[axis] + out.wallDistances[opp];
             const float a0 = detail::absorptionFromReflectivity(out.wallReflectivity[axis]);
             const float a1 = detail::absorptionFromReflectivity(out.wallReflectivity[opp]);
-            const bool rim = horizonMask[axis] || horizonMask[opp] || out.ceilingCoverage >= 0.44f;
-            if (span >= 14.0f && a0 <= 0.45f && a1 <= 0.45f && rim) {
+            const bool rim = cliffRimMask[axis] || cliffRimMask[opp];
+            if (span >= 18.0f && a0 <= 0.36f && a1 <= 0.36f && rim) {
                 ++opposingEchoAxes;
             }
         }
@@ -681,84 +908,92 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
     }
     out.reverbAuthority = std::clamp(revAuth, 0.0f, 1.0f);
 
-    // Continuous echo authority:
-    //   * Large caves / caverns: strong spacious echo with longer delay & rich feedback.
-    //   * Open canyons / ravines / Nether cliffs: crisp wall-to-wall echo even without roof!
-    //   * Long hard tunnels: subtle axial slapback when corridor reach is large.
-    //   * Single tall hard cliff in open terrain: single clean slapback (low feedback).
-    //   * Small rooms, shelters, wool/wood boxes, flat fields, lone trees: zero echo.
+    // Continuous echo authority (strictly gated, gentle musical feedback):
+    //   * Large roofed caves / caverns: subtle spacious distant reflection beneath reverb.
+    //   * True deep sheer-walled canyons / ravines (>= 8 m solid backed rock): clean bounce.
+    //   * Wide tall underground gallery tunnels (never 1x2 strip mines or 1x1 pits).
+    //   * Tall sheer mountain cliffs (>= 16 m, >= 8 m tall solid rock): single soft slapback.
+    //   * Forests, under trees, sky-open hills, villages, porches, houses, small rooms,
+    //     1x1 shafts, and narrow strip mines: STRICT ZERO echo.
     float echoAuth = 0.0f;
     float echoDist = 0.0f;
     float echoSpreadDist = 0.0f;
     float echoFb = 0.0f;
 
     const bool largeEnclosed =
-        cavityStrength >= 0.35f &&
-        (out.meanLateralSpan >= 16.0f || out.meanWallDistance >= 10.0f ||
-         out.meanCeilingHeight >= 14.0f);
+        cavityStrength >= 0.45f &&
+        out.ceilingCoverage >= 0.55f &&
+        out.opposingWallPairs >= 3 &&
+        out.minLateralSpan >= 11.0f &&
+        (out.meanLateralSpan >= 18.0f || out.meanWallDistance >= 11.5f ||
+         out.meanCeilingHeight >= 15.0f);
 
-    if (largeEnclosed && surfaceHardness >= 0.45f) {
+    if (largeEnclosed && surfaceHardness >= 0.48f) {
         const float maxDim = std::max({out.meanWallDistance, 0.5f * out.meanLateralSpan,
                                        0.75f * out.meanCeilingHeight});
-        const float sizeFactor = detail::smoothstep01(8.0f, 34.0f, maxDim);
-        const float hardFactor = detail::smoothstep01(0.42f, 0.90f, surfaceHardness);
+        const float sizeFactor = detail::smoothstep01(9.0f, 38.0f, maxDim);
+        const float hardFactor = detail::smoothstep01(0.45f, 0.90f, surfaceHardness);
         echoAuth = std::clamp(sizeFactor * hardFactor * (0.45f + 0.55f * cavityStrength),
-                              0.0f, 0.90f);
+                              0.0f, 0.85f);
         echoDist = maxDim;
-        echoSpreadDist = secondaryEchoDist > 0.0f ? secondaryEchoDist : 0.75f * maxDim;
-        echoFb = std::clamp(0.28f + 0.44f * sizeFactor * hardFactor, 0.22f, 0.74f);
+        echoSpreadDist = secondaryCavernDist > 0.0f ? secondaryCavernDist : 0.78f * maxDim;
+        echoFb = std::clamp(0.14f + 0.14f * sizeFactor * hardFactor, 0.12f, 0.28f);
     }
 
-    if (opposingEchoAxes >= 1 && canyonStrength >= 0.15f && surfaceHardness >= 0.48f) {
-        const float halfSpan = std::max(0.5f * out.meanLateralSpan, primaryEchoDist * 0.75f);
-        const float distFactor = detail::smoothstep01(7.0f, 28.0f, halfSpan);
-        const float hardFactor = detail::smoothstep01(0.45f, 0.92f, surfaceHardness);
-        const float axesFactor = std::clamp(static_cast<float>(opposingEchoAxes) / 2.5f, 0.35f, 1.0f);
+    if (out.ceilingCoverage < 0.44f && opposingEchoAxes >= 1 && canyonStrength >= 0.28f &&
+        out.minCliffSpan >= 10.0f && surfaceHardness >= 0.52f) {
+        const float halfSpan = std::max(0.5f * out.meanCliffSpan, primaryEchoDist * 0.75f);
+        const float distFactor = detail::smoothstep01(6.0f, 22.0f, halfSpan);
+        const float hardFactor = detail::smoothstep01(0.48f, 0.92f, surfaceHardness);
+        const float axesFactor =
+            std::clamp(static_cast<float>(opposingEchoAxes) / 2.0f, 0.45f, 1.0f);
         const float canyonEcho = std::clamp(
-            0.80f * distFactor * hardFactor * axesFactor * (0.50f + 0.50f * canyonStrength),
-            0.0f, 0.82f);
+            0.85f * distFactor * hardFactor * axesFactor * (0.55f + 0.45f * canyonStrength),
+            0.0f, 0.75f);
         if (canyonEcho > echoAuth) {
             echoAuth = canyonEcho;
             echoDist = std::max(halfSpan, primaryEchoDist * 0.85f);
-            echoSpreadDist = secondaryEchoDist > 0.0f ? secondaryEchoDist : 0.70f * echoDist;
-            echoFb = std::clamp(0.26f + 0.36f * axesFactor * hardFactor, 0.22f, 0.64f);
+            echoSpreadDist = secondaryEchoDist > 0.0f ? secondaryEchoDist : 0.74f * echoDist;
+            echoFb = std::clamp(0.15f + 0.10f * axesFactor * hardFactor, 0.14f, 0.25f);
         }
     }
 
-    if (isRoofedTunnel && out.corridorLength >= 28.0f && surfaceHardness >= 0.55f) {
-        const float lenFactor = detail::smoothstep01(24.0f, 70.0f, out.corridorLength);
-        const float hardFactor = detail::smoothstep01(0.50f, 0.92f, surfaceHardness);
-        const float tunnelEcho = std::clamp(0.42f * lenFactor * hardFactor, 0.0f, 0.48f);
+    // Only wide, tall underground galleries/mineshaft halls produce axial echo; tight
+    // 1x2 strip mines and 1x1 shafts keep crisp close-walled reverb with zero echo.
+    if (isRoofedTunnel && out.minLateralSpan >= 6.0f && out.verticalSpan >= 4.5f &&
+        out.corridorLength >= 40.0f && surfaceHardness >= 0.58f) {
+        const float lenFactor = detail::smoothstep01(34.0f, 80.0f, out.corridorLength);
+        const float hardFactor = detail::smoothstep01(0.55f, 0.92f, surfaceHardness);
+        const float tunnelEcho = std::clamp(0.38f * lenFactor * hardFactor, 0.0f, 0.42f);
         if (tunnelEcho > echoAuth) {
             echoAuth = tunnelEcho;
-            echoDist = std::clamp(0.35f * out.corridorLength, 9.0f, 35.0f);
-            echoSpreadDist = std::max(out.minLateralSpan, 0.6f * echoDist);
-            echoFb = std::clamp(0.22f + 0.24f * hardFactor, 0.18f, 0.48f);
+            echoDist = std::clamp(0.35f * out.corridorLength, 11.0f, 35.0f);
+            echoSpreadDist = std::max(out.minLateralSpan, 0.65f * echoDist);
+            echoFb = std::clamp(0.11f + 0.09f * hardFactor, 0.10f, 0.20f);
         }
     }
 
-    if (echoAuth < 0.10f && distantHardSectors >= 2 && primaryEchoDist >= 12.0f &&
-        surfaceHardness >= 0.55f) {
-        // Sheer outdoor cliff face (at least 2 adjacent horizontal sectors hit hard tall
-        // rock at 12..90 m): authorizes a realistic single-slap outdoor reflection with
-        // low feedback while keeping diffuse indoor reverb at zero.
-        const float distAtten = 1.0f - detail::smoothstep01(55.0f, hRange, primaryEchoDist);
-        const float rise = detail::smoothstep01(11.0f, 22.0f, primaryEchoDist);
+    if (echoAuth < 0.10f && out.ceilingCoverage < 0.25f && distantHardSectors >= 2 &&
+        primaryEchoDist >= 16.0f && surfaceHardness >= 0.55f) {
+        // Sheer tall mountain cliff face (>= 2 sectors of >= 8 m solid backed hard rock
+        // at 16..90 m): single soft slapback with minimal feedback, zero indoor reverb.
+        const float distAtten = 1.0f - detail::smoothstep01(58.0f, hRange, primaryEchoDist);
+        const float rise = detail::smoothstep01(14.0f, 23.0f, primaryEchoDist);
         const float hardFactor = detail::smoothstep01(0.52f, 0.92f, surfaceHardness);
         const float sectorFactor =
-            std::clamp(static_cast<float>(distantHardSectors - 1) / 3.0f, 0.30f, 0.85f);
+            std::clamp(static_cast<float>(distantHardSectors - 1) / 3.0f, 0.42f, 0.85f);
         const float cliffEcho =
-            std::clamp(0.50f * rise * (0.35f + 0.65f * distAtten) * hardFactor * sectorFactor,
-                       0.0f, 0.50f);
-        if (cliffEcho >= 0.06f) {
+            std::clamp(0.58f * rise * (0.40f + 0.60f * distAtten) * hardFactor * sectorFactor,
+                       0.0f, 0.45f);
+        if (cliffEcho >= 0.10f) {
             echoAuth = cliffEcho;
             echoDist = primaryEchoDist;
             echoSpreadDist = secondaryEchoDist > 0.0f ? secondaryEchoDist : primaryEchoDist;
-            echoFb = std::clamp(0.12f + 0.14f * sectorFactor, 0.10f, 0.28f);
+            echoFb = std::clamp(0.07f + 0.06f * sectorFactor, 0.07f, 0.13f);
         }
     }
 
-    if (out.listenerUnderwater || echoAuth < 0.04f) {
+    if (out.listenerUnderwater || echoAuth < 0.06f) {
         echoAuth = 0.0f;
         echoDist = 0.0f;
         echoSpreadDist = 0.0f;

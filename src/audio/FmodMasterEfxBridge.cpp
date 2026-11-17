@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "audio/FmodDspAbi.hpp"
+#include <AL/alext.h>
 #include <AL/efx.h>
 #include "audio/OpenAlSoftEfx.hpp"
 #include "audio/PushSourceRenderer.hpp"
@@ -35,7 +36,19 @@ constexpr int kChannels = 2;
 constexpr int kMaxBlockFrames = 2048;
 constexpr int kQueueSlots = 4;
 constexpr auto kFreshnessWindow = std::chrono::milliseconds(2000);
-constexpr float kMaxMixClamp = 4.0f;
+// Transparent C1-continuous soft-knee limiter (linear with unity slope up to `knee`,
+// smooth asymptote to `ceiling` < 1.0) so summing dry FMOD audio + EFX reverb/echo
+// never hard-clips Android's AAudio/OpenSLES output stage on loud stacked impacts.
+inline float softLimit(float x, float knee, float ceiling) noexcept {
+    if (!std::isfinite(x)) return 0.0f;
+    const float ax = std::abs(x);
+    if (ax <= knee) return x;
+    const float head = ceiling - knee;
+    if (head <= 1.0e-5f) return std::copysign(ceiling, x);
+    const float excess = ax - knee;
+    const float y = knee + (head * excess) / (head + excess);
+    return std::copysign(y, x);
+}
 
 struct Block {
     std::array<float, kMaxBlockFrames * kChannels> samples{};
@@ -210,7 +223,7 @@ void workerLoop() noexcept {
     }
 
     spr::SoundPhysicsConfig config;
-    const bool bandsOk = efx.configureReverbBands(config);
+    const bool bandsOk = efx.configureLoopbackVoicing(config);
     const bool perSource = PushSourceRenderer::start(efx.outputRate());
     SPZR_LOGI("per-source renderer: {} (cap={} sources)", perSource ? "enabled" : "disabled",
               static_cast<int>(PushSourceRenderer::kMaxSources));
@@ -284,9 +297,11 @@ void workerLoop() noexcept {
     if (!wired || wiring.reverbSendIndex < 0)
         SPZR_LOGW("EFX bridge: loopback source is not connected to the reverb slot");
 
+    const bool useFloat32 = (alIsExtensionPresent("AL_EXT_float32") == AL_TRUE);
     std::vector<ALuint> queued;
     queued.reserve(8);
     std::vector<float> rendered(static_cast<std::size_t>(kMaxBlockFrames) * kChannels, 0.0f);
+    std::vector<float> floatInput(static_cast<std::size_t>(kMaxBlockFrames) * kChannels, 0.0f);
     std::vector<short> pcm(static_cast<std::size_t>(kMaxBlockFrames) * kChannels, 0);
     std::array<float, 4> smoothedReverbSend{};
     float smoothedEchoSend = 0.0f;
@@ -325,7 +340,11 @@ void workerLoop() noexcept {
         const bool reverbOn = g_reverb.load(std::memory_order_relaxed);
         const bool echoOn = g_echo.load(std::memory_order_relaxed);
         const float rawWet = g_wet.load(std::memory_order_relaxed);
-        const float baseWet = std::isfinite(rawWet) ? std::clamp(rawWet, 0.0f, 0.8f) : 0.0f;
+        const float baseWet = std::isfinite(rawWet) ? std::clamp(rawWet, 0.0f, 0.90f) : 0.0f;
+        // Avoid quadratic wet attenuation (RoomAcousticController already shapes sendGain
+        // from reverbAuthority); preserve full spatial presence across rooms and caves.
+        const float reverbMix =
+            baseWet > 1.0e-5f ? std::clamp(0.45f + 0.55f * baseWet, 0.0f, 1.0f) : 0.0f;
 
         const bool reverbAllowed =
             valid && reverbOn && baseWet > 1.0e-5f && reverbEnergy > 1.0e-5f;
@@ -404,19 +423,29 @@ void workerLoop() noexcept {
         if (allowed) {
             // Queue the incoming block into the wet-only loopback source only when
             // input permission is granted; during silent/tail states no new game
-            // audio enters the OpenAL source queue at all.
-            for (int i = 0; i < frames * kChannels; ++i) {
-                const float raw = in->samples[static_cast<std::size_t>(i)];
-                const float v = std::isfinite(raw) ? std::clamp(raw, -1.0f, 1.0f) : 0.0f;
-                pcm[static_cast<std::size_t>(i)] = static_cast<short>(v * 32767.0f);
-            }
+            // audio enters the OpenAL source queue at all. Stream float32 directly
+            // with gentle input headroom so stacked loud transient sounds never clip
+            // on entry to the EAX reverb FDN or Echo delay line.
+            const std::size_t sampleCount = static_cast<std::size_t>(frames) * kChannels;
             ALuint queueBuffer = 0;
             alGenBuffers(1, &queueBuffer);
             if (queueBuffer != 0) {
-                alBufferData(queueBuffer, AL_FORMAT_STEREO16, pcm.data(),
-                             static_cast<ALsizei>(
-                                 static_cast<std::size_t>(frames) * kChannels * sizeof(short)),
-                             efx.outputRate());
+                if (useFloat32) {
+                    for (std::size_t i = 0; i < sampleCount; ++i) {
+                        floatInput[i] = softLimit(in->samples[i], 0.80f, 0.97f);
+                    }
+                    alBufferData(queueBuffer, AL_FORMAT_STEREO_FLOAT32, floatInput.data(),
+                                 static_cast<ALsizei>(sampleCount * sizeof(float)),
+                                 efx.outputRate());
+                } else {
+                    for (std::size_t i = 0; i < sampleCount; ++i) {
+                        const float v = softLimit(in->samples[i], 0.80f, 0.97f);
+                        pcm[i] = static_cast<short>(v * 32767.0f);
+                    }
+                    alBufferData(queueBuffer, AL_FORMAT_STEREO16, pcm.data(),
+                                 static_cast<ALsizei>(sampleCount * sizeof(short)),
+                                 efx.outputRate());
+                }
                 alSourceQueueBuffers(source, 1, &queueBuffer);
                 if (const ALenum queueError = alGetError(); queueError != AL_NO_ERROR) {
                     static bool warnedQueue = false;
@@ -439,7 +468,7 @@ void workerLoop() noexcept {
                     smoothedReverbSend[i] = 0.0f;
                 } else {
                     const float target = reverbAllowed
-                        ? std::clamp(acoustics.sendGain[i] * baseWet, 0.0f, 1.0f)
+                        ? std::clamp(acoustics.sendGain[i] * reverbMix, 0.0f, 1.0f)
                         : 0.0f;
                     smoothedReverbSend[i] =
                         spzr::audio::smoothSend(smoothedReverbSend[i], target, dt);
@@ -502,7 +531,8 @@ void workerLoop() noexcept {
             } else {
                 for (std::size_t i = 0; i < count; ++i) {
                     const float sample = rendered[i];
-                    out->samples[i] = std::isfinite(sample) ? sample * outputPerm : 0.0f;
+                    out->samples[i] =
+                        std::isfinite(sample) ? softLimit(sample * outputPerm, 0.48f, 0.75f) : 0.0f;
                 }
             }
             g_outRing.publish();
@@ -598,7 +628,7 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
         for (std::size_t i = 0; i < count; ++i) {
             const float wetSample = selected->samples[i];
             if (wetSample != 0.0f && std::isfinite(wetSample)) {
-                out[i] = std::clamp(out[i] + wetSample, -kMaxMixClamp, kMaxMixClamp);
+                out[i] = softLimit(out[i] + wetSample, 0.82f, 0.985f);
             }
         }
     } else {

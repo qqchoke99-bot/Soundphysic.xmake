@@ -73,6 +73,8 @@ public:
         smoothedGainHF_ = 1.0f;
         smoothedSend_.fill(0.0f);
         smoothedEchoSend_ = 0.0f;
+        smoothedEchoDelay_ = 0.10f;
+        smoothedEchoLrDelay_ = 0.08f;
         snapshot_ = RoomAcousticSnapshot{};
     }
 
@@ -257,6 +259,15 @@ private:
                 sizeMetres = std::clamp(dir.minLateralSpan * 1.6f, 2.5f, 18.0f);
             }
             targetDensity = densityForSize(sizeMetres);
+            // Medium and large enclosed rooms/caves benefit from fuller FDN delay-line
+            // spacing in OpenAL Soft's EAX reverb so the tail blooms warmly rather than
+            // collapsing to minimum modal density (0.01).
+            if (dir.spaceKind == AcousticSpaceKind::EnclosedRoom ||
+                dir.spaceKind == AcousticSpaceKind::LargeCavern) {
+                const float fullness = detail::smoothstep01(7.0f, 36.0f, sizeMetres);
+                targetDensity = std::clamp(std::max(targetDensity, 0.08f + 0.68f * fullness),
+                                           0.0f, 1.0f);
+            }
 
             // Material + distance air HF damping.
             const float distHfLoss =
@@ -278,95 +289,103 @@ private:
             }
 
             // Additive geometric floor across bands so:
-            //   * huge caverns (> 48 m) drive late bands 2 & 3 strongly,
-            //   * narrow tunnels keep tight early/mid bands 0 & 1 even if diagonal rays miss,
-            //   * shelters contribute only soft early bands 0 & 1 (zero booming band 3),
-            //   * enclosed rooms maintain consistent geometry-proportional balance.
+            //   * huge caverns (> 48 m) drive all 4 reverb bands richly (especially 2 & 3),
+            //   * enclosed rooms and medium caves produce lush, clearly audible spatial tail,
+            //   * narrow tunnels keep crisp early/mid stone reflections,
+            //   * shelters contribute only soft early bands 0 & 1 (zero booming band 3).
             const float baseEnergy =
-                std::clamp(revAuth * (0.32f + 0.52f * surfaceHardness) * sppGainMod * reverbScale,
-                           0.0f, 0.95f);
+                std::clamp(revAuth * (0.48f + 0.52f * surfaceHardness) * sppGainMod * reverbScale,
+                           0.0f, 1.0f);
 
             switch (dir.spaceKind) {
                 case AcousticSpaceKind::LargeCavern:
-                    targetSend[0] = std::max(targetSend[0], 0.18f * baseEnergy);
-                    targetSend[1] = std::max(targetSend[1], 0.45f * baseEnergy);
-                    targetSend[2] = std::max(targetSend[2], 0.80f * baseEnergy);
-                    targetSend[3] = std::max(targetSend[3], 0.95f * baseEnergy);
+                    targetSend[0] = std::max(targetSend[0], 0.36f * baseEnergy);
+                    targetSend[1] = std::max(targetSend[1], 0.68f * baseEnergy);
+                    targetSend[2] = std::max(targetSend[2], 0.92f * baseEnergy);
+                    targetSend[3] = std::max(targetSend[3], 1.00f * baseEnergy);
                     break;
                 case AcousticSpaceKind::EnclosedRoom: {
                     const float largeMix =
-                        detail::smoothstep01(7.0f, 26.0f, dir.characteristicSize);
-                    targetSend[0] = std::max(targetSend[0], (0.68f - 0.30f * largeMix) * baseEnergy);
-                    targetSend[1] = std::max(targetSend[1], (0.72f - 0.10f * largeMix) * baseEnergy);
-                    targetSend[2] = std::max(targetSend[2], (0.38f + 0.45f * largeMix) * baseEnergy);
-                    targetSend[3] = std::max(targetSend[3], (0.12f + 0.55f * largeMix) * baseEnergy);
+                        detail::smoothstep01(6.5f, 24.0f, dir.characteristicSize);
+                    targetSend[0] = std::max(targetSend[0], (0.78f - 0.24f * largeMix) * baseEnergy);
+                    targetSend[1] = std::max(targetSend[1], (0.85f - 0.05f * largeMix) * baseEnergy);
+                    targetSend[2] = std::max(targetSend[2], (0.54f + 0.40f * largeMix) * baseEnergy);
+                    targetSend[3] = std::max(targetSend[3], (0.22f + 0.68f * largeMix) * baseEnergy);
                     break;
                 }
                 case AcousticSpaceKind::Tunnel:
-                    targetSend[0] = std::max(targetSend[0], 0.75f * baseEnergy);
-                    targetSend[1] = std::max(targetSend[1], 0.68f * baseEnergy);
-                    targetSend[2] = std::max(targetSend[2], 0.42f * baseEnergy);
-                    targetSend[3] = std::min(targetSend[3], 0.25f * baseEnergy);
+                    targetSend[0] = std::max(targetSend[0], 0.85f * baseEnergy);
+                    targetSend[1] = std::max(targetSend[1], 0.78f * baseEnergy);
+                    targetSend[2] = std::max(targetSend[2], 0.54f * baseEnergy);
+                    targetSend[3] = std::min(targetSend[3], 0.28f * baseEnergy);
                     break;
                 case AcousticSpaceKind::Canyon:
-                    targetSend[0] = std::min(targetSend[0], 0.22f * baseEnergy);
-                    targetSend[1] = std::max(targetSend[1], 0.45f * baseEnergy);
-                    targetSend[2] = std::max(targetSend[2], 0.50f * baseEnergy);
-                    targetSend[3] = std::min(targetSend[3], 0.30f * baseEnergy);
+                    targetSend[0] = std::min(targetSend[0], 0.26f * baseEnergy);
+                    targetSend[1] = std::max(targetSend[1], 0.52f * baseEnergy);
+                    targetSend[2] = std::max(targetSend[2], 0.58f * baseEnergy);
+                    targetSend[3] = std::min(targetSend[3], 0.34f * baseEnergy);
                     break;
                 case AcousticSpaceKind::Shelter:
-                    targetSend[0] = std::max(targetSend[0], 0.55f * baseEnergy);
-                    targetSend[1] = std::max(targetSend[1], 0.30f * baseEnergy);
+                    targetSend[0] = std::max(targetSend[0], 0.52f * baseEnergy);
+                    targetSend[1] = std::max(targetSend[1], 0.28f * baseEnergy);
                     targetSend[2] = std::min(targetSend[2], 0.10f * baseEnergy);
                     targetSend[3] = 0.0f;
                     break;
                 default:
                     // Gentle entrance / partial-cover transitional blend.
-                    if (maxEvalBand < 0.15f * baseEnergy) {
-                        targetSend[0] = std::max(targetSend[0], 0.40f * baseEnergy);
-                        targetSend[1] = std::max(targetSend[1], 0.35f * baseEnergy);
+                    if (maxEvalBand < 0.18f * baseEnergy) {
+                        targetSend[0] = std::max(targetSend[0], 0.45f * baseEnergy);
+                        targetSend[1] = std::max(targetSend[1], 0.40f * baseEnergy);
                     }
                     break;
             }
 
             for (float& g : targetSend) g = std::clamp(g, 0.0f, 1.0f);
-            targetWet = std::clamp((0.12f + 0.60f * revAuth) * std::min(reverbScale, 1.25f),
-                                   0.0f, 0.75f);
+            if (dir.spaceKind == AcousticSpaceKind::Shelter) {
+                targetWet = std::clamp((0.10f + 0.55f * revAuth) * std::min(reverbScale, 1.25f),
+                                       0.0f, 0.28f);
+            } else if (dir.spaceKind == AcousticSpaceKind::Canyon) {
+                targetWet = std::clamp((0.14f + 0.62f * revAuth) * std::min(reverbScale, 1.25f),
+                                       0.0f, 0.52f);
+            } else {
+                targetWet = std::clamp((0.22f + 0.66f * revAuth) * std::min(reverbScale, 1.35f),
+                                       0.0f, 0.88f);
+            }
         } else {
             targetCutoff.fill(1.0f);
         }
 
-        // Blend discrete Echo from original SPR evaluator + directional wall/canyon/cavern
-        // reflection analysis.
+        // Blend discrete Echo conservatively so it stays a realistic, warm, distortion-free
+        // distant reflection sitting beneath the diffuse reverb tail rather than masking it.
         float targetEchoSend = 0.0f;
-        float echoDelay = 0.10f;
-        float echoLrDelay = 0.08f;
-        float echoDamping = 0.65f;
+        float echoDelay = 0.12f;
+        float echoLrDelay = 0.09f;
+        float echoDamping = 0.72f;
         float echoFeedback = 0.0f;
         float echoSpread = -0.35f;
 
         if (echoAuth > 0.0f) {
-            const float geoSend = std::clamp(0.62f * echoAuth, 0.0f, 0.58f);
-            const float sprSend = std::clamp(eval.echoSendGain * echoAuth, 0.0f, 0.58f);
+            const float geoSend = std::clamp(0.40f * echoAuth, 0.0f, 0.30f);
+            const float sprSend = std::clamp(eval.echoSendGain * echoAuth, 0.0f, 0.24f);
             targetEchoSend = std::max(geoSend, sprSend);
 
             // Acoustic round-trip time t = 2d / c (c = 343 m/s), clamped to OpenAL EFX Echo.
             const float physDelay =
-                std::clamp((2.0f * dir.echoDistance) / 343.0f, 0.050f, 0.207f);
+                std::clamp((2.0f * dir.echoDistance) / 343.0f, 0.065f, 0.207f);
             const float physLrDelay =
-                std::clamp((2.0f * dir.echoSpreadDistance) / 343.0f, 0.040f, 0.404f);
+                std::clamp((2.0f * dir.echoSpreadDistance) / 343.0f, 0.055f, 0.360f);
             if (eval.echoSendGain > 0.02f) {
-                echoDelay = std::clamp(0.35f * eval.echoDelay + 0.65f * physDelay, 0.045f, 0.207f);
-                echoLrDelay = std::clamp(0.35f * eval.echoLrDelay + 0.65f * physLrDelay, 0.035f, 0.404f);
+                echoDelay = std::clamp(0.30f * eval.echoDelay + 0.70f * physDelay, 0.060f, 0.207f);
+                echoLrDelay = std::clamp(0.30f * eval.echoLrDelay + 0.70f * physLrDelay, 0.050f, 0.360f);
             } else {
                 echoDelay = physDelay;
                 echoLrDelay = physLrDelay;
             }
-            const float distAirDamp = std::clamp(dir.echoDistance / 180.0f, 0.0f, 0.25f);
-            echoDamping = std::clamp(0.32f + 0.55f * dir.meanAbsorption + distAirDamp,
-                                     0.28f, 0.92f);
-            echoFeedback = std::clamp(dir.echoFeedbackTarget, 0.10f, 0.76f);
-            echoSpread = (dir.opposingWallPairs >= 2) ? -0.55f : -0.30f;
+            const float distAirDamp = std::clamp(dir.echoDistance / 160.0f, 0.0f, 0.22f);
+            echoDamping = std::clamp(0.56f + 0.32f * dir.meanAbsorption + distAirDamp,
+                                     0.55f, 0.90f);
+            echoFeedback = std::clamp(dir.echoFeedbackTarget, 0.07f, 0.28f);
+            echoSpread = (dir.opposingWallPairs >= 2 || dir.opposingCliffPairs >= 2) ? -0.50f : -0.30f;
         }
 
         // Smooth room-to-room transitions across steps while snapping cleanly to zero
@@ -383,6 +402,8 @@ private:
             smoothedGainHF_ = targetGainHF;
             smoothedSend_ = targetSend;
             smoothedEchoSend_ = targetEchoSend;
+            smoothedEchoDelay_ = echoDelay;
+            smoothedEchoLrDelay_ = echoLrDelay;
             hasState_ = true;
         } else {
             if (rawOpenReverb) {
@@ -409,8 +430,15 @@ private:
             if (rawOpenEcho) {
                 smoothedEchoSend_ = 0.0f;
             } else {
+                const bool wasSilent = smoothedEchoSend_ <= 1.0e-4f;
                 smoothedEchoSend_ =
-                    smoothValue(smoothedEchoSend_, targetEchoSend, dt, 0.28f, 0.36f);
+                    smoothValue(smoothedEchoSend_, targetEchoSend, dt, 0.30f, 0.36f);
+                smoothedEchoDelay_ = wasSilent
+                    ? echoDelay
+                    : smoothValue(smoothedEchoDelay_, echoDelay, dt, 0.85f, 0.85f);
+                smoothedEchoLrDelay_ = wasSilent
+                    ? echoLrDelay
+                    : smoothValue(smoothedEchoLrDelay_, echoLrDelay, dt, 0.85f, 0.85f);
                 if (smoothedEchoSend_ < 1.0e-4f) smoothedEchoSend_ = 0.0f;
             }
         }
@@ -425,8 +453,8 @@ private:
         finalAcoustics.sendCutoff = targetCutoff;
         finalAcoustics.echoSendGain = smoothedEchoSend_;
         finalAcoustics.echoEnergy = smoothedEchoSend_;
-        finalAcoustics.echoDelay = echoDelay;
-        finalAcoustics.echoLrDelay = echoLrDelay;
+        finalAcoustics.echoDelay = smoothedEchoSend_ > 0.0f ? smoothedEchoDelay_ : echoDelay;
+        finalAcoustics.echoLrDelay = smoothedEchoSend_ > 0.0f ? smoothedEchoLrDelay_ : echoLrDelay;
         finalAcoustics.echoDamping = echoDamping;
         finalAcoustics.echoFeedback = smoothedEchoSend_ > 0.0f ? echoFeedback : 0.0f;
         finalAcoustics.echoSpread = echoSpread;
@@ -447,7 +475,7 @@ private:
             out.density = 0.0f;
             out.gainHF = 1.0f;
         } else {
-            out.environmentWet = std::clamp(smoothedWet_, 0.0f, 0.75f);
+            out.environmentWet = std::clamp(smoothedWet_, 0.0f, 0.88f);
             out.decaySeconds = std::clamp(smoothedDecay_, 0.10f, 20.0f);
             out.density = std::clamp(smoothedDensity_, 0.0f, 1.0f);
             out.gainHF = std::clamp(smoothedGainHF_, 0.0f, 1.0f);
@@ -505,6 +533,8 @@ private:
     float smoothedGainHF_ = 1.0f;
     std::array<float, 4> smoothedSend_{};
     float smoothedEchoSend_ = 0.0f;
+    float smoothedEchoDelay_ = 0.12f;
+    float smoothedEchoLrDelay_ = 0.09f;
 };
 
 } // namespace sprbedrock::spr

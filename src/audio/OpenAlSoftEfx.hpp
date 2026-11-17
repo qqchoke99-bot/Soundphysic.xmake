@@ -15,10 +15,10 @@ class OpenAlSoftEfx final {
 public:
     static constexpr std::size_t kReverbBands = 4;
     // Auxiliary send layout: 0 = reverb band 0, 1 = dedicated Echo, 2 = reverb
-    // band 1, 3 = reverb bands 2/3. The Echo slot is a real AL_EFFECT_ECHO, not an
-    // EAX reverb band, so its delay/feedback/damping stay independently tunable.
+    // band 1, 3 = reverb band 2, 4 = reverb band 3 (falls back to combined 2/3 on
+    // send 3 if a device grants only 4 sends). OpenAL Soft supports up to 6 sends.
     static constexpr std::size_t kEchoSlot = 1;
-    static constexpr std::size_t kAuxSends = 4;
+    static constexpr std::size_t kAuxSends = 5;
 
     OpenAlSoftEfx() = default;
     ~OpenAlSoftEfx();
@@ -43,6 +43,11 @@ public:
     ALCcontext* makeCurrent() noexcept;
     void restoreCurrent(ALCcontext* previous) noexcept;
     bool configureReverbBands(const spr::SoundPhysicsConfig& config) noexcept;
+    // Applies balanced pure-wet-bus voicing for the FMOD additive loopback bridge:
+    // raises diffuse EAX reverb presence across all 4 bands so room/cave space reads
+    // clearly over unattenuated dry FMOD audio, and trims the dual-tap Echo slot so
+    // discrete repeats sit naturally beneath the reverb tail without clipping.
+    bool configureLoopbackVoicing(const spr::SoundPhysicsConfig& config) noexcept;
     bool applySource(ALuint source, const spr::AcousticResult& environment) noexcept;
 
     // Connects the loopback source to the effect slots. This is the step that makes a

@@ -562,7 +562,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
     const void* priorRegion = region_.exchange(region, std::memory_order_acq_rel);
     if (region && region != priorRegion) {
         world_.bind(region, g_solidFunction.load(std::memory_order_acquire),
-                    std::this_thread::get_id(), 0.85f);
+                    std::this_thread::get_id(), 0.75f);
     } else if (!region && priorRegion) {
         world_.clear();
         audio::FmodSourceOcclusion::stop();
@@ -663,19 +663,39 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
     const bool inputsValid = havePosition && region != nullptr && world_.available();
     const bool regionChanged = (region != priorRegion);
 
-    // Only adopt/evaluate per-channel occlusion when actively inside a valid world;
-    // main-menu clicks and menu music must never receive per-channel DSP taps.
+    // Only adopt/evaluate per-channel occlusion when actively inside a valid world and
+    // occlusion is enabled; main-menu clicks and menu music stay untouched.
     if (inputsValid && audio::FmodSourceTap::installed()) {
-        void* channel = audio::FmodSourceTap::latestChannel();
-        if (fmodSystem != nullptr) {
-            audio::FmodSourceOcclusion::setListenerPosition(position);
-            if (channel != nullptr) {
-                audio::FmodSourceOcclusion::adoptChannel(fmodSystem, channel);
+        const bool wantOcclusion = features.occlusion && features.soundOcclusion &&
+                                   (features.occlusionVolume || features.occlusionLowpass);
+        if (!wantOcclusion) {
+            if (audio::FmodSourceOcclusion::status().attachedSources > 0) {
+                audio::FmodSourceOcclusion::stop();
             }
-        }
-        if ((frame % 5U) == 0U) {
-            const auto config = FeatureState::instance().applyTo(spr::SoundPhysicsConfig{});
-            audio::FmodSourceOcclusion::update(world_, config);
+        } else {
+            void* channel = audio::FmodSourceTap::latestChannel();
+            if (fmodSystem != nullptr) {
+                audio::FmodSourceOcclusion::setListenerPosition(position);
+                if (channel != nullptr &&
+                    audio::FmodSourceOcclusion::adoptChannel(fmodSystem, channel)) {
+                    float sx = 0.0f;
+                    float sy = 0.0f;
+                    float sz = 0.0f;
+                    if (audio::FmodSourceTap::findChannelPosition(channel, sx, sy, sz)) {
+                        audio::FmodSourceOcclusion::setSourcePosition(
+                            channel, spr::Vec3{sx, sy, sz});
+                    }
+                }
+                audio::FmodSourceTap::drainChannelPositions(
+                    [](void* ch, float sx, float sy, float sz) noexcept {
+                        audio::FmodSourceOcclusion::setSourcePosition(
+                            ch, spr::Vec3{sx, sy, sz});
+                    });
+            }
+            if ((frame % 5U) == 0U) {
+                const auto config = FeatureState::instance().applyTo(spr::SoundPhysicsConfig{});
+                audio::FmodSourceOcclusion::update(world_, config);
+            }
         }
     }
 
@@ -746,7 +766,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                 shownEcho = snap.acoustics.echoSendGain;
                 SPZR_LOGI(
                     "SPZR room: kind={} auth(in={},rev={},echo={}) "
-                    "horiz(w={}/8,pairs={},span={:.1f}m,corr={:.1f}m,rim={}/8) "
+                    "horiz(w={}/8,cliff={}/8,pairs={},span={:.1f}m,corr={:.1f}m,rim={}/8) "
                     "vert(ceil={}/9,unres={},h={:.1f}m,floor={:.1f}m) "
                     "base(enc={:.2f},dist={:.1f}m) "
                     "spp(vis={}/{},e={:.2f},l={:.2f},t60={:.2f}s) "
@@ -756,6 +776,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                     spr::spaceKindName(dir.spaceKind),
                     snap.inputAuthorized, snap.reverbAuthorized, snap.echoAuthorized,
                     static_cast<unsigned>(dir.wallHits),
+                    static_cast<unsigned>(dir.cliffHits),
                     static_cast<unsigned>(dir.opposingWallPairs),
                     dir.minLateralSpan, dir.corridorLength,
                     static_cast<unsigned>(dir.horizonHits),

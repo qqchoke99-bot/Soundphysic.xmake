@@ -26,6 +26,8 @@ using RemoveDspFn = Result (*)(void* channelControl, void* dsp);
 using ReleaseDspFn = Result (*)(void* dsp);
 using LockDspFn = Result (*)(void* system);
 using UnlockDspFn = Result (*)(void* system);
+using IsPlayingFn = Result (*)(void* channelControl, bool* isPlaying);
+using GetPausedFn = Result (*)(void* channelControl, bool* paused);
 
 constexpr const char* kCreateDspSym = "_ZN4FMOD6System9createDSPEPK20FMOD_DSP_DESCRIPTIONPPNS_3DSPE";
 constexpr const char* kAddDspSym = "_ZN4FMOD14ChannelControl6addDSPEiPNS_3DSPE";
@@ -33,6 +35,8 @@ constexpr const char* kRemoveDspSym = "_ZN4FMOD14ChannelControl9removeDSPEPNS_3D
 constexpr const char* kReleaseDspSym = "_ZN4FMOD3DSP7releaseEv";
 constexpr const char* kLockSym = "_ZN4FMOD6System7lockDSPEv";
 constexpr const char* kUnlockSym = "_ZN4FMOD6System9unlockDSPEv";
+constexpr const char* kIsPlayingSym = "_ZN4FMOD14ChannelControl9isPlayingEPb";
+constexpr const char* kGetPausedSym = "_ZN4FMOD14ChannelControl9getPausedEPb";
 
 CreateDspFn g_createDsp = nullptr;
 AddDspFn g_addDsp = nullptr;
@@ -40,6 +44,8 @@ RemoveDspFn g_removeDsp = nullptr;
 ReleaseDspFn g_releaseDsp = nullptr;
 LockDspFn g_lockDsp = nullptr;
 UnlockDspFn g_unlockDsp = nullptr;
+IsPlayingFn g_isPlaying = nullptr;
+GetPausedFn g_getPaused = nullptr;
 void* g_system = nullptr;
 
 // A tap is identified by the channel it belongs to. The mixer callback reads only
@@ -124,7 +130,40 @@ bool resolveFmod() noexcept {
     g_releaseDsp = reinterpret_cast<ReleaseDspFn>(FmodChannelTapResolve(kReleaseDspSym));
     g_lockDsp = reinterpret_cast<LockDspFn>(FmodChannelTapResolve(kLockSym));
     g_unlockDsp = reinterpret_cast<UnlockDspFn>(FmodChannelTapResolve(kUnlockSym));
+    g_isPlaying = reinterpret_cast<IsPlayingFn>(FmodChannelTapResolve(kIsPlayingSym));
+    g_getPaused = reinterpret_cast<GetPausedFn>(FmodChannelTapResolve(kGetPausedSym));
     return g_createDsp != nullptr && g_addDsp != nullptr;
+}
+
+void reapFinishedTapsLocked() noexcept {
+    if (g_isPlaying == nullptr || g_system == nullptr) return;
+    for (auto& tap : g_taps) {
+        if (!tap.active.load(std::memory_order_relaxed) || tap.channel == nullptr) continue;
+        bool playing = false;
+        const Result playRes = g_isPlaying(tap.channel, &playing);
+        if (playRes == 0 && playing) continue;
+        if (playRes == 0 && g_getPaused != nullptr) {
+            bool paused = false;
+            if (g_getPaused(tap.channel, &paused) == 0 && paused) continue;
+        }
+        const std::uint32_t retiredId = tap.channelId;
+        if (g_lockDsp != nullptr) g_lockDsp(g_system);
+        tap.active.store(false, std::memory_order_release);
+        if (playRes == 0 && tap.dsp != nullptr && g_removeDsp != nullptr) {
+            g_removeDsp(tap.channel, tap.dsp);
+        }
+        if (tap.dsp != nullptr && g_releaseDsp != nullptr) {
+            g_releaseDsp(tap.dsp);
+        }
+        tap.channel = nullptr;
+        tap.dsp = nullptr;
+        tap.channelId = 0;
+        if (g_unlockDsp != nullptr) g_unlockDsp(g_system);
+        if (g_activeTaps.load(std::memory_order_relaxed) > 0) {
+            g_activeTaps.fetch_sub(1, std::memory_order_relaxed);
+        }
+        if (retiredId != 0) PushSourceRenderer::retire(retiredId);
+    }
 }
 
 }  // namespace
@@ -140,6 +179,7 @@ std::uint32_t FmodChannelTap::attach(void* fmodSystem, void* channel,
             return 0;
         }
     }
+    reapFinishedTapsLocked();
     // The channel pointer is the identity: FMOD reuses Channel objects, so a stale
     // tap on the same pointer must be retired before a new one is attached.
     for (auto& tap : g_taps) {

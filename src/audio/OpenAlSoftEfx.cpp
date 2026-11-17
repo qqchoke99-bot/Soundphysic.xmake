@@ -176,6 +176,41 @@ bool OpenAlSoftEfx::configureReverbBands(const spr::SoundPhysicsConfig& config) 
     return alGetError() == AL_NO_ERROR;
 }
 
+bool OpenAlSoftEfx::configureLoopbackVoicing(const spr::SoundPhysicsConfig& config) noexcept {
+    if (!configureReverbBands(config)) return false;
+    while (alGetError() != AL_NO_ERROR) {}
+    const auto c = spr::validated(config);
+    const float scale = std::clamp(c.reverbGain, 0.1f, 1.30f);
+    // Upstream ReverbParams.java assumes distance-attenuated per-source dry audio,
+    // which yields {0.12, 0.18, 0.30, 0.24} slot gains (-18..-10 dB) — far too faint
+    // behind full-level FMOD dry audio while AL_EFFECT_ECHO sums two unity-gain taps.
+    // Calibrate the 4 EAX reverb bands for warm, clearly audible spatial bloom and
+    // trim the Echo slot so echoes support rather than drown or distort the mix.
+    constexpr std::array<float, kReverbBands> kLoopbackGain{0.62f, 0.76f, 0.94f, 0.90f};
+    constexpr std::array<float, kReverbBands> kEarlyGain{2.80f, 1.15f, 0.60f, 0.32f};
+    constexpr std::array<float, kReverbBands> kLateGain{1.95f, 2.35f, 2.75f, 2.95f};
+    for (std::size_t i = 0; i < kReverbBands; ++i) {
+        if (reverbs_[i] == 0) continue;
+        alEffectf(reverbs_[i], AL_EAXREVERB_GAIN,
+                  std::clamp(kLoopbackGain[i] * scale, 0.0f, 1.0f));
+        alEffectf(reverbs_[i], AL_EAXREVERB_REFLECTIONS_GAIN, kEarlyGain[i]);
+        alEffectf(reverbs_[i], AL_EAXREVERB_LATE_REVERB_GAIN, kLateGain[i]);
+        alEffectf(reverbs_[i], AL_EAXREVERB_DIFFUSION, 1.0f);
+        if (slots_[i] != 0) {
+            alAuxiliaryEffectSloti(slots_[i], AL_EFFECTSLOT_EFFECT,
+                                   static_cast<ALint>(reverbs_[i]));
+            alAuxiliaryEffectSlotf(slots_[i], AL_EFFECTSLOT_GAIN, 1.0f);
+        }
+    }
+    if (echoSlot_ != 0) {
+        // OpenAL Soft's EchoState mixes two full delay taps per pass; 0.75f slot gain
+        // keeps distant cave/canyon echo gently audible (~10..18 dB beneath diffuse
+        // reverb) with generous headroom against clipping or harshness.
+        alAuxiliaryEffectSlotf(echoSlot_, AL_EFFECTSLOT_GAIN, 0.75f);
+    }
+    return alGetError() == AL_NO_ERROR;
+}
+
 // Echo parameters live on the effect; the send gain rides on a dedicated filter so
 // the dry path is never touched.
 void OpenAlSoftEfx::alsource_setEcho(ALuint source, const spr::AcousticResult& e) noexcept {
@@ -183,24 +218,30 @@ void OpenAlSoftEfx::alsource_setEcho(ALuint source, const spr::AcousticResult& e
         std::isfinite(e.echoSendGain) ? std::clamp(e.echoSendGain, 0.0f, 1.0f) : 0.0f;
     const float sendHf =
         std::isfinite(e.sendCutoff[1]) ? std::clamp(e.sendCutoff[1], 0.0f, 1.0f) : 1.0f;
-    // Update the Echo effect slot only when new echo input is active and a measured
-    // parameter actually changed, leaving decaying tails undisturbed on quiet blocks.
+    // Update the Echo effect slot only when new echo input is active. While echo is
+    // already sounding (echoSendGain_ > 0), apply an 18 ms hysteresis on tap delays
+    // because OpenAL Soft updates mDelayTap without crossfading, and small 500 ms tap
+    // jumps inside an active feedback buffer cause audible zipper distortion.
     if (sendGain > 1.0e-5f) {
         const float delay =
             std::isfinite(e.echoDelay) ? std::clamp(e.echoDelay, 0.001f, 0.207f) : 0.10f;
         const float lrDelay =
             std::isfinite(e.echoLrDelay) ? std::clamp(e.echoLrDelay, 0.0f, 0.404f) : 0.08f;
         const float damping =
-            std::isfinite(e.echoDamping) ? std::clamp(e.echoDamping, 0.0f, 0.99f) : 0.65f;
+            std::isfinite(e.echoDamping) ? std::clamp(e.echoDamping, 0.0f, 0.99f) : 0.70f;
         const float feedback =
-            std::isfinite(e.echoFeedback) ? std::clamp(e.echoFeedback, 0.0f, 0.95f) : 0.0f;
+            std::isfinite(e.echoFeedback) ? std::clamp(e.echoFeedback, 0.0f, 0.45f) : 0.0f;
         const float spread =
             std::isfinite(e.echoSpread) ? std::clamp(e.echoSpread, -1.0f, 1.0f) : -0.35f;
-        const bool changed = std::abs(delay - committedEchoDelay_) > 1.0e-3f ||
-                             std::abs(lrDelay - committedEchoLrDelay_) > 1.0e-3f ||
-                             std::abs(damping - committedEchoDamping_) > 1.0e-3f ||
-                             std::abs(feedback - committedEchoFeedback_) > 1.0e-3f ||
-                             std::abs(spread - committedEchoSpread_) > 1.0e-3f;
+        const bool initialOrSilent =
+            committedEchoDelay_ < 0.0f || echoSendGain_ <= 1.0e-4f;
+        const float delayTol = initialOrSilent ? 1.0e-3f : 0.018f;
+        const float paramTol = initialOrSilent ? 1.0e-3f : 0.025f;
+        const bool changed = std::abs(delay - committedEchoDelay_) > delayTol ||
+                             std::abs(lrDelay - committedEchoLrDelay_) > delayTol ||
+                             std::abs(damping - committedEchoDamping_) > paramTol ||
+                             std::abs(feedback - committedEchoFeedback_) > paramTol ||
+                             std::abs(spread - committedEchoSpread_) > paramTol;
         if (changed) {
             alEffectf(echo_, AL_ECHO_DELAY, delay);
             alEffectf(echo_, AL_ECHO_LRDELAY, lrDelay);
@@ -239,7 +280,8 @@ bool OpenAlSoftEfx::applySource(ALuint source, const spr::AcousticResult& e) noe
     //   send 0 -> reverb band 0
     //   send 1 -> dedicated Echo slot
     //   send 2 -> reverb band 1
-    //   send 3 -> reverb bands 2/3
+    //   send 3 -> reverb band 2 (or combined 2/3 if device grants only 4 sends)
+    //   send 4 -> reverb band 3 (independent long cavern band when sends >= 5)
     const int sends = maxAuxSends_;
     if (sends >= 1) {
         alFilterf(sendFilters_[0], AL_LOWPASS_GAIN, std::clamp(e.sendGain[0], 0.0f, 1.0f));
@@ -256,7 +298,16 @@ bool OpenAlSoftEfx::applySource(ALuint source, const spr::AcousticResult& e) noe
         alSource3i(source, AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(slots_[1]), 2,
                    static_cast<ALint>(sendFilters_[1]));
     }
-    if (sends >= 4) {
+    if (sends >= 5) {
+        alFilterf(sendFilters_[2], AL_LOWPASS_GAIN, std::clamp(e.sendGain[2], 0.0f, 1.0f));
+        alFilterf(sendFilters_[2], AL_LOWPASS_GAINHF, std::clamp(e.sendCutoff[2], 0.0f, 1.0f));
+        alSource3i(source, AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(slots_[2]), 3,
+                   static_cast<ALint>(sendFilters_[2]));
+        alFilterf(sendFilters_[3], AL_LOWPASS_GAIN, std::clamp(e.sendGain[3], 0.0f, 1.0f));
+        alFilterf(sendFilters_[3], AL_LOWPASS_GAINHF, std::clamp(e.sendCutoff[3], 0.0f, 1.0f));
+        alSource3i(source, AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(slots_[3]), 4,
+                   static_cast<ALint>(sendFilters_[3]));
+    } else if (sends >= 4) {
         const float g2 = std::clamp(e.sendGain[2], 0.0f, 1.0f);
         const float g3 = std::clamp(e.sendGain[3], 0.0f, 1.0f);
         const float combined = std::clamp(std::max(g2, g3) + 0.25f * std::min(g2, g3), 0.0f, 1.0f);
@@ -315,6 +366,12 @@ bool OpenAlSoftEfx::wireLoopbackSource(ALuint source, float reverbGain,
         alSource3i(source, AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(slots_[2]), 3,
                    static_cast<ALint>(sendFilters_[2]));
     }
+    if (maxAuxSends_ >= 5 && slots_[3] != 0) {
+        alFilterf(sendFilters_[3], AL_LOWPASS_GAIN, 0.0f);
+        alFilterf(sendFilters_[3], AL_LOWPASS_GAINHF, 1.0f);
+        alSource3i(source, AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(slots_[3]), 4,
+                   static_cast<ALint>(sendFilters_[3]));
+    }
     reverbSendGain_ = std::clamp(reverbGain, 0.0f, 1.0f);
     echoSendGain_ = std::clamp(echoGain, 0.0f, 1.0f);
     g_sharedReverbSlot = slots_[0];
@@ -362,9 +419,24 @@ bool OpenAlSoftEfx::applyLoopbackAcoustics(ALuint source, const spr::AcousticRes
                    static_cast<ALint>(sendFilters_[1]));
         maxReverb = std::max(maxReverb, gain);
     }
-    if (sends >= 4 && sendFilters_[2] != 0) {
-        // Send 3 carries SPR's late reverb bands 2 & 3 so large caverns (whose path
-        // lengths route energy into band 3) drive the long reverb slot directly.
+    if (sends >= 5 && sendFilters_[2] != 0 && sendFilters_[3] != 0) {
+        // Independent late reverb (band 2 on send 3) and cavern bloom (band 3 on send 4)
+        // so all 4 SPR EAX reverb buses bloom simultaneously without losing early/late width.
+        const float g2 = std::clamp(e.sendGain[2] * scale, 0.0f, 1.0f);
+        const float g3 = std::clamp(e.sendGain[3] * scale, 0.0f, 1.0f);
+        alFilterf(sendFilters_[2], AL_LOWPASS_GAIN, g2);
+        alFilterf(sendFilters_[2], AL_LOWPASS_GAINHF,
+                  std::clamp(e.sendCutoff[2], 0.0f, 1.0f));
+        alSource3i(source, AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(slots_[2]), 3,
+                   static_cast<ALint>(sendFilters_[2]));
+        alFilterf(sendFilters_[3], AL_LOWPASS_GAIN, g3);
+        alFilterf(sendFilters_[3], AL_LOWPASS_GAINHF,
+                  std::clamp(e.sendCutoff[3], 0.0f, 1.0f));
+        alSource3i(source, AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(slots_[3]), 4,
+                   static_cast<ALint>(sendFilters_[3]));
+        maxReverb = std::max({maxReverb, g2, g3});
+    } else if (sends >= 4 && sendFilters_[2] != 0) {
+        // Fallback when device grants only 4 sends: combine SPR late bands 2 & 3 on send 3.
         const float g2 = std::clamp(e.sendGain[2] * scale, 0.0f, 1.0f);
         const float g3 = std::clamp(e.sendGain[3] * scale, 0.0f, 1.0f);
         const float gain = std::clamp(std::max(g2, g3) + 0.25f * std::min(g2, g3), 0.0f, 1.0f);
@@ -453,6 +525,9 @@ bool OpenAlSoftEfx::applySilentSends(ALuint source) noexcept {
     if (maxAuxSends_ >= 4 && slots_[2] != 0)
         alSource3i(source, AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(slots_[2]), 3,
                    static_cast<ALint>(sendFilters_[2]));
+    if (maxAuxSends_ >= 5 && slots_[3] != 0)
+        alSource3i(source, AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(slots_[3]), 4,
+                   static_cast<ALint>(sendFilters_[3]));
     reverbSendGain_ = 0.0f;
     echoSendGain_ = 0.0f;
     return alGetError() == AL_NO_ERROR;
