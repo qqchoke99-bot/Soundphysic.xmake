@@ -59,6 +59,7 @@ private:
     // are gated on state changes instead of firing on every attempt.
     bool diagnosedMissingModule_ = false;
     bool diagnosedMissingSignature_ = false;
+    bool diagnosedHookRejected_ = false;
     bool announcedScanPossible_ = false;
     std::atomic<bool> haveListener_{false};
     std::atomic<void*> clientInstance_{nullptr};

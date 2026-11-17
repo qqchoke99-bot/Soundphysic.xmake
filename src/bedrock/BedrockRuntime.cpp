@@ -132,9 +132,25 @@ void formatArm64Words(std::uintptr_t address, std::size_t count,
     }
 }
 
+void* waitOriginalPtr(void* const* slot) noexcept {
+    void* fn = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (fn != nullptr) return fn;
+    // pl::memory::HookData::rebuildChain() briefly links a newly chained detour
+    // into the predecessor's originalFunc a few instructions before publishing
+    // h->origin into *slot. Spin briefly so a concurrent frame is never dropped.
+    for (int spin = 0; spin < 4096; ++spin) {
+#if defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
+#endif
+        fn = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+        if (fn != nullptr) return fn;
+    }
+    return nullptr;
+}
+
 void* clientUpdateDetour(void* self, bool value) noexcept {
-    const auto original = reinterpret_cast<ClientUpdateFn>(
-        __atomic_load_n(&g_originalUpdateRaw, __ATOMIC_ACQUIRE));
+    const auto original =
+        reinterpret_cast<ClientUpdateFn>(waitOriginalPtr(&g_originalUpdateRaw));
     void* result = original ? original(self, value) : nullptr;
     BedrockRuntime* runtime = g_runtime.load(std::memory_order_acquire);
     if (runtime != nullptr && runtime->isHookActive()) {
@@ -160,6 +176,7 @@ bool BedrockRuntime::load() noexcept {
 bool BedrockRuntime::enable() noexcept {
     if (!loaded_.load(std::memory_order_acquire)) return false;
     if (enabled_.exchange(true, std::memory_order_acq_rel)) return true;
+    diagnosedHookRejected_ = false;
     stopWatcher_.store(false, std::memory_order_release);
     if (watcherThread_.joinable()) return true;
     try {
@@ -174,6 +191,7 @@ bool BedrockRuntime::enable() noexcept {
 
 bool BedrockRuntime::disable() noexcept {
     enabled_.store(false, std::memory_order_release);
+    diagnosedHookRejected_ = false;
     roomController_.withdraw();
     hadValidAcousticInputs_ = false;
     audio::FmodMasterEfxBridge::stop();
@@ -201,7 +219,8 @@ bool BedrockRuntime::unload() noexcept {
 void BedrockRuntime::watcher() noexcept {
     while (!stopWatcher_.load(std::memory_order_acquire)) {
         if (enabled_.load(std::memory_order_acquire)) {
-            if (!hookInstalled_.load(std::memory_order_acquire)) {
+            if (!hookInstalled_.load(std::memory_order_acquire) &&
+                !diagnosedHookRejected_) {
                 // Do not gate the signature resolver on dlopen(RTLD_NOLOAD). Android's
                 // linker can expose a loaded game library to dl_iterate_phdr while an
                 // alias-based NOLOAD open still fails. That made the Bedrock driver
@@ -322,27 +341,36 @@ bool BedrockRuntime::installHook() noexcept {
     diagnosedMissingSignature_ = false;
     announcedScanPossible_ = true;
 
+    std::size_t existingStubBytes = 0;
 #if defined(__aarch64__)
     // Verify/rewind to the true AArch64 function entry so we never install a detour
-    // after SP has already been decremented or LR signed by an earlier prologue word.
+    // after SP has already been decremented or LR signed by an earlier prologue word,
+    // and cleanly recover the true entry when another mod/launcher hook already
+    // occupies the head of ClientInstance::update.
     const auto entryCheck = arm64::normalizeFunctionEntry(
         updateAddress, [](std::uintptr_t addr, std::uint32_t& word) noexcept {
             return safeValue(reinterpret_cast<const void*>(addr), word);
         });
     if (!entryCheck.ok || entryCheck.entry == 0) {
+        char prevWords[64]{};
         char words[64]{};
+        if (updateAddress >= 16u) {
+            formatArm64Words(updateAddress - 16u, 4, prevWords, sizeof(prevWords));
+        }
         formatArm64Words(updateAddress, 4, words, sizeof(words));
-        SPZR_LOGE("ClientInstanceUpdate entry verification failed at 0x{:x} ({}, words=[{}]); "
-                  "failing closed to protect game stability",
-                  updateAddress, entryCheck.note, words);
+        diagnosedHookRejected_ = true;
+        SPZR_LOGE("ClientInstanceUpdate entry verification failed at 0x{:x} "
+                  "({}, prev=[{}], words=[{}]); failing closed (no further retries)",
+                  updateAddress, entryCheck.note, prevWords, words);
         return false;
     }
+    existingStubBytes = entryCheck.existingStubBytes;
     char words[64]{};
     formatArm64Words(entryCheck.entry, 4, words, sizeof(words));
     SPZR_LOGI("ClientInstanceUpdate entry 0x{:x} (matched=0x{:x}, variant={}, rewound={}B, "
-              "check={}, prologue=[{}])",
+              "existingStub={}B, check={}, prologue=[{}])",
               entryCheck.entry, updateAddress, updateMatch.variant,
-              entryCheck.rewoundBytes, entryCheck.note, words);
+              entryCheck.rewoundBytes, existingStubBytes, entryCheck.note, words);
     updateAddress = entryCheck.entry;
 #endif
 
@@ -381,15 +409,21 @@ bool BedrockRuntime::installHook() noexcept {
         }
     }
 
-    // Pass static g_originalUpdateRaw directly: hook() publishes the trampoline into
-    // it before patching instructions, and preloader hook chains may update it later.
+    // Pass static g_originalUpdateRaw directly: hookWithExistingStub() publishes the
+    // trampoline into it before patching instructions, and preloader hook chains
+    // seamlessly link onto any pre-existing mod/launcher hook at updateAddress.
     __atomic_store_n(&g_originalUpdateRaw, nullptr, __ATOMIC_RELEASE);
-    const int rc = sprbedrock::memory::hook(reinterpret_cast<void*>(updateAddress),
-                                            reinterpret_cast<void*>(&clientUpdateDetour),
-                                            &g_originalUpdateRaw);
+    const int rc = sprbedrock::memory::hookWithExistingStub(
+        reinterpret_cast<void*>(updateAddress),
+        reinterpret_cast<void*>(&clientUpdateDetour),
+        &g_originalUpdateRaw,
+        existingStubBytes);
     if (rc != 0 || __atomic_load_n(&g_originalUpdateRaw, __ATOMIC_ACQUIRE) == nullptr) {
         __atomic_store_n(&g_originalUpdateRaw, nullptr, __ATOMIC_RELEASE);
-        SPZR_LOGE("ClientInstanceUpdate hook refused (rc={})", rc);
+        diagnosedHookRejected_ = true;
+        SPZR_LOGE("ClientInstanceUpdate hook refused at 0x{:x} (rc={}, existingStub={}B; "
+                  "no further retries)",
+                  updateAddress, rc, existingStubBytes);
         return false;
     }
 

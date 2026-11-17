@@ -60,3 +60,10 @@ Untouched upstream baselines `SPZR-EFX-0.1.8.6-beta-source.zip` and `SPZR-EFX-0.
    - Clamped `BedrockBlockWorld` raycast/solid queries to `Y in [-64, 320)`.
    - Fixed `FmodChannelTap` full-frame dry passthrough when FMOD block size exceeds 512 frames (e.g. 1024 on Android), guarded non-positive channel counts, made `FmodMasterEfxBridge::tick()` non-blocking on Android's game thread, and routed all `BedrockRuntime` diagnostics into `spzr-log.txt`.
 
+## Multi-mod / LeviLauncher pre-hooked entry fix in 0.1.9.0
+
+1. **Already-hooked `ClientInstanceUpdate` entry recovery (`src/bedrock/Arm64Prologue.hpp`, `src/bedrock/SignatureResolver.cpp`, `src/bedrock/Arm64Reloc.hpp`, `src/bedrock/InlineHook.cpp`, `src/bedrock/BedrockRuntime.cpp`):**
+   - Device logcat on 1.26.52 confirmed `ClientInstance::update` (`base + 0x98036a4`) already had its opening 16 bytes (`+0x00..+0x0F`) patched by a launcher/other-mod inline hook, leaving `+0x10..+0x1C` (`a90457f6 a9054ff4 910003fd d112c3ff` = `stp x22,x21,[sp,#0x40]; stp x20,x19,[sp,#0x50]; mov x29,sp; sub sp,sp,#0x4b0`) matched by anchor fallback (`0.1.8.9` failed closed cleanly instead of crashing mid-prologue).
+   - `arm64::normalizeFunctionEntry()` now detects verified AArch64 function-head detour stubs (`LDR Xt,#8; BR|RET Xt; .quad dest` including GlossHook X18/JumpRet, `MOVZ/MOVK/BR`, `ADRP+ADD/LDR+BR`, GlossHook `Jump32`/`Jump128`, 20B aligned-literal jumps, and 4B near `B` stubs) and rewinds to the exact original function entry (`base + 0x98036a4`) while still rejecting any mid-prologue detour or orphan signed-offset SP store.
+   - `hookWithExistingStub()` chains onto the recovered entry through `pl::memory::hook` / `pl_hook` (via `libpreloader.so` or `RTLD_DEFAULT`), with an architecturally atomic single-word `B` island fallback for verified 16-byte stubs, bounded `waitOriginalPtr()` spin protection across chain updates, and one-shot watcher latch on hard hook/entry refusal (eliminating repeated scans and log spam).
+

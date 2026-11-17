@@ -5,6 +5,7 @@
 // refuses anything that merely looks similar. These checks build synthetic
 // functions byte by byte and assert accept/refuse.
 
+#include "bedrock/Arm64Prologue.hpp"
 #include "bedrock/SignatureResolver.hpp"
 
 #include <cstdio>
@@ -142,6 +143,55 @@ int main() {
         const char* variants[2] = {"de ad be ef de ad be ef", "de ad be ef de ad be ef"};
         const auto match = sprbedrock::memory::resolveSignatureVariants(variants, 2, "libc.so.6");
         ok &= check(match.address == 0, "absent signature yields no address");
+    }
+
+    // 9. Exact 1.26.52 on-device scenario: ClientInstance::update already hooked at
+    //    +0x00 by a 16-byte GlossHook stub (`ldr x18,#8; br x18; .quad dest`), leaving
+    //    2 surviving STPs (`a90457f6 a9054ff4`) in a 6-pair build or 1 surviving STP
+    //    in a 5-pair build before `910003fd d112c3ff`. Anchor + normalizeFunctionEntry
+    //    must recover the exact hooked entry `+0x00` with existingStubBytes == 16.
+    for (int survivingPairs : {2, 1}) {
+        std::vector<std::uint8_t> fn;
+        emit(fn, 0xD65F03C0u); // prior function `ret`
+        const std::size_t trueEntryOffset = fn.size();
+        emit(fn, 0x58000052u); // ldr x18, #8
+        emit(fn, 0xD61F0240u); // br  x18
+        emit(fn, 0x88123450u); // dest lo32
+        emit(fn, 0x0000006Eu); // dest hi32
+        if (survivingPairs == 2) emit(fn, 0xA90457F6u); // stp x22, x21, [sp, #0x40]
+        emit(fn, 0xA9054FF4u);                          // stp x20, x19, [sp, #0x50]
+        emit(fn, 0x910003FDu);                          // mov x29, sp
+        emit(fn, 0xD112C3FFu);                          // sub sp, sp, #0x4b0
+        emit(fn, kMrsCanary);
+        emit(fn, kMovX19X0);
+        emit(fn, kMovW20W1);
+        emit(fn, kLdrTail);
+        emit(fn, kStrTail);
+        emit(fn, kLdrTail);
+        emit(fn, kLdrTail);
+        fn.resize(fn.size() + 64, 0);
+
+        const unsigned char* begins[1] = {fn.data()};
+        const std::size_t sizes[1] = {fn.size()};
+        const std::uintptr_t hit = anchorRanges(begins, sizes, 1, nullptr, 0);
+        const auto expectedSurviving =
+            reinterpret_cast<std::uintptr_t>(fn.data() + trueEntryOffset + 16u);
+        const auto expectedEntry =
+            reinterpret_cast<std::uintptr_t>(fn.data() + trueEntryOffset);
+        ok &= check(hit == expectedSurviving,
+                    "anchor locates surviving STP tail behind existing 16B GlossHook stub");
+
+        const auto bufBegin = reinterpret_cast<std::uintptr_t>(fn.data());
+        const auto bufEnd = bufBegin + fn.size();
+        const auto norm = sprbedrock::arm64::normalizeFunctionEntry(
+            hit, [&](std::uintptr_t addr, std::uint32_t& out) noexcept {
+                if (addr < bufBegin || addr + 4 > bufEnd) return false;
+                std::memcpy(&out, reinterpret_cast<const void*>(addr), 4);
+                return true;
+            });
+        ok &= check(norm.ok && norm.entry == expectedEntry &&
+                        norm.rewoundBytes == 16u && norm.existingStubBytes == 16u,
+                    "normalizeFunctionEntry rewinds 16B across GlossHook stub to true entry");
     }
 
     if (ok) std::puts("anchor_fallback_test: ok");

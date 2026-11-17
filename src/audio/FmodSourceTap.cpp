@@ -97,10 +97,23 @@ std::uint64_t monotonicNs() noexcept {
            static_cast<std::uint64_t>(now.tv_nsec);
 }
 
+void* waitOriginalPtr(void* const* slot) noexcept {
+    void* fn = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (fn != nullptr) return fn;
+    for (int spin = 0; spin < 4096; ++spin) {
+#if defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
+#endif
+        fn = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+        if (fn != nullptr) return fn;
+    }
+    return nullptr;
+}
+
 Result playSoundDetour(void* system, void* sound, void* group, bool paused,
                        void** channelOut) noexcept {
-    const auto original = reinterpret_cast<PlaySoundFn>(
-        __atomic_load_n(&g_playOriginalRaw, __ATOMIC_ACQUIRE));
+    const auto original =
+        reinterpret_cast<PlaySoundFn>(waitOriginalPtr(&g_playOriginalRaw));
     if (!original) {
         if (channelOut) *channelOut = nullptr;
         return 1;
@@ -153,8 +166,8 @@ Result playSoundDetour(void* system, void* sound, void* group, bool paused,
 
 Result set3DAttributesDetour(void* control, const FmodVector* position,
                              const FmodVector* velocity) noexcept {
-    const auto original = reinterpret_cast<Set3DAttributesFn>(
-        __atomic_load_n(&g_sourceOriginalRaw, __ATOMIC_ACQUIRE));
+    const auto original =
+        reinterpret_cast<Set3DAttributesFn>(waitOriginalPtr(&g_sourceOriginalRaw));
     if (!original) return 0;
     const Result result = original(control, position, velocity);
     if (!g_installed.load(std::memory_order_acquire)) return result;
@@ -170,8 +183,8 @@ Result set3DAttributesDetour(void* control, const FmodVector* position,
 Result set3DListenerDetour(void* system, int listener,
                            const FmodVector* position, const FmodVector* velocity,
                            const FmodVector* forward, const FmodVector* up) noexcept {
-    const auto original = reinterpret_cast<Set3DListenerFn>(
-        __atomic_load_n(&g_listenerOriginalRaw, __ATOMIC_ACQUIRE));
+    const auto original =
+        reinterpret_cast<Set3DListenerFn>(waitOriginalPtr(&g_listenerOriginalRaw));
     if (!original) return 0;
     if (system != nullptr) {
         g_latestSystem.store(system, std::memory_order_release);

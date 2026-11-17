@@ -31,8 +31,13 @@ struct HookInfo {
 
 // Installs a detour on `target` and stores a trampoline entry point (which runs
 // the relocated prologue, then continues into the original function) in
-// `originalTarget`. Returns 0 on success, negative on refusal.
+// `originalTarget`. When `existingStubBytes` is non-zero, `target` is already
+// patched by another mod/launcher hook and will be chained safely via
+// `pl::memory::hook` (or an atomic single-word island branch over a verified
+// 16-byte stub). Returns 0 on success, negative on refusal.
 int hook(void* target, void* detour, void** originalTarget) noexcept;
+int hookWithExistingStub(void* target, void* detour, void** originalTarget,
+                         std::size_t existingStubBytes) noexcept;
 bool unhook(void* target, void* detour) noexcept;
 
 } // namespace sprbedrock::memory

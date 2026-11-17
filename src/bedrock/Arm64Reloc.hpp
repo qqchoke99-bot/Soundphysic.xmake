@@ -42,6 +42,8 @@
 // Pure arithmetic, no intrinsics: the host test suite compiles and exercises exactly
 // the code the device runs.
 
+#include "bedrock/Arm64Prologue.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -293,6 +295,7 @@ inline RelocStep relocate(std::uint32_t insn, std::uint64_t pc,
 
 struct WindowResult {
     bool ok{false};
+    bool selfContainedJump{false}; // window is already an unconditional absolute detour jump
     std::size_t displacedBytes{0};
     std::size_t relocatedPcRelative{0};
     const char* reason{"ok"};
@@ -326,12 +329,46 @@ inline WindowResult relocateWindow(const unsigned char* code, std::uint64_t pc,
                                    std::size_t windowBytes,
                                    std::vector<std::uint32_t>& out) {
     WindowResult result;
+    const auto loadWord = [&](std::size_t byteOff) noexcept -> std::uint32_t {
+        std::uint32_t w = 0;
+        for (int i = 0; i < 4; ++i)
+            w |= static_cast<std::uint32_t>(code[byteOff + i]) << (8 * i);
+        return w;
+    };
+
+    // Pre-existing 16-byte absolute detour stub (`LDR Xt,#8; BR|RET Xt; .quad dest`
+    // or `MOVZ; MOVK#16; MOVK#32; BR|RET`): copy verbatim as a self-contained jump
+    // into the prior detour instead of decoding trailing literal address words.
+    if (windowBytes == 16u) {
+        const std::uint32_t w0 = loadWord(0);
+        const std::uint32_t w1 = loadWord(4);
+        const std::uint32_t w2 = loadWord(8);
+        const std::uint32_t w3 = loadWord(12);
+        const bool litJump = isLiteralAbsJump16(w0, w1, w2, w3);
+        const bool movJump = !litJump && isMovkAbsJump16(w0, w1, w2, w3);
+        if (litJump || movJump) {
+            out.push_back(w0);
+            out.push_back(w1);
+            out.push_back(w2);
+            out.push_back(w3);
+            result.ok = true;
+            result.selfContainedJump = true;
+            result.displacedBytes = 16u;
+            result.relocatedPcRelative = litJump ? 1u : 0u;
+            return result;
+        }
+        // Refuse stomping a prior 4-byte near-island `B` hook whose trampoline
+        // returns to `pc + 4` (signed-offset SP store right after `B`).
+        if (isUnconditionalB(w0) && isSignedOffsetSpStore(w1)) {
+            result.reason = "existing 4-byte branch hook requires preloader chain";
+            return result;
+        }
+    }
+
     const std::uint64_t windowEnd = pc + static_cast<std::uint64_t>(windowBytes);
     std::size_t consumed = 0;
     while (consumed < windowBytes) {
-        std::uint32_t insn = 0;
-        for (int i = 0; i < 4; ++i)
-            insn |= static_cast<std::uint32_t>(code[consumed + i]) << (8 * i);
+        const std::uint32_t insn = loadWord(consumed);
         const std::uint64_t insnPc = pc + consumed;
         std::uint64_t target = 0;
         if (branchTarget(insn, insnPc, target) && target > pc && target < windowEnd) {

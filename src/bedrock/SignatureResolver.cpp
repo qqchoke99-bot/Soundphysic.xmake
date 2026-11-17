@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "bedrock/Arm64Prologue.hpp"
 #include "spzr/Log.hpp"
 
 namespace sprbedrock::memory {
@@ -310,26 +311,53 @@ SignatureMatch anchorIn(const std::vector<ReadableRange>& ranges, AnchorDiagnost
 
             // Frame setup within the 16 bytes before the core, then walk back over
             // the store pairs and the opening SUB SP, SP, #imm to the real entry.
+            // If another mod's 16B/20B detour stub already overwrote the opening
+            // 4..5 pairs of a 5..6-pair prologue, only 1..2 pairs remain ahead of
+            // `MOV X29, SP`; accept 1 surviving pair only when immediately preceded
+            // by a verified AArch64 detour stub so unhooked 1-pair functions stay
+            // rejected.
             std::uintptr_t entry = 0;
+            bool precededByHookStub = false;
             for (std::size_t back = 4; back <= 16; back += 4) {
                 if (i < back + 4) break;
                 const std::size_t ins = i - back;
                 if (data[ins + 3] == 0x91 && data[ins] == 0xFD && (data[ins + 1] & 0x03) == 0x03) {
                     std::size_t start = ins;
-                    while (start >= 4 && data[start - 1] == 0xA9) {
+                    while (start >= 4 &&
+                           (data[start - 1] == 0xA9 || data[start - 1] == 0x6D)) {
                         ++candidate.storePairs;
                         start -= 4;
                     }
-                    if (start >= 4 && data[start - 1] == 0xD1 && (data[start - 3] & 0x03) == 0x03)
-                        start -= 4; // SUB SP, SP, #imm opens the prologue
+                    const bool hadSubSp =
+                        start >= 4 && data[start - 1] == 0xD1 && (data[start - 3] & 0x03) == 0x03;
+                    if (hadSubSp) start -= 4; // SUB SP, SP, #imm opens the prologue
                     entry = reinterpret_cast<std::uintptr_t>(data + start);
+                    if (!hadSubSp && candidate.storePairs == 1 && start >= 16) {
+                        std::uint32_t firstWord = 0;
+                        std::memcpy(&firstWord, data + start, sizeof(firstWord));
+                        std::uint32_t spOff = 0;
+                        if (arm64::decodeSignedOffsetSpStore(firstWord, spOff)) {
+                            const auto rangeBegin = reinterpret_cast<std::uintptr_t>(data);
+                            const auto rangeEnd = rangeBegin + size;
+                            const std::size_t stub = arm64::detectDetourStubBefore(
+                                entry, spOff,
+                                [&](std::uintptr_t addr, std::uint32_t& out) noexcept {
+                                    if (addr < rangeBegin || addr + 4 > rangeEnd) return false;
+                                    std::memcpy(&out, reinterpret_cast<const void*>(addr), 4);
+                                    return true;
+                                });
+                            precededByHookStub = (stub >= 16u);
+                        }
+                    }
                     break;
                 }
             }
 
             candidate.address = entry;
-            candidate.accepted = entry != 0 && candidate.tailOk &&
-                                 candidate.storePairs >= 2 && candidate.storePairs <= 12;
+            const bool enoughPairs =
+                (candidate.storePairs >= 2 && candidate.storePairs <= 12) ||
+                (candidate.storePairs == 1 && precededByHookStub);
+            candidate.accepted = entry != 0 && candidate.tailOk && enoughPairs;
             candidate.note = candidate.accepted ? "ok"
                             : (!candidate.tailOk ? "tail-mismatch"
                                                  : (entry == 0 ? "no-frame-setup" : "odd-prologue"));
