@@ -32,6 +32,8 @@ set(ALSOFT_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(ALSOFT_UTILS OFF CACHE BOOL "" FORCE)
 set(ALSOFT_TESTS OFF CACHE BOOL "" FORCE)
 set(ALSOFT_INSTALL OFF CACHE BOOL "" FORCE)
+set(ALSOFT_BACKEND_OBOE OFF CACHE BOOL "" FORCE)
+set(ALSOFT_BACKEND_OPENSL OFF CACHE BOOL "" FORCE)
 add_subdirectory(vendor/openal-soft-full EXCLUDE_FROM_ALL)
 
 # ---------------------------------------------------------------------------
@@ -70,9 +72,12 @@ if(SPRZ_BUILD_ANDROID_MOD)
     # 'pl/Logger.hpp' file not found. A source zip has to build on its own.
     target_include_directories(SPRZ PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/preloader/include)
-    target_link_options(SPRZ PRIVATE -Wl,--no-undefined -Wl,-z,max-page-size=16384)
+    target_link_options(SPRZ PRIVATE
+        -Wl,--no-undefined
+        -Wl,-z,max-page-size=16384
+        -Wl,--exclude-libs,ALL)
     target_link_libraries(SPRZ PRIVATE
-        preloader-link-stub
+        -Wl,--no-as-needed preloader-link-stub -Wl,--as-needed
         OpenAL
         dl
         log
@@ -85,7 +90,10 @@ if(SPRZ_BUILD_ANDROID_MOD)
     if(TARGET alsoft::fmt)
         target_link_libraries(SPRZ PRIVATE $<LINK_LIBRARY:WHOLE_ARCHIVE,alsoft::fmt>)
     endif()
-    set_target_properties(SPRZ PROPERTIES OUTPUT_NAME SPRZ)
+    set_target_properties(SPRZ PROPERTIES
+        OUTPUT_NAME SPRZ
+        BUILD_WITH_INSTALL_RPATH TRUE
+        INSTALL_RPATH "")
     # The NDK Release build keeps -g; the mod is shipped stripped.
     target_link_options(SPRZ PRIVATE -Wl,-s)
 endif()

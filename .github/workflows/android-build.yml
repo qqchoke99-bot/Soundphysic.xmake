@@ -7,6 +7,9 @@ on:
       - main
       - 'arena/**'
 
+permissions:
+  contents: write
+
 concurrency:
   group: sprz-android-${{ github.ref }}
   cancel-in-progress: true
@@ -31,12 +34,22 @@ jobs:
 
       - name: Configure & build libSPRZ.so (arm64-v8a)
         run: |
-          set -euo pipefail
+          set -uo pipefail
+          emit_err() {
+            python3 - "$1" <<'PY'
+          import pathlib, sys
+          txt = pathlib.Path(sys.argv[1]).read_text(errors="replace")[-3500:]
+          enc = txt.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          print(f"::error title=BuildFailure::{enc}")
+          PY
+          }
+
           NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
           if [ -z "$NDK" ] || [ ! -f "$NDK/build/cmake/android.toolchain.cmake" ]; then
             NDK="$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -n 1)"
           fi
-          echo "Using Android NDK: $NDK"
+          echo "Using Android NDK: $NDK" | tee dist/build.log
+
           cmake -S . -B build-android -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
@@ -44,20 +57,51 @@ jobs:
             -DANDROID_STL=c++_static \
             -DCMAKE_BUILD_TYPE=Release \
             -DSPRZ_BUILD_ANDROID_MOD=ON \
-            -DSPRZ_BUILD_TESTS=OFF
-          cmake --build build-android --target SPRZ --parallel
-          cp build-android/libSPRZ.so dist/libSPRZ.so
+            -DSPRZ_BUILD_TESTS=OFF >> dist/build.log 2>&1 || { tail -n 80 dist/build.log; emit_err dist/build.log; exit 1; }
 
+          cmake --build build-android --target SPRZ --parallel >> dist/build.log 2>&1 || { tail -n 80 dist/build.log; emit_err dist/build.log; exit 1; }
+
+          cp build-android/libSPRZ.so dist/libSPRZ.so
           READELF="$(find "$NDK/toolchains/llvm/prebuilt" -name llvm-readelf | head -n 1)"
-          "$READELF" -h -l -d dist/libSPRZ.so | tee dist/elf-report.txt
-          "$READELF" --dyn-syms dist/libSPRZ.so | grep -E 'Mod_OnLoad|pl_mod|FUNC.*GLOBAL.*DEFAULT.*[0-9]+' | head -n 40 | tee -a dist/elf-report.txt
-          grep -q "Machine:.*AArch64" dist/elf-report.txt
-          grep -q "Shared library: \[libpreloader.so\]" dist/elf-report.txt
-          ! grep -q "libpreloader_stub.so" dist/elf-report.txt
-          ! grep -q "libc++_shared.so" dist/elf-report.txt
-          ! grep -q "libOpenAL.so" dist/elf-report.txt
+          {
+            echo "NDK=$NDK"
+            "$READELF" -h -l -d dist/libSPRZ.so
+            echo "=== EXPORTED DYNAMIC SYMBOLS ==="
+            "$READELF" --dyn-syms dist/libSPRZ.so | awk 'NR<=3 || $7 != "UND"'
+          } > dist/elf-report.txt 2>&1
+          cat dist/elf-report.txt
+
+          python3 - dist/libSPRZ.so dist/elf-report.txt <<'PY' || { emit_err dist/elf-report.txt; exit 1; }
+          import pathlib, re, struct, sys
+          data = pathlib.Path(sys.argv[1]).read_bytes()
+          report = pathlib.Path(sys.argv[2]).read_text()
+          assert data[:4] == b"\x7fELF" and data[4] == 2 and data[5] == 1, "not ELF64 LE"
+          assert struct.unpack_from("<H", data, 18)[0] == 183, "not EM_AARCH64"
+          e_phoff = struct.unpack_from("<Q", data, 32)[0]
+          e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+          loads = 0
+          for i in range(e_phnum):
+              off = e_phoff + i * e_phentsize
+              if struct.unpack_from("<I", data, off)[0] == 1:
+                  loads += 1
+                  align = struct.unpack_from("<Q", data, off + 48)[0]
+                  assert align >= 0x4000, f"PT_LOAD #{loads} align 0x{align:x} < 0x4000"
+          assert loads > 0, "no PT_LOAD segments"
+          needed = re.findall(r"Shared library: \[([^\]]+)\]", report)
+          print("DT_NEEDED:", needed)
+          assert "libpreloader.so" in needed, f"missing libpreloader.so in {needed}"
+          assert "libpreloader_stub.so" not in needed, f"bad stub soname in {needed}"
+          assert "libc++_shared.so" not in needed, f"unexpected libc++_shared.so in {needed}"
+          assert "libOpenAL.so" not in needed, f"unexpected libOpenAL.so in {needed}"
+          assert "RUNPATH" not in report and "RPATH" not in report, "unexpected RPATH/RUNPATH"
+          assert "PLGetModRegistration" in report, "missing PLGetModRegistration export"
+          print(f"ELF OK: size={len(data)} loads={loads} needed={needed}")
+          PY
 
       - name: Package .levipack & checksums
+        id: pkg
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           ver="${{ steps.meta.outputs.version }}"
@@ -70,7 +114,24 @@ jobs:
             --output "dist/SPRZ-EFX-${ver}.levipack"
           (cd dist && sha256sum libSPRZ.so "SPRZ-EFX-${ver}.levipack" "SPRZ-EFX-${ver}-source.zip" > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
-          ls -lh dist/
+
+          python3 - "$ver" "${{ github.repository }}" <<'PY'
+          import base64, json, os, pathlib, subprocess, sys
+          ver, repo = sys.argv[1], sys.argv[2]
+          out = {"version": ver, "files": {}}
+          for name in ["libSPRZ.so", f"SPRZ-EFX-{ver}.levipack", "elf-report.txt", "SHA256SUMS.txt"]:
+              p = pathlib.Path("dist") / name
+              raw = p.read_bytes()
+              payload = json.dumps({"content": base64.b64encode(raw).decode(), "encoding": "base64"})
+              res = subprocess.run(
+                  ["gh", "api", f"repos/{repo}/git/blobs", "--method", "POST", "--input", "-"],
+                  input=payload.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+              )
+              sha = json.loads(res.stdout.decode())["sha"]
+              out["files"][name] = {"blob_sha": sha, "size": len(raw)}
+          msg = json.dumps(out)
+          print(f"::notice title=AndroidArtifacts::{msg}")
+          PY
 
       - name: Upload Android build & source artifacts
         uses: actions/upload-artifact@v4
