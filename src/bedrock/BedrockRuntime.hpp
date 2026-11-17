@@ -2,6 +2,7 @@
 
 #include "bedrock/BedrockBlockWorld.hpp"
 #include "spr/AcousticEvaluator.hpp"
+#include "spr/RoomAcousticController.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -65,6 +66,8 @@ private:
     std::atomic<std::uint64_t> frames_{0};
     std::thread watcherThread_;
     BedrockBlockWorld world_;
+    spr::RoomAcousticController roomController_{};
+    bool hadValidAcousticInputs_ = false;
     std::chrono::steady_clock::time_point nextMeasurement_{};
 };
 

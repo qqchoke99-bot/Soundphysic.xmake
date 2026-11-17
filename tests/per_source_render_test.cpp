@@ -1,47 +1,29 @@
-// Proves the per-source renderer behaves like the "wet only, never dry" design.
-//
-// The whole safety argument for per-source sends rests on one property: a tracked
-// channel contributes its effect return and nothing else. The direct path of every
-// rendered source is muted, so adding sources can never double or replace the audio
-// FMOD already mixed. That is what makes this feature safe to ship even though it
-// runs on the same path as everything else.
-//
-// Three claims, one per mode (separate processes, like the audible test):
-//   silent  - with no audio submitted, the renderer adds exactly nothing
-//   wet     - submitted audio with a send produces energy
-//   cap     - exceeding the source cap drops blocks instead of misbehaving
+// Verifies per-source OpenAL EFX rendering:
+//   silent - idle renderer adds zero wet energy and zero live sources
+//   wet    - unpermitted channel audio is suppressed (zero leak), permitted channel
+//            audio renders genuine wet reverb return with untouched dry input, and
+//            retire() reclaims the OpenAL source slot cleanly
+//   cap    - exceeding kMaxSources caps live sources without stalling or corrupting
 
 #include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <cstring>
 #include <dlfcn.h>
-#include <thread>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "audio/FmodMasterEfxBridge.hpp"
 #include "audio/PushSourceRenderer.hpp"
 
 namespace {
-
 constexpr int kFrames = 256;
-
-double energyOf(const std::vector<float>& v) {
-    double sum = 0.0;
-    for (float s : v) sum += static_cast<double>(s) * s;
-    return sum;
 }
-
-}  // namespace
 
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "wet";
 
-    // The renderer needs the loopback device and its effects, which the bridge's
-    // worker owns, so the bridge has to be started first: tick() is what attaches the
-    // DSP and brings the worker (and therefore the renderer) up.
     void* library = dlopen("libfmod.so", RTLD_NOW | RTLD_LOCAL);
     if (!library) {
         std::fprintf(stderr, "[per-source] fake FMOD runtime did not load\n");
@@ -56,17 +38,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[per-source] fake FMOD entry point missing\n");
         return 1;
     }
-    sprbedrock::audio::FmodMasterEfxBridge::tick(getSystem(), true, true, 0.5f);
-    for (int i = 0; i < 400 && !sprbedrock::audio::FmodMasterEfxBridge::attached(); ++i)
+
+    for (int i = 0; i < 400 && !sprbedrock::audio::FmodMasterEfxBridge::attached(); ++i) {
+        sprbedrock::audio::FmodMasterEfxBridge::tick(getSystem(), true, true, 0.0f);
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    auto driveMixer = [&](int blocks) {
-        std::array<float, kFrames * 2> dryIn{};
-        for (int i = 0; i < blocks; ++i) {
-            std::array<float, kFrames * 2> dryOut{};
-            process(dryIn.data(), dryOut.data(), kFrames, 2);
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
-    };
+    }
 
     struct Guard {
         void* lib;
@@ -75,89 +51,132 @@ int main(int argc, char** argv) {
             dlclose(lib);
         }
     } guard{library};
-    if (!sprbedrock::audio::PushSourceRenderer::running()) {
-        std::fprintf(stderr, "[per-source] the renderer did not start with the bridge\n");
+
+    if (!sprbedrock::audio::PushSourceRenderer::running() ||
+        !sprbedrock::audio::PushSourceRenderer::status().enabled) {
+        std::fprintf(stderr, "[per-source] renderer did not start with bridge\n");
         return 1;
     }
 
-    const auto status = sprbedrock::audio::PushSourceRenderer::status();
-    if (!status.enabled) {
-        std::fprintf(stderr, "[per-source] renderer reports disabled\n");
-        return 1;
-    }
+    auto driveSilentDry = [&](int blocks) -> double {
+        double wetEnergy = 0.0;
+        std::array<float, kFrames * 2> dryIn{};
+        for (int i = 0; i < blocks; ++i) {
+            std::array<float, kFrames * 2> dryOut{};
+            process(dryIn.data(), dryOut.data(), kFrames, 2);
+            for (float s : dryOut) wetEnergy += static_cast<double>(s) * s;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return wetEnergy;
+    };
+
+    auto grantRoomPermission = [&]() {
+        sprbedrock::spr::AcousticResult room{};
+        room.evaluated = true;
+        room.sendGain = {0.55f, 0.65f, 0.70f, 0.45f};
+        room.sendCutoff = {0.9f, 0.85f, 0.8f, 0.75f};
+        room.echoSendGain = 0.25f;
+        room.echoDelay = 0.11f;
+        room.echoLrDelay = 0.08f;
+        room.echoDamping = 0.55f;
+        room.echoFeedback = 0.40f;
+        room.echoSpread = -0.4f;
+        sprbedrock::audio::FmodMasterEfxBridge::publishRoomShape(2.0f, 0.4f, 0.88f);
+        sprbedrock::audio::FmodMasterEfxBridge::publishAcoustics(room);
+        sprbedrock::audio::FmodMasterEfxBridge::tick(getSystem(), true, true, 0.60f);
+        return room;
+    };
 
     if (mode == "silent") {
-        // Nothing submitted: the renderer must add zero energy. A wet-only renderer
-        // that is idle is the correct state, not a failure.
+        const double leak = driveSilentDry(12);
         const auto after = sprbedrock::audio::PushSourceRenderer::status();
-        std::printf("[per-source] silent: submitted=%llu live=%u\n",
-                    static_cast<unsigned long long>(after.blocksSubmitted), after.liveSources);
-        if (after.blocksSubmitted != 0 && after.blocksRendered == 0) {
-            std::fprintf(stderr, "[per-source] blocks submitted but none rendered\n");
-            return 1;
-        }
-        return 0;
+        std::printf("[per-source] silent: submitted=%llu live=%u leak=%g\n",
+                    static_cast<unsigned long long>(after.blocksSubmitted),
+                    after.liveSources, leak);
+        return (after.blocksSubmitted == 0 && after.liveSources == 0 && leak == 0.0) ? 0 : 1;
     }
 
     if (mode == "cap") {
-        // Submit from more channels than the cap allows. The contract is that the
-        // renderer keeps going and drops the excess, never that it stalls or corrupts.
+        const auto room = grantRoomPermission();
         std::array<float, kFrames * 2> block{};
         for (std::size_t ch = 0; ch < sprbedrock::audio::PushSourceRenderer::kMaxSources + 8;
              ++ch) {
+            const auto id = static_cast<std::uint32_t>(ch + 1);
+            sprbedrock::audio::PushSourceRenderer::publishChannelAcoustics(id, room);
             block[0] = 0.1f;
             for (int attempt = 0; attempt < 8; ++attempt) {
                 if (sprbedrock::audio::PushSourceRenderer::submit(
-                        static_cast<std::uint32_t>(ch + 1), block.data(), kFrames, 2, 1.0f))
+                        id, block.data(), kFrames, 2, 1.0f))
                     break;
-                driveMixer(1);
+                driveSilentDry(1);
             }
         }
-        driveMixer(20);
+        driveSilentDry(20);
         const auto after = sprbedrock::audio::PushSourceRenderer::status();
-        std::printf("[per-source] cap: live=%u rendered=%llu dropped=%llu\n", after.liveSources,
+        std::printf("[per-source] cap: live=%u rendered=%llu dropped=%llu capHits=%u\n",
+                    after.liveSources,
                     static_cast<unsigned long long>(after.blocksRendered),
-                    static_cast<unsigned long long>(after.blocksDropped));
-        if (after.liveSources > sprbedrock::audio::PushSourceRenderer::kMaxSources) {
-            std::fprintf(stderr, "[per-source] live sources exceeded the cap (%u > %u)\n",
-                         after.liveSources,
-                         static_cast<unsigned int>(sprbedrock::audio::PushSourceRenderer::kMaxSources));
+                    static_cast<unsigned long long>(after.blocksDropped),
+                    after.sourceCapHits);
+        if (after.liveSources > sprbedrock::audio::PushSourceRenderer::kMaxSources ||
+            after.sourceCapHits == 0) {
+            std::fprintf(stderr, "[per-source] cap handling invalid (live=%u capHits=%u)\n",
+                         after.liveSources, after.sourceCapHits);
             return 1;
         }
         return 0;
     }
 
-    // Default: a tracked channel with a live send must produce render activity.
-    std::array<float, kFrames * 2> block{};
-    std::vector<float> tail;
-    for (int i = 0; i < 40; ++i) {
-        block.fill(0.0f);
-        if (i == 0) {
-            block[0] = 0.5f;
-            block[1] = 0.5f;
+    // 1. Without world permission, submitted per-source audio must be drained with zero
+    // wet leak and zero rendered blocks.
+    std::array<float, kFrames * 2> impulse{};
+    for (int i = 0; i < 48; ++i) {
+        impulse[static_cast<std::size_t>(i * 2)] = 0.7f;
+        impulse[static_cast<std::size_t>(i * 2 + 1)] = 0.7f;
+    }
+    for (int i = 0; i < 8; ++i) {
+        sprbedrock::audio::PushSourceRenderer::submit(1u, impulse.data(), kFrames, 2, 1.0f);
+        if (driveSilentDry(1) != 0.0) {
+            std::fprintf(stderr, "[per-source] unpermitted channel leaked wet audio\n");
+            return 1;
         }
-        sprbedrock::audio::PushSourceRenderer::submit(1u, block.data(), kFrames, 2, 1.0f);
-        driveMixer(1);
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    const auto gated = sprbedrock::audio::PushSourceRenderer::status();
+    if (gated.blocksRendered != 0 || gated.blocksSuppressed == 0) {
+        std::fprintf(stderr, "[per-source] gate did not suppress blocks (rendered=%llu supp=%llu)\n",
+                     static_cast<unsigned long long>(gated.blocksRendered),
+                     static_cast<unsigned long long>(gated.blocksSuppressed));
+        return 1;
+    }
 
-    const auto after = sprbedrock::audio::PushSourceRenderer::status();
-    std::printf("[per-source] wet: submitted=%llu rendered=%llu dropped=%llu live=%u\n",
-                static_cast<unsigned long long>(after.blocksSubmitted),
-                static_cast<unsigned long long>(after.blocksRendered),
-                static_cast<unsigned long long>(after.blocksDropped), after.liveSources);
+    // 2. With world + channel acoustics, feeding ONLY the per-source path (master dry = 0)
+    // must produce genuine OpenAL EFX wet reverb on the master bridge output.
+    const auto room = grantRoomPermission();
+    sprbedrock::audio::PushSourceRenderer::publishChannelAcoustics(1u, room);
+    double perSourceWet = 0.0;
+    std::array<float, kFrames * 2> silence{};
+    for (int i = 0; i < 32; ++i) {
+        const auto& src = (i < 2) ? impulse : silence;
+        sprbedrock::audio::PushSourceRenderer::submit(1u, src.data(), kFrames, 2, 1.0f);
+        perSourceWet += driveSilentDry(1);
+    }
 
-    const bool claimed = after.blocksRendered > 0;
-    if (!claimed) {
+    const auto active = sprbedrock::audio::PushSourceRenderer::status();
+    if (active.blocksRendered == 0 || active.liveSources == 0 || !(perSourceWet > 1.0e-5)) {
         std::fprintf(stderr,
-                     "[per-source] submitted %llu blocks but rendered none: the per-source "
-                     "path never reached the loopback\n",
-                     static_cast<unsigned long long>(after.blocksSubmitted));
+                     "[per-source] permitted channel failed (rendered=%llu live=%u wet=%g)\n",
+                     static_cast<unsigned long long>(active.blocksRendered),
+                     active.liveSources, perSourceWet);
         return 1;
     }
-    if (after.liveSources == 0) {
-        std::fprintf(stderr, "[per-source] blocks rendered but no source is live\n");
-        return 1;
-    }
-    return 0;
+
+    // 3. Retiring the channel releases the OpenAL slot cleanly.
+    sprbedrock::audio::PushSourceRenderer::retire(1u);
+    driveSilentDry(4);
+    const auto retired = sprbedrock::audio::PushSourceRenderer::status();
+    std::printf("[per-source] wet: rendered=%llu suppressed=%llu wet=%g liveAfterRetire=%u\n",
+                static_cast<unsigned long long>(active.blocksRendered),
+                static_cast<unsigned long long>(gated.blocksSuppressed),
+                perSourceWet, retired.liveSources);
+    return (retired.liveSources == 0 && retired.sourcesRetired >= 1) ? 0 : 1;
 }

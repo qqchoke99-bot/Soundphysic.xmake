@@ -1,131 +1,172 @@
-// Pins ALC_MAX_AUXILIARY_SENDS for the effect context.
-//
-// This is the bug behind "the reverb is more like multi echo, it has no reverb decay".
-//
-// ALC_MAX_AUXILIARY_SENDS is not inherited at a usable size - it has to be REQUESTED
-// in the context attributes. On the vendored OpenAL Soft 1.25.2 the loopback device
-// defaults to 2, and a context created without the attribute keeps 2:
-//
-//     device default                           = 2
-//     context WITHOUT the attribute            = 2   <- what this code used to do
-//     context WITH ALC_MAX_AUXILIARY_SENDS = 4 = 4
-//
-// The send layout is: 0 = reverb band 0, 1 = Echo, 2 = reverb band 1, 3 = reverb
-// bands 2/3. With only two sends per source, bands 1/2/3 - the 0.55 s, 1.68 s and
-// 4.14 s decays, i.e. every part of the reverb that produces a tail - were dropped.
-// What survived was band 0 (0.15 s) plus Echo: a short diffuse burst followed by a
-// discrete repeat. Exactly the reported sound.
-//
-// The Java original requests it explicitly (LibraryMixin):
-//     buffer.put(EXTEfx.ALC_MAX_AUXILIARY_SENDS).put(4).put(0);
-
-#include <cstdio>
+// Verifies OpenAL Soft EFX auxiliary send count, tail-preserving per-send mute,
+// band-3 cavern routing, and real auxiliary-slot commit of room decay & echo params.
 
 #include <AL/al.h>
+#include <AL/alc.h>
 #include <AL/alext.h>
+#include <AL/efx.h>
+
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <vector>
 
 #include "audio/OpenAlSoftEfx.hpp"
-#include "spr/AcousticEvaluator.hpp"
-
-namespace {
-
-int failures = 0;
-
-void expect(bool condition, const char* what) {
-    if (!condition) {
-        std::fprintf(stderr, "[sends] FAILED: %s\n", what);
-        ++failures;
-    }
-}
-
-}  // namespace
+#include "spr/SoundPhysicsConfig.hpp"
 
 int main() {
     sprbedrock::audio::OpenAlSoftEfx efx;
-    if (!efx.initializeLoopback(24000)) {
-        std::fprintf(stderr, "[sends] loopback context unavailable; cannot test\n");
+    if (!efx.initializeLoopback(48000)) {
+        std::fprintf(stderr, "[sends] OpenAL Soft loopback could not open\n");
         return 1;
     }
 
-    // The context must be current on THIS thread or every OpenAL call below silently
-    // no-ops: applySilentSends returns false early and alGetEffectf leaves the value
-    // untouched, which reads as "never muted" for the wrong reason.
-    ALCcontext* previous = efx.makeCurrent();
-    if (alcGetCurrentContext() != efx.context()) {
-        std::fprintf(stderr, "[sends] could not make the EFX context current\n");
-        return 1;
-    }
+    int failures = 0;
+    const auto expect = [&](bool ok, const char* what) {
+        if (!ok) {
+            std::fprintf(stderr, "[sends] FAILED: %s\n", what);
+            ++failures;
+        }
+    };
 
     const int sends = efx.maxAuxiliarySends();
     std::printf("[sends] context auxiliary sends = %d (want >= 4)\n", sends);
+    expect(sends >= 4, "loopback context requests and provides >= 4 auxiliary sends");
 
-    // Four is the full layout: three reverb bands plus the dedicated Echo slot.
-    // Two is the failure mode this test exists for.
-    expect(sends >= 4,
-           "the context must expose at least 4 auxiliary sends, otherwise reverb bands "
-           "1-3 have nowhere to go and the tail is lost");
+    ALCcontext* previous = efx.makeCurrent();
+    expect(alcGetCurrentContext() == efx.context(), "loopback context is current");
 
-    // The band wiring depends on the layout being complete. If this ever drops below 4
-    // the reverb silently loses its decay again, so fail loudly instead.
-    expect(static_cast<std::size_t>(sends) >= sprbedrock::audio::OpenAlSoftEfx::kAuxSends,
-           "the requested send layout must actually be granted");
+    sprbedrock::spr::SoundPhysicsConfig config;
+    expect(efx.configureReverbBands(config), "four SPR reverb bands configure and attach");
 
-    // Every band must be wired to a slot, not just the first one. With two sends,
-    // slots_[1] and slots_[2] had no source send pointing at them: they were live but
-    // unreachable. With four they are reachable, which is what makes the "mute all
-    // four paths" requirement in applySilentSends real rather than academic.
-    const auto& slots = efx.slots();
     const auto& reverbs = efx.reverbs();
-    for (std::size_t i = 0; i < slots.size(); ++i) {
-        expect(slots[i] != 0, "every reverb band must have an auxiliary effect slot");
-        expect(reverbs[i] != 0, "every reverb band must have an effect object");
-    }
+    const auto& sendFilters = efx.sendFilters();
+    for (std::size_t i = 0; i < reverbs.size(); ++i)
+        expect(reverbs[i] != 0, "reverb effect allocated");
 
-    // FAIL-CLOSED SYMMETRY. applySilentSends used to mute send 0 and the Echo send
-    // only. Once four sends existed, bands 1-3 stayed audible with no measurement
-    // published - the reverb played on every sound, including menu UI, and nothing
-    // could turn it off because the room was never measured.
-    //
-    // After silencing, every band gain must be zero. Read back from OpenAL rather than
-    // trusting the code path, so a band that is missed fails here.
-    const ALuint source = [&] {
-        ALuint s = 0;
-        alGenSources(1, &s);
-        return s;
-    }();
+    ALuint source = 0;
+    alGenSources(1, &source);
     expect(source != 0, "probe source created");
-    efx.applySilentSends(source);
+    expect(efx.wireLoopbackSource(source, 0.0f, 0.0f), "wire loopback source at zero gain");
+
+    // 1. applySilentSends zeroes every per-send filter + echo filter while leaving EFX
+    // reverb effect gains > 0 so already-accumulated room tails are never truncated.
+    expect(efx.applySilentSends(source), "applySilentSends succeeds");
+    for (std::size_t i = 0; i < sendFilters.size(); ++i) {
+        float sendGain = 1.0f;
+        alGetFilterf(sendFilters[i], AL_LOWPASS_GAIN, &sendGain);
+        expect(sendGain == 0.0f, "reverb send filter muted to exact 0.0");
+    }
+    {
+        float echoGain = 1.0f;
+        alGetFilterf(efx.echoFilter(), AL_LOWPASS_GAIN, &echoGain);
+        expect(echoGain == 0.0f, "echo send filter muted to exact 0.0");
+        float directGain = 0.0f, directHf = 0.0f;
+        alGetFilterf(efx.directFilter(), AL_LOWPASS_GAIN, &directGain);
+        alGetFilterf(efx.directFilter(), AL_LOWPASS_GAINHF, &directHf);
+        expect(directGain == 1.0f && directHf == 1.0f, "direct filter restored to flat unity");
+    }
     for (std::size_t i = 0; i < reverbs.size(); ++i) {
-        float gain = 1.0f;
-        alGetEffectf(reverbs[i], AL_EAXREVERB_GAIN, &gain);
-        if (!(gain == 0.0f)) {
-            std::fprintf(stderr, "[sends] FAILED: reverb band %zu still has gain %g after "
-                                 "applySilentSends - it was not muted\n", i, gain);
-            ++failures;
-        }
+        float effGain = 0.0f;
+        alGetEffectf(reverbs[i], AL_EAXREVERB_GAIN, &effGain);
+        expect(effGain > 0.0f, "effect gain left intact so running tails are not clipped");
     }
 
-    // Then a measurement must bring every band back. Silencing must not be permanent.
-    sprbedrock::spr::AcousticResult room;
-    room.evaluated = true;
-    for (float& band : room.sendGain) band = 0.5f;
-    room.directGain = 1.0f;
-    room.directCutoff = 0.9f;
-    efx.applyLoopbackAcoustics(source, room, 1.0f);
-    for (std::size_t i = 0; i < reverbs.size(); ++i) {
-        float gain = 0.0f;
-        alGetEffectf(reverbs[i], AL_EAXREVERB_GAIN, &gain);
-        if (!(gain > 0.0f)) {
-            std::fprintf(stderr, "[sends] FAILED: reverb band %zu did not come back after a "
-                                 "measurement (gain=%g) - the mute is permanent\n", i, gain);
-            ++failures;
-        }
+    // 2. applyLoopbackAcoustics restores every send filter, including band-3 large-cavern
+    // routing onto send 3 when sendGain[2] == 0 and sendGain[3] > 0.
+    sprbedrock::spr::AcousticResult cavern{};
+    cavern.evaluated = true;
+    cavern.sendGain = {0.0f, 0.0f, 0.0f, 0.72f};
+    cavern.sendCutoff = {1.0f, 1.0f, 1.0f, 0.82f};
+    cavern.echoSendGain = 0.35f;
+    cavern.echoDelay = 0.17f;
+    cavern.echoLrDelay = 0.14f;
+    cavern.echoDamping = 0.55f;
+    cavern.echoFeedback = 0.48f;
+    cavern.echoSpread = -0.5f;
+    cavern.directGain = 0.0f;
+    cavern.directCutoff = 0.0f;
+    expect(efx.applyLoopbackAcoustics(source, cavern, 1.0f), "apply cavern acoustics");
+    {
+        float lateGain = 0.0f, echoGain = 0.0f, committedDelay = 0.0f;
+        alGetFilterf(sendFilters[2], AL_LOWPASS_GAIN, &lateGain);
+        alGetFilterf(efx.echoFilter(), AL_LOWPASS_GAIN, &echoGain);
+        alGetEffectf(efx.echoEffect(), AL_ECHO_DELAY, &committedDelay);
+        expect(std::abs(lateGain - 0.72f) < 1.0e-3f, "band 3 routes to late reverb send");
+        expect(std::abs(echoGain - 0.35f) < 1.0e-3f, "echo send gain applied");
+        expect(std::abs(committedDelay - 0.17f) < 1.0e-3f, "echo delay written");
     }
+
+    // 3. Slot-commit verification: applyReverbShape(0.25s) vs applyReverbShape(6.5s)
+    // must keep SPR's ascending 4-band decay hierarchy AND change rendered late-tail
+    // energy in ALC_SOFT_loopback by > 10x (regression guard for missing slot commit).
+    auto renderSamples = reinterpret_cast<void (*)(ALCdevice*, ALCvoid*, ALCsizei)>(
+        alcGetProcAddress(efx.device(), "alcRenderSamplesSOFT"));
+    expect(renderSamples != nullptr, "alcRenderSamplesSOFT available");
+
+    auto measureLateTail = [&](float decaySec) -> double {
+        efx.configureReverbBands(config);
+        expect(efx.applyReverbShape(decaySec, 0.75f, 0.90f), "applyReverbShape commits");
+        float prevDecay = 0.0f;
+        for (std::size_t i = 0; i < reverbs.size(); ++i) {
+            float d = 0.0f;
+            alGetEffectf(reverbs[i], AL_EAXREVERB_DECAY_TIME, &d);
+            expect(d >= prevDecay, "band decay increases monotonically from early to cavern");
+            prevDecay = d;
+        }
+        ALuint src = 0, buf = 0, mute = 0;
+        alGenSources(1, &src);
+        alGenBuffers(1, &buf);
+        alGenFilters(1, &mute);
+        alFilteri(mute, AL_FILTER_TYPE, AL_FILTER_LOWPASS);
+        alFilterf(mute, AL_LOWPASS_GAIN, 0.0f);
+        alFilterf(mute, AL_LOWPASS_GAINHF, 0.0f);
+
+        std::vector<short> burst(480 * 2, 0);
+        for (std::size_t i = 0; i < burst.size(); ++i)
+            burst[i] = (i % 4 < 2) ? static_cast<short>(22000) : static_cast<short>(-22000);
+        alBufferData(buf, AL_FORMAT_STEREO16, burst.data(),
+                     static_cast<ALsizei>(burst.size() * sizeof(short)), 48000);
+        alSourcei(src, AL_BUFFER, static_cast<ALint>(buf));
+
+        sprbedrock::spr::AcousticResult r{};
+        r.evaluated = true;
+        r.sendGain = {0.35f, 0.55f, 0.80f, 0.80f};
+        r.sendCutoff = {0.9f, 0.9f, 0.9f, 0.9f};
+        efx.applyLoopbackAcoustics(src, r, 1.0f);
+        alSourcei(src, AL_DIRECT_FILTER, static_cast<ALint>(mute));
+        alSourcePlay(src);
+
+        std::vector<float> block(512 * 2, 0.0f);
+        double lateEnergy = 0.0;
+        // Render 1.4 seconds; measure energy after 0.65 s where short 0.25 s room has
+        // died out while 6.5 s cavern slot is still ringing strongly.
+        for (int b = 0; b < 132; ++b) {
+            renderSamples(efx.device(), block.data(), 512);
+            if (b >= 62) {
+                for (float s : block) lateEnergy += static_cast<double>(s) * s;
+            }
+        }
+        alSourceStop(src);
+        alDeleteSources(1, &src);
+        alDeleteBuffers(1, &buf);
+        alDeleteFilters(1, &mute);
+        // Drain leftover tail before next measurement.
+        for (int b = 0; b < 400; ++b) renderSamples(efx.device(), block.data(), 512);
+        return lateEnergy;
+    };
+
+    if (renderSamples != nullptr) {
+        const double shortRoomLate = measureLateTail(0.22f);
+        const double cavernLate = measureLateTail(6.50f);
+        std::printf("[sends] slot-commit late tail: short(0.22s)=%g cavern(6.5s)=%g\n",
+                    shortRoomLate, cavernLate);
+        expect(cavernLate > 1.0e-3 && cavernLate > shortRoomLate * 20.0,
+               "applyReverbShape updates live auxiliary effect slots (cavern >> short room)");
+    }
+
     alDeleteSources(1, &source);
-
     efx.restoreCurrent(previous);
     efx.shutdown();
-
-    if (failures == 0) std::printf("[sends] all four bands muted with no room, alive with one\n");
     return failures == 0 ? 0 : 1;
 }

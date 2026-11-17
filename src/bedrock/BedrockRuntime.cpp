@@ -136,6 +136,8 @@ bool BedrockRuntime::enable() noexcept {
 
 bool BedrockRuntime::disable() noexcept {
     enabled_.store(false, std::memory_order_release);
+    roomController_.withdraw();
+    hadValidAcousticInputs_ = false;
     audio::FmodMasterEfxBridge::stop();
     audio::FmodSourceOcclusion::stop();
     audio::FmodSourceTap::uninstall();
@@ -219,13 +221,14 @@ void BedrockRuntime::pumpAudioWithoutHook() noexcept {
         }
         return;
     }
-    // Once attached, the game driver owns measured wet parameters.
+    // Once attached, the game-thread RoomAcousticController owns all wet parameters.
     if (hookInstalled_.load(std::memory_order_acquire)) return;
-    // Fallback attachment only; do not race the measured return blend.
+    // Engine attach only: keep EFX initialized and strictly silent (wet = 0.0) until
+    // valid fresh world acoustics grant permission.
     audioPumpFrame_ += 30;
     audio::FmodMasterEfxBridge::tick(audio::FmodSourceTap::latestSystem(),
                                      FeatureState::instance().get().reverb,
-                                     FeatureState::instance().get().echo, 0.35f);
+                                     FeatureState::instance().get().echo, 0.0f);
 }
 
 bool BedrockRuntime::installHook() noexcept {
@@ -315,21 +318,20 @@ bool BedrockRuntime::installHook() noexcept {
     if (solidAddress != 0) {
         g_solidFunction.store(reinterpret_cast<SolidFn>(solidAddress),
                               std::memory_order_release);
-        logger().info("world block query attached at 0x{:x}", solidAddress);
+        logger().info("world block query attached at 0x{:x} (ambiguity={}, updateAmbiguity={})",
+                      solidAddress, solidMatch.hits, updateMatch.hits);
     } else {
         g_solidFunction.store(nullptr, std::memory_order_release);
-        // Log once per state change, naming what is lost and what is not.
         static bool warnedNoWorldQuery = false;
         if (!warnedNoWorldQuery) {
             warnedNoWorldQuery = true;
             const auto report = sprbedrock::memory::scanDiagnostics(
                 kBlockSolidPattern, "libminecraftpe.so");
-            logger().warn("world block query unresolved (BlockSolid=0x0, patternBytes={}, "
-                          "execScanned={} KiB). Consequence: occlusion and the room "
-                          "measurement are inactive; positions, reverb sends and "
-                          "per-source rendering are unaffected. The frame hook itself is "
-                          "installed, which it was not before this fix.",
-                          report.patternBytes, report.bytesExecutable / 1024);
+            logger().warn("world block query unresolved (BlockSolid=0x0, ambiguity={}, "
+                          "patternBytes={}, execScanned={} KiB). Consequence: occlusion and "
+                          "room acoustics stay fail-closed (silent wet return, untouched dry "
+                          "audio) while the frame hook remains attached.",
+                          solidMatch.hits, report.patternBytes, report.bytesExecutable / 1024);
         }
     }
 
@@ -454,7 +456,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
     const void* priorRegion = region_.exchange(region, std::memory_order_acq_rel);
     if (region && region != priorRegion) {
         world_.bind(region, g_solidFunction.load(std::memory_order_acquire),
-                    std::this_thread::get_id(), 0.5f);
+                    std::this_thread::get_id(), 0.85f);
     } else if (!region && priorRegion) {
         world_.clear();
     }
@@ -586,146 +588,112 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         audio::FmodSourceOcclusion::update(world_, config);
     }
     const auto measurementNow = std::chrono::steady_clock::now();
-    const bool inputsValid = havePosition && world_.available();
-    if (!inputsValid || region != priorRegion) {
-        // Stop NEW wet input on teardown/transition; preserve existing EFX tails.
-        spr::AcousticResult silence{};
-        audio::FmodMasterEfxBridge::publishAcoustics(silence);
+    const double nowSeconds =
+        std::chrono::duration<double>(measurementNow.time_since_epoch()).count();
+    const auto features = FeatureState::instance().get();
+    void* fmodSystem = audio::FmodSourceTap::latestSystem();
+    const bool inputsValid = havePosition && region != nullptr && world_.available();
+    const bool regionChanged = (region != priorRegion);
+
+    if (!inputsValid) {
+        if (hadValidAcousticInputs_ || regionChanged) {
+            hadValidAcousticInputs_ = false;
+            roomController_.withdraw();
+            // Stop new wet input immediately; AcousticPermission preserves any active
+            // tail across its bounded 3 s window and fades the wet return to zero.
+            audio::FmodMasterEfxBridge::clearAcoustics();
+        }
+        if (measurementNow >= nextMeasurement_ || regionChanged) {
+            nextMeasurement_ = measurementNow + std::chrono::milliseconds(500);
+            audio::FmodMasterEfxBridge::tick(fmodSystem, features.reverb, features.echo, 0.0f);
+        }
+        return;
     }
-    if (measurementNow >= nextMeasurement_ || region != priorRegion) {
+
+    if (regionChanged) {
+        roomController_.withdraw();
+        audio::FmodMasterEfxBridge::clearAcoustics();
+    }
+
+    if (measurementNow >= nextMeasurement_ || regionChanged || !hadValidAcousticInputs_) {
         nextMeasurement_ = measurementNow + std::chrono::milliseconds(500);
-        const auto features = FeatureState::instance().get();
-        float environmentWet = 0.35f;
-        spr::RaycastMeasurement roomMeasurement;
-        bool haveRoomMeasurement = false;
-        bool openTerrain = false;
-        spr::SppRoomMeasurement sppRoom;
-        if (havePosition && world_.available()) {
-            spr::RaycastSettings raySettings;
-            raySettings.rayCount = 24;
-            raySettings.maxDistance = 48.0f;
-            roomMeasurement = spr::measureEnvironment(world_, position, raySettings);
-            haveRoomMeasurement = spr::probeIsSane(roomMeasurement.probe);
-            sppRoom = spr::measureSppRoom(world_, position, roomMeasurement);
-            // Extended upward probes veto a short-range false sky classification.
-            if (sppRoom.roofDetected) roomMeasurement.probe.openSky = 0.0f;
-            openTerrain = haveRoomMeasurement && spr::isOpenTerrain(roomMeasurement.probe);
-        }
-        if (havePosition && world_.available()) {
-            auto config = FeatureState::instance().applyTo(spr::SoundPhysicsConfig{});
-            config.environmentEvaluationRayCount = 16;
-            config.environmentEvaluationRayBounces = 2;
-            config.evaluateAmbientSounds = true;
-            spr::SoundInput input;
-            input.source = position + spr::Vec3{0.75, 0.0, 0.0};
-            input.listener = position;
-            input.ambient = true;
-            input.sourceMaxDistance = 64.0f;
-            const auto environment = spr::AcousticEvaluator::evaluate(world_, config, input);
-            if (!environment.evaluated) {
-                audio::FmodMasterEfxBridge::publishAcoustics(spr::AcousticResult{});
-                static bool warnedNoEvaluation = false;
-                if (!warnedNoEvaluation) {
-                    warnedNoEvaluation = true;
-                    logger().warn("SPRZ sends never start: the environment is not evaluated "
-                                  "(worldAvailable={}, havePosition={}). No acoustics are "
-                                  "published, so the room stays at its zero default.",
-                                  world_.available(), havePosition);
-                }
+        hadValidAcousticInputs_ = true;
+
+        roomController_.setConfig(
+            FeatureState::instance().applyTo(spr::SoundPhysicsConfig{}));
+        const auto snap = roomController_.step(
+            world_, position, reinterpret_cast<std::uintptr_t>(region),
+            nowSeconds, spr::RoomAcousticController::kDefaultIntervalSeconds);
+
+        if (!snap.valid) {
+            audio::FmodMasterEfxBridge::clearAcoustics();
+            audio::FmodMasterEfxBridge::tick(fmodSystem, features.reverb, features.echo, 0.0f);
+        } else {
+            // Publish measured room shape before acoustics when reverb is authorized so
+            // the first active block already sees the measured T60/density/HF. On cave
+            // exit (reverbAuthorized == false), leave active slots untouched so the
+            // remaining tail decays naturally within the bounded permission window.
+            if (snap.reverbAuthorized && snap.decaySeconds > 0.0f) {
+                audio::FmodMasterEfxBridge::publishRoomShape(
+                    snap.decaySeconds, snap.density, snap.gainHF);
             }
-            if (environment.evaluated) {
-                spr::AcousticResult gated = environment;
-                // Bounded SPP-derived listener return visibility shapes the existing
-                // SPR bands; no replacement of source occlusion, Doppler or backend.
-                if (sppRoom.valid) {
-                    const float earlyMix = 0.75f + 0.25f * sppRoom.earlyVisibility;
-                    const float lateMix = 0.75f + 0.25f * sppRoom.lateVisibility;
-                    for (std::size_t band = 0; band < gated.sendGain.size(); ++band)
-                        gated.sendGain[band] *= band < 2 ? earlyMix : lateMix;
-                }
-                if (openTerrain) {
-                    // Open terrain stops new wet input only. The worker ramps the sends
-                    // down, while the existing EFX reverb state is left untouched so
-                    // its accumulated tail can decay naturally.
-                    gated.sendGain.fill(0.0f);
-                    gated.echoSendGain = 0.0f;
-                    gated.echoEnergy = 0.0f;
-                    gated.echoFeedback = 0.0f;
-                }
-                const float rawSend = *std::max_element(environment.sendGain.begin(),
-                                                        environment.sendGain.end());
-                // Keep the return blend at its last enclosed-room value while in open
-                // terrain. Only the input sends go dry, allowing the existing tail to
-                // keep rendering at its normal level until it decays away.
-                static float lastEnclosedWet = 0.35f;
-                if (!openTerrain)
-                    lastEnclosedWet = std::clamp(0.10f + rawSend * 0.70f, 0.10f, 0.80f);
-                environmentWet = lastEnclosedWet;
-                // Publish the whole measurement, not just the wet scalar. The open-
-                // terrain gate removes new reverb/echo input without muting the effect
-                // return, so previously generated reverb remains audible as it decays.
-                audio::FmodMasterEfxBridge::publishAcoustics(gated);
-                // counts make the log self-diagnosing: worldAvailable says whether the
-                // raycast could run at all, environmentRayCount and blockHitCount say
-                // whether it found anything. A zero hit count with a zero room means
-                // "this spot really is open"; a zero ray count means the measurement
-                // never happened, which is a bug, not physics.
-                static std::uint32_t shownRays = 0xffffffffu;
-                static std::uint32_t shownHits = 0xffffffffu;
-                if (environment.environmentRayCount != shownRays ||
-                    environment.blockHitCount != shownHits) {
-                    shownRays = environment.environmentRayCount;
-                    shownHits = environment.blockHitCount;
-                    logger().info("SPRZ environment measurement: rays={}, blockHits={}, "
-                                  "sharedAirspace={}, worldAvailable={}",
-                                  environment.environmentRayCount, environment.blockHitCount,
-                                  environment.sharedAirspaceCount, world_.available());
-                }
-                logger().info("SPRZ room at listener: openTerrain={} openSky={:.2f} enclosure={:.2f} "
-                              "send=({:.3f} {:.3f} {:.3f} {:.3f}) "
-                              "echoEnergy={:.3f} wet={:.3f}",
-                              openTerrain, haveRoomMeasurement ? roomMeasurement.probe.openSky : -1.0f,
-                              haveRoomMeasurement ? roomMeasurement.probe.enclosure : -1.0f,
-                              gated.sendGain[0], gated.sendGain[1], gated.sendGain[2],
-                              gated.sendGain[3], gated.echoEnergy, environmentWet);
-            }
-        }
-        // Shape only enclosed rooms. On cave exit, preserve the last room's decay
-        // parameters while sends ramp to zero; rewriting decay to the outdoor minimum
-        // would cut off the reverb tail we are explicitly trying to preserve.
-        if (haveRoomMeasurement) {
-            const float originalDecay = spr::sabineDecaySeconds(roomMeasurement.probe);
-            const float decay = sppRoom.valid
-                ? 0.75f * originalDecay + 0.25f * sppRoom.decaySeconds
-                : originalDecay;
-            const float size = spr::characteristicSizeFor(roomMeasurement.probe);
-            const float density = spr::densityForSize(size);
-            const float gainHF = std::clamp(
-                1.15f - 1.30f * roomMeasurement.probe.meanAbsorption, 0.25f, 1.0f);
-            if (!openTerrain && decay > 0.0f)
-                audio::FmodMasterEfxBridge::publishRoomShape(decay, density, gainHF);
-            static std::uint32_t shownRays = 0xffffffffu;
+            audio::FmodMasterEfxBridge::publishAcoustics(snap.acoustics);
+            audio::FmodMasterEfxBridge::tick(
+                fmodSystem, features.reverb, features.echo, snap.environmentWet);
+
+            const auto& dir = snap.directional;
+            const auto& spp = snap.spp;
+            static spr::AcousticSpaceKind shownKind = spr::AcousticSpaceKind::Invalid;
+            static bool shownAuth = false;
             static float shownDecay = -1.0f;
-            if (roomMeasurement.raysHit != shownRays ||
-                std::abs(decay - shownDecay) > 0.05f) {
-                shownRays = roomMeasurement.raysHit;
-                shownDecay = decay;
-                logger().info("SPRZ room measurement: rays={}/{}, meanDist={:.2f}m, "
-                              "enclosure={:.2f}, openSky={:.2f}, openTerrain={}, "
-                              "reflectivity={:.2f}, absorption={:.2f} -> decay={:.2f}s density={:.3f}",
-                              roomMeasurement.raysHit, roomMeasurement.raysCast,
-                              roomMeasurement.meanHitDistance, roomMeasurement.probe.enclosure,
-                              roomMeasurement.probe.openSky, openTerrain,
-                              roomMeasurement.meanReflectivity,
-                              roomMeasurement.probe.meanAbsorption, decay, density);
+            static float shownWet = -1.0f;
+            static float shownEcho = -1.0f;
+            static std::uint32_t reportCounter = 0;
+            ++reportCounter;
+            const bool changed =
+                dir.spaceKind != shownKind ||
+                snap.inputAuthorized != shownAuth ||
+                std::abs(snap.decaySeconds - shownDecay) > 0.08f ||
+                std::abs(snap.environmentWet - shownWet) > 0.04f ||
+                std::abs(snap.acoustics.echoSendGain - shownEcho) > 0.04f ||
+                (reportCounter % 10U) == 0U;
+            if (changed) {
+                shownKind = dir.spaceKind;
+                shownAuth = snap.inputAuthorized;
+                shownDecay = snap.decaySeconds;
+                shownWet = snap.environmentWet;
+                shownEcho = snap.acoustics.echoSendGain;
+                logger().info(
+                    "SPRZ room: kind={} auth(in={},rev={},echo={}) "
+                    "horiz(w={}/8,pairs={},span={:.1f}m,corr={:.1f}m,rim={}/8) "
+                    "vert(ceil={}/9,unres={},h={:.1f}m,floor={:.1f}m) "
+                    "base(enc={:.2f},dist={:.1f}m) "
+                    "spp(vis={}/{},e={:.2f},l={:.2f},t60={:.2f}s) "
+                    "shape(t60={:.2f}s,dens={:.3f},hf={:.2f}) "
+                    "send=({:.3f},{:.3f},{:.3f},{:.3f}) "
+                    "echo(g={:.3f},d={:.3f}s,fb={:.2f}) wet={:.3f} rays={}",
+                    spr::spaceKindName(dir.spaceKind),
+                    snap.inputAuthorized, snap.reverbAuthorized, snap.echoAuthorized,
+                    static_cast<unsigned>(dir.wallHits),
+                    static_cast<unsigned>(dir.opposingWallPairs),
+                    dir.minLateralSpan, dir.corridorLength,
+                    static_cast<unsigned>(dir.horizonHits),
+                    static_cast<unsigned>(dir.ceilingHits),
+                    static_cast<unsigned>(dir.ceilingUnresolved),
+                    dir.meanCeilingHeight, dir.floorDistance,
+                    snap.base.probe.enclosure, snap.base.meanHitDistance,
+                    spp.visibleReturns, spp.hits,
+                    spp.earlyVisibility, spp.lateVisibility, spp.decaySeconds,
+                    snap.decaySeconds, snap.density, snap.gainHF,
+                    snap.acoustics.sendGain[0], snap.acoustics.sendGain[1],
+                    snap.acoustics.sendGain[2], snap.acoustics.sendGain[3],
+                    snap.acoustics.echoSendGain, snap.acoustics.echoDelay,
+                    snap.acoustics.echoFeedback, snap.environmentWet,
+                    snap.totalRaysCast);
             }
         }
 
-        audio::FmodMasterEfxBridge::tick(audio::FmodSourceTap::latestSystem(),
-                                         features.reverb, features.echo, environmentWet);
         const auto efx = audio::FmodMasterEfxBridge::status();
-        // First successful attach and every later state flip are the moments worth a
-        // full table, so a report does not depend on the user thinking to ask.
         static bool dumpedEfxState = false;
         if (efx.dspAttached && !dumpedEfxState) {
             dumpedEfxState = true;
@@ -735,15 +703,19 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         if (efx.perSourceEnabled && !shownPerSource) {
             shownPerSource = true;
             const auto taps = audio::FmodChannelTap::status();
-            logger().info("per-source EFX: enabled, live={}, rendered={}, dropped={}, taps={}",
+            logger().info("per-source EFX: enabled, live={}, rendered={}, suppressed={}, dropped={}, taps={}",
                           efx.perSourceLive,
                           static_cast<unsigned long long>(efx.perSourceRendered),
-                          static_cast<unsigned long long>(efx.perSourceDropped), taps.activeTaps);
+                          static_cast<unsigned long long>(efx.perSourceSuppressed),
+                          static_cast<unsigned long long>(efx.perSourceDropped),
+                          taps.activeTaps);
         }
         static bool shownEfxAttached = false;
         if (efx.dspAttached != shownEfxAttached) {
-            logger().info("OpenAL Soft EFX master DSP {} (rate={} Hz, processed={}, dryOnly={}, queueDrops={})",
+            logger().info("OpenAL Soft EFX master DSP {} (rate={} Hz, inPerm={}, outPerm={:.2f}, "
+                          "processed={}, dryOnly={}, queueDrops={})",
                           efx.dspAttached ? "attached" : "detached", efx.sampleRate,
+                          efx.inputPermitted, efx.outputPermission,
                           efx.processedBlocks, efx.dryOnlyBlocks, efx.queueOverruns);
             shownEfxAttached = efx.dspAttached;
         }

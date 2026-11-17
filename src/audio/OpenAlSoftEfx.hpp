@@ -95,6 +95,7 @@ public:
     ALuint directFilter() const noexcept { return directFilter_; }
     ALuint echoEffect() const noexcept { return echo_; }
     ALuint echoSlot() const noexcept { return echoSlot_; }
+    ALuint echoFilter() const noexcept { return echoFilter_; }
     const std::array<ALuint, kReverbBands>& sendFilters() const noexcept { return sendFilters_; }
 
 private:
@@ -112,10 +113,15 @@ private:
     ALuint directFilter_ = 0;
     ALuint echo_ = 0;
     ALuint echoSlot_ = 0;
-    // Last room shape written, for diagnostics: a decay that never changes between
-    // rooms is the signature of a measurement that is not running.
+    // Last room shape written, for diagnostics and redundant-reload suppression.
     float roomDecay_ = 0.0f;
     float roomDensity_ = 0.0f;
+    float roomGainHF_ = -1.0f;
+    float committedEchoDelay_ = -1.0f;
+    float committedEchoLrDelay_ = -1.0f;
+    float committedEchoDamping_ = -1.0f;
+    float committedEchoFeedback_ = -1.0f;
+    float committedEchoSpread_ = -99.0f;
     ALuint echoFilter_ = 0;
     std::array<ALuint, kReverbBands> sendFilters_{};
     float reverbSendGain_ = -1.0f;

@@ -1,69 +1,150 @@
 #pragma once
-// SPP-derived staged adapter. Copyright (c) 2025 RedLifeDev (MIT).
+// SPP-derived staged room-visibility & enhanced-Sabine adapter.
+// Copyright (c) 2025 RedLifeDev (MIT).
 // See assets/SPP-LICENSE.txt and docs/SPP-STAGE1.md for attribution and deviations.
+
+#include "spr/DirectionalRoomAnalysis.hpp"
 #include "spr/EnvironmentRaycaster.hpp"
+
+#include <algorithm>
+#include <cmath>
+
 namespace sprbedrock::spr {
+
 struct SppRoomMeasurement {
     bool valid = false;
-    bool roofDetected = false;
-    unsigned rays = 0, hits = 0, visibleReturns = 0;
-    float earlyVisibility = 0, lateVisibility = 0, decaySeconds = 0;
+    bool roofDetected = false;       // informational (>= 44% measured overhead cover)
+    float roofCoverage = 0.0f;       // 0..1 overhead fraction within probe range
+    unsigned rays = 0;
+    unsigned visibilityRays = 0;
+    unsigned hits = 0;
+    unsigned visibleReturns = 0;
+    float earlyVisibility = 0.0f;    // fraction of < 50 ms arrivals visible to listener
+    float lateVisibility = 0.0f;     // fraction of >= 50 ms arrivals visible to listener
+    float meanVisibleDistance = 0.0f;
+    float decaySeconds = 0.0f;
 };
-inline SppRoomMeasurement measureSppRoom(const IBlockWorld& world, Vec3 listener,
-                                        const RaycastMeasurement& base) noexcept {
+
+inline SppRoomMeasurement measureSppRoom(
+    const IBlockWorld& world, Vec3 listener,
+    const RaycastMeasurement& base,
+    const DirectionalRoomAnalysis* directional = nullptr) noexcept {
     SppRoomMeasurement out;
     if (!probeIsSane(base.probe)) return out;
-    // Five longer roof probes: a hit vetoes 'open sky'. A miss remains a
-    // finite-range heuristic, not proof of native skylight visibility.
-    const Vec3 roofDirections[] = {{0,1,0},{.2,1,0},{-.2,1,0},{0,1,.2},{0,1,-.2}};
-    const BlockPos listenerBlock{static_cast<int>(std::floor(listener.x)),
-        static_cast<int>(std::floor(listener.y)), static_cast<int>(std::floor(listener.z))};
-    for (auto dir : roofDirections)
-        if (world.raycast(listener, listener + dir * 256.0, &listenerBlock).hit)
-            out.roofDetected = true;
-    double distanceSum = 0;
-    unsigned early = 0, earlyVisible = 0, late = 0, lateVisible = 0;
-    // SPP casts from the listener, reflects directions, then tests visibility
-    // back to the listener. Keep CPU bounded: 12 paths, at most 3 hits each.
-    for (unsigned ray = 0; ray < 12; ++ray) {
-        Vec3 origin = listener, dir = detail::sphereDirection(ray, 12);
-        double travelled = 0;
-        for (unsigned bounce = 0; bounce < 3; ++bounce) {
+    if (!std::isfinite(listener.x) || !std::isfinite(listener.y) || !std::isfinite(listener.z))
+        return out;
+
+    const BlockPos listenerBlock{
+        static_cast<int>(std::floor(listener.x)),
+        static_cast<int>(std::floor(listener.y)),
+        static_cast<int>(std::floor(listener.z)),
+    };
+
+    if (directional != nullptr && directional->valid) {
+        out.roofCoverage = directional->ceilingCoverage;
+        out.roofDetected = directional->ceilingCoverage >= 0.44f;
+    } else {
+        out.roofCoverage = std::clamp(1.0f - base.probe.openSky, 0.0f, 1.0f);
+        out.roofDetected = out.roofCoverage >= 0.44f;
+    }
+
+    double distanceSum = 0.0;
+    unsigned early = 0, earlyVisible = 0;
+    unsigned late = 0, lateVisible = 0;
+    unsigned upwardHits = 0, lateralHits = 0;
+
+    // SPP casts from the listener, reflects across hit normals, and tests return
+    // visibility back to the listener. Bounded to 12 primary paths x 3 bounces;
+    // first leg reaches 96 m so large caverns (> 48 m) register visible returns.
+    constexpr unsigned kRayCount = 12;
+    constexpr unsigned kMaxBounces = 3;
+    for (unsigned ray = 0; ray < kRayCount; ++ray) {
+        Vec3 origin = listener;
+        Vec3 dir = detail::sphereDirection(ray, kRayCount);
+        const Vec3 initialDir = dir;
+        double travelled = 0.0;
+        for (unsigned bounce = 0; bounce < kMaxBounces; ++bounce) {
             ++out.rays;
-            const auto hit = world.raycast(origin, origin + dir * 48.0,
-                                           bounce == 0 ? &listenerBlock : nullptr);
+            const double legRange = (bounce == 0) ? 96.0 : 48.0;
+            const RayHit hit = world.raycast(
+                origin, origin + dir * legRange, bounce == 0 ? &listenerBlock : nullptr);
             if (!hit.hit) break;
             const double segment = (hit.point - origin).length();
             const double nlen = hit.normal.length();
-            if (!std::isfinite(segment) || segment < .001 || !(nlen > .001)) break;
+            if (!std::isfinite(segment) || segment < 0.05 || !(nlen > 0.001)) break;
             ++out.hits;
+            if (bounce == 0) {
+                if (initialDir.y >= 0.35) ++upwardHits;
+                else if (initialDir.y > -0.45) ++lateralHits;
+            }
             travelled += segment;
-            const auto normal = hit.normal * (1.0 / nlen);
-            const auto start = hit.point + normal * .02;
+            const Vec3 normal = hit.normal * (1.0 / nlen);
+            const Vec3 start = hit.point + normal * 0.02;
             const bool visible = !world.raycast(start, listener, &hit.block).hit;
-            // Use seconds consistently (Java helper mixes a ticks-named speed
-            // with a 50ms comment). Include the return leg in the arrival time.
+            ++out.visibilityRays;
+            // Arrival time in seconds including return leg (50 ms early/late split).
             const double arrival = (travelled + (start - listener).length()) / 343.0;
-            if (arrival < .05) { ++early; if (visible) ++earlyVisible; }
-            else { ++late; if (visible) ++lateVisible; }
-            if (visible) { ++out.visibleReturns; distanceSum += travelled; }
+            if (arrival < 0.05) {
+                ++early;
+                if (visible) ++earlyVisible;
+            } else {
+                ++late;
+                if (visible) ++lateVisible;
+            }
+            // Ignore bare-ground first-bounce returns when nothing overhead or lateral
+            // reflects, so a flat floor alone does not fabricate a cube room.
+            const bool groundOnlyBounce =
+                (bounce == 0 && initialDir.y <= -0.45 && normal.y > 0.7 && segment < 4.0);
+            if (visible && !groundOnlyBounce) {
+                ++out.visibleReturns;
+                distanceSum += travelled;
+            }
             dir = dir - normal * (2.0 * dir.dot(normal));
             origin = start;
         }
     }
-    out.earlyVisibility = early ? float(earlyVisible) / early : 0;
-    out.lateVisibility = late ? float(lateVisible) / late : 0;
-    if (!out.visibleReturns) return out;
-    // SPP enhanced model uses mean visible-path distance cubed for volume.
-    // Surface identity is unavailable in this adapter: use a cube-equivalent
-    // surface estimate and the existing measured absorption, not invented IDs.
-    const double side = std::clamp(distanceSum / out.visibleReturns, .5, 200.0);
+
+    if (directional == nullptr && upwardHits >= 2) {
+        out.roofCoverage = std::max(out.roofCoverage,
+                                    std::clamp(static_cast<float>(upwardHits) / 4.0f, 0.0f, 1.0f));
+        out.roofDetected = out.roofCoverage >= 0.44f;
+    }
+
+    out.earlyVisibility = early > 0
+        ? static_cast<float>(earlyVisible) / static_cast<float>(early) : 0.0f;
+    out.lateVisibility = late > 0
+        ? static_cast<float>(lateVisible) / static_cast<float>(late) : 0.0f;
+
+    if (out.visibleReturns == 0 || (upwardHits == 0 && lateralHits == 0)) return out;
+
+    const double side = std::clamp(
+        distanceSum / static_cast<double>(out.visibleReturns), 1.0, 180.0);
+    out.meanVisibleDistance = static_cast<float>(side);
     const double volume = side * side * side;
     const double surface = 6.0 * side * side;
-    const double alpha = std::clamp(double(base.probe.meanAbsorption), .01, .9);
-    out.decaySeconds = float(std::clamp(.161 * volume / (surface * alpha) *
-        base.probe.enclosure * base.probe.enclosure, 0.0, 8.0));
-    out.valid = true;
+
+    // Combine base probe material absorption and directional aperture escape when
+    // available so large caverns keep their measured decay while open roofs/walls bleed
+    // acoustic energy physically instead of toggling on a binary switch.
+    double alpha = std::clamp(static_cast<double>(base.probe.meanAbsorption), 0.02, 0.90);
+    double coupling = static_cast<double>(base.probe.enclosure * base.probe.enclosure);
+    if (directional != nullptr && directional->valid) {
+        alpha = std::clamp(static_cast<double>(directional->effectiveAbsorption), 0.02, 0.98);
+        coupling = std::clamp(static_cast<double>(directional->effectiveEnclosure), 0.0, 1.0);
+    } else if (upwardHits >= 2 && lateralHits >= 3) {
+        // Large cavern beyond base 48 m probe: measured 96 m SPP returns confirm walls + roof.
+        const double sppEnclosure =
+            std::clamp(static_cast<double>(upwardHits + lateralHits) / 9.0, 0.0, 1.0);
+        coupling = std::max(coupling, sppEnclosure * sppEnclosure);
+        if (base.probe.meanReflectivity > 0.0f) {
+            alpha = std::clamp(static_cast<double>(base.probe.meanAbsorption), 0.02, 0.90);
+        }
+    }
+
+    const double rawT60 = 0.161 * volume / (surface * alpha) * coupling;
+    out.decaySeconds = static_cast<float>(std::clamp(rawT60, 0.0, 12.0));
+    out.valid = out.decaySeconds > 0.01f;
     return out;
 }
-}
+
+} // namespace sprbedrock::spr

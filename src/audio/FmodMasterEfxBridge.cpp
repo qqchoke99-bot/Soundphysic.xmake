@@ -9,18 +9,19 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
-#include <mutex>
 #include <limits>
+#include <mutex>
 #include <thread>
 #include <vector>
 
 #include "audio/FmodDspAbi.hpp"
+#include <AL/efx.h>
 #include "audio/OpenAlSoftEfx.hpp"
 #include "audio/PushSourceRenderer.hpp"
-#include "sprz/SendSmoothing.hpp"
-#include "sprz/AcousticPermission.hpp"
 #include "spr/SoundPhysicsConfig.hpp"
+#include "sprz/AcousticPermission.hpp"
 #include "sprz/Log.hpp"
+#include "sprz/SendSmoothing.hpp"
 
 namespace sprbedrock::audio {
 namespace {
@@ -31,26 +32,10 @@ using Result = fmodabi::Result;
 
 constexpr std::uint32_t kPluginSdkVersion = 110;
 constexpr int kChannels = 2;
-constexpr int kMaxBlockFrames = 1024;
+constexpr int kMaxBlockFrames = 2048;
 constexpr int kQueueSlots = 4;
-// Only used until the first room measurement arrives. After that the echo send is
-// whatever the evaluator measured: a fixed send here made the echo audible in open
-// fields, which is the one thing a cave signature must not do.
-// The startup echo send must be ZERO. It used to be 0.25, and that value is the whole
-// "echo has a life of its own and my toggle does nothing" bug:
-//
-//   * the Echo toggle is only consulted INSIDE the measurement branch, so with no
-//     measurement it is never read;
-//   * the send was already live at 0.25 from wiring, applied to the summed master mix;
-//   * therefore echo ran at a fixed 25% on every sound in the game - menus included -
-//     and switching the Echo card off changed nothing, because nothing read the card.
-//
-// Unmeasured sends start silent; a measured zero stays zero so open terrain can stop
-// injecting new reverb/echo while the already-running effect return is rendered out.
-constexpr float kEchoSendGain = 0.0f;
-// One block of latency is inherent: the FMOD callback can only return audio that
-// has already been rendered. A small ring keeps the mixer from serializing with
-// the worker; a full ring means dry pass-through, never a stall.
+constexpr auto kFreshnessWindow = std::chrono::milliseconds(2000);
+constexpr float kMaxMixClamp = 4.0f;
 
 struct Block {
     std::array<float, kMaxBlockFrames * kChannels> samples{};
@@ -58,8 +43,7 @@ struct Block {
     std::uint64_t sequence{0};
 };
 
-// Single-producer (mixer) / single-consumer (worker) ring. The producer never
-// blocks: a full ring is counted as an overrun and the block passes through dry.
+// Single-producer / single-consumer lock-free ring. Producer never blocks.
 class BlockRing {
 public:
     Block* producerSlot() noexcept {
@@ -115,45 +99,39 @@ constexpr const char* kLockSym = "_ZN4FMOD6System7lockDSPEv";
 constexpr const char* kUnlockSym = "_ZN4FMOD6System9unlockDSPEv";
 
 std::mutex g_mutex;
-BlockRing g_inRing;   // mixer -> worker (dry input)
-BlockRing g_outRing;  // worker -> mixer (processed output)
+BlockRing g_inRing;   // mixer -> worker (dry input copy)
+BlockRing g_outRing;  // worker -> mixer (pure permission-gated wet return)
 std::atomic<bool> g_reverb{true};
 std::atomic<bool> g_echo{true};
 std::atomic<float> g_wet{0.0f};
+
 std::mutex g_acousticsMutex;
 spr::AcousticResult g_acoustics{};
 bool g_haveAcoustics = false;
 std::chrono::steady_clock::time_point g_acousticsTime{};
 std::atomic<std::uint64_t> g_acousticUpdates{0};
-// Blocks rendered while no measurement existed. Non-zero and equal to processedBlocks
-// is the signature of "the effects ran on defaults", which is what 0.1.5.4 shipped.
 std::atomic<std::uint64_t> g_failClosedBlocks{0};
-// Room shape from the environment measurement. Zero decay means "no measurement", and
-// the render path treats that exactly like missing acoustics: silent sends.
+
 std::atomic<float> g_roomDecay{0.0f};
 std::atomic<float> g_roomDensity{0.0f};
 std::atomic<float> g_roomGainHF{1.0f};
 std::atomic<bool> g_roomShapePending{false};
 std::atomic<std::uint64_t> g_roomShapes{0};
-// Menu gate. The master-bus DSP processes the SUMMED mix, so it cannot tell a menu
-// click from a mob: by the time audio reaches it, they are the same buffer. This is the
-// only information available at that point in the graph - whether a UI sound was
-// recently played - so the gate uses exactly that.
-//
-// Behaviour: while a UI sound is active, and for a short tail afterwards, every
-// auxiliary send is muted. The dry signal is untouched, so the menu still sounds
-// completely normal, it simply does not get the room applied to it.
-// 500 ms. A menu click is followed by a hover, a selection, a page transition; the
-// gate has to outlast the whole interaction or the room creeps back in between
-// individual UI sounds. Dry audio costs nothing, so erring long is free.
+std::atomic<float> g_appliedRoomDecay{0.0f};
+std::atomic<float> g_appliedRoomDensity{0.0f};
+
+std::atomic<bool> g_inputPermitted{false};
+std::atomic<bool> g_tailActive{false};
+std::atomic<float> g_outputPermission{0.0f};
+
 std::atomic<std::uint64_t> g_uiGateWindowNs{500'000'000ULL};  // 500 ms
 std::atomic<bool> g_uiGateActive{false};
 std::atomic<std::uint64_t> g_uiGateBlocks{0};
 std::atomic<std::uint64_t> g_uiCallbackBypassBlocks{0};
 std::atomic<std::uint64_t> g_uiGateEvaluations{0};
 std::atomic<std::uint64_t> g_uiGateLastDeltaNs{0};
-std::atomic<float> g_lastReverbSend{-1.0f};
-std::atomic<float> g_lastEchoSend{-1.0f};
+std::atomic<float> g_lastReverbSend{0.0f};
+std::atomic<float> g_lastEchoSend{0.0f};
 std::atomic<int> g_wiredSends{0};
 std::atomic<bool> g_wiredEcho{false};
 std::atomic<bool> g_wiredReverb{false};
@@ -177,13 +155,41 @@ ReleaseDspFn g_releaseDsp = nullptr;
 LockDspFn g_lockDsp = nullptr;
 UnlockDspFn g_unlockDsp = nullptr;
 
+bool validateAcoustics(const spr::AcousticResult& a, float& maxReverbSend) noexcept {
+    maxReverbSend = 0.0f;
+    if (!a.evaluated) return false;
+    if (!std::isfinite(a.echoSendGain)) return false;
+    for (std::size_t i = 0; i < a.sendGain.size(); ++i) {
+        if (!std::isfinite(a.sendGain[i]) || !std::isfinite(a.sendCutoff[i])) return false;
+        if (a.sendGain[i] < 0.0f) return false;
+        maxReverbSend = std::max(maxReverbSend, std::clamp(a.sendGain[i], 0.0f, 1.0f));
+    }
+    if (a.echoSendGain < 0.0f) return false;
+    if (a.echoSendGain > 1.0e-5f) {
+        if (!std::isfinite(a.echoDelay) || !std::isfinite(a.echoLrDelay) ||
+            !std::isfinite(a.echoDamping) || !std::isfinite(a.echoFeedback) ||
+            !std::isfinite(a.echoSpread)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void publishSilentWetBlock(int frames, std::uint64_t sequence) noexcept {
+    Block* out = g_outRing.producerSlot();
+    if (out == nullptr) return;
+    out->frames = frames;
+    out->sequence = sequence;
+    std::fill_n(out->samples.begin(), static_cast<std::size_t>(frames) * kChannels, 0.0f);
+    g_outRing.publish();
+}
+
 void workerLoop() noexcept {
-    // All OpenAL/ALC calls in this file happen on this thread; the mixer thread
-    // never touches the context.
     OpenAlSoftEfx efx;
     const int rate = g_sampleRate.load(std::memory_order_acquire);
     if (!efx.initializeLoopback(rate)) {
-        SPRZ_LOGW("EFX bridge: loopback init failed at {} Hz; master DSP stays dry", static_cast<int>(rate));
+        SPRZ_LOGW("EFX bridge: loopback init failed at {} Hz; master DSP stays dry",
+                  static_cast<int>(rate));
         g_workerReady.store(false, std::memory_order_release);
         g_dryOnly.store(true, std::memory_order_release);
         g_workerRun.store(false, std::memory_order_release);
@@ -194,7 +200,7 @@ void workerLoop() noexcept {
     ALCcontext* previous = efx.makeCurrent();
     if (alcGetCurrentContext() != efx.context()) {
         SPRZ_LOGW("EFX bridge: the loopback context is not current on the worker thread; "
-                  "reverb would render silently, staying dry");
+                  "staying dry");
         efx.restoreCurrent(previous);
         efx.shutdown();
         g_workerReady.store(false, std::memory_order_release);
@@ -202,27 +208,24 @@ void workerLoop() noexcept {
         g_workerRun.store(false, std::memory_order_release);
         return;
     }
+
     spr::SoundPhysicsConfig config;
     const bool bandsOk = efx.configureReverbBands(config);
-    // Per-source rendering is additive: it runs alongside the master-bus path and
-    // contributes wet only, so enabling it can never remove the effects that already
-    // work. If it fails to start, the master path carries on unchanged.
     const bool perSource = PushSourceRenderer::start(efx.outputRate());
     SPRZ_LOGI("per-source renderer: {} (cap={} sources)", perSource ? "enabled" : "disabled",
               static_cast<int>(PushSourceRenderer::kMaxSources));
     if (!bandsOk)
-        SPRZ_LOGW("EFX bridge: reverb bands rejected (type invalid or context not current); "
-                  "the tail will be whatever the default effect provides");
+        SPRZ_LOGW("EFX bridge: reverb bands rejected; staying on configured slot state");
 
-    // A loopback device only renders what it has sources for, so the dry mix is
-    // fed through one looping source and the wet tail is read back out.
-    ALuint buffer = 0, source = 0;
-    alGenBuffers(1, &buffer);
+    ALuint source = 0;
+    ALuint muteDirect = 0;
     alGenSources(1, &source);
-    if (buffer == 0 || source == 0) {
-        SPRZ_LOGW("EFX bridge: loopback source allocation failed; staying dry");
-        if (buffer != 0) alDeleteBuffers(1, &buffer);
+    alGenFilters(1, &muteDirect);
+    if (source == 0 || muteDirect == 0) {
+        SPRZ_LOGW("EFX bridge: loopback source/filter allocation failed; staying dry");
+        if (muteDirect != 0) alDeleteFilters(1, &muteDirect);
         if (source != 0) alDeleteSources(1, &source);
+        if (PushSourceRenderer::running()) PushSourceRenderer::stop();
         efx.restoreCurrent(previous);
         efx.shutdown();
         g_workerReady.store(false, std::memory_order_release);
@@ -230,37 +233,29 @@ void workerLoop() noexcept {
         g_workerRun.store(false, std::memory_order_release);
         return;
     }
-    std::vector<ALuint> queued;
-    // No silent primer. A one-second primer used to be queued here, which put every
-    // real block 94 blocks (about 0.9 s of audio) BEHIND it - the render never reached
-    // the audio that mattered and the wet path measured exactly zero. The source is a
-    // plain streaming source now: the first real block starts it, and the restart
-    // below covers the underruns between FMOD blocks.
-    std::vector<short> silence(static_cast<std::size_t>(kMaxBlockFrames) * kChannels, 0);
-    alBufferData(buffer, AL_FORMAT_STEREO16, silence.data(),
-                 static_cast<ALsizei>(silence.size() * sizeof(short)), efx.outputRate());
-    // This source is a STREAMING source, so it must never be given a static
-    // AL_BUFFER. OpenAL rejects queueing onto a source that has one
-    // (AL_INVALID_OPERATION = 0xA004), and every alSourceQueueBuffers below then fails
-    // silently: the source plays its static buffer and nothing else. That is exactly
-    // what shipped - the loopback rendered its silent buffer forever, so the wet path
-    // had no signal to send and no reverb was ever audible, while every status field
-    // claimed the wiring was fine. The silence is queued instead of assigned, and the
-    // queue call is now error-checked rather than assumed.
+
+    // Pure wet return architecture: FMOD's callback copies live dry audio at zero
+    // latency without duplication or comb filtering. OpenAL's direct path is muted
+    // (AL_DIRECT_FILTER gain 0 leaves auxiliary sends at full measured strength),
+    // so alcRenderSamplesSOFT renders exclusively the EFX reverb + echo return.
     alSourcei(source, AL_LOOPING, AL_FALSE);
-    alDeleteBuffers(1, &buffer);
-    buffer = 0;
-    if (const ALenum queueError = alGetError(); queueError != AL_NO_ERROR)
-        SPRZ_LOGW("EFX bridge: queueing the loopback silence failed (0x{:x}); the wet path "
-                  "cannot receive audio", static_cast<unsigned>(queueError));
+    alSourcei(source, AL_SOURCE_RELATIVE, AL_TRUE);
+    alSource3f(source, AL_POSITION, 0.0f, 0.0f, 0.0f);
+    alFilteri(muteDirect, AL_FILTER_TYPE, AL_FILTER_LOWPASS);
+    alFilterf(muteDirect, AL_LOWPASS_GAIN, 0.0f);
+    alFilterf(muteDirect, AL_LOWPASS_GAINHF, 0.0f);
+    alSourcei(source, AL_DIRECT_FILTER, static_cast<ALint>(muteDirect));
+    while (alGetError() != AL_NO_ERROR) {}
 
     auto renderSamples = reinterpret_cast<void (*)(ALCdevice*, ALCvoid*, ALCsizei)>(
         alcGetProcAddress(efx.device(), "alcRenderSamplesSOFT"));
     if (renderSamples == nullptr) {
         SPRZ_LOGW("EFX bridge: alcRenderSamplesSOFT unavailable; staying dry");
         alSourceStop(source);
+        alSourcei(source, AL_DIRECT_FILTER, AL_FILTER_NULL);
+        alDeleteFilters(1, &muteDirect);
         alDeleteSources(1, &source);
-        alDeleteBuffers(1, &buffer);
+        if (PushSourceRenderer::running()) PushSourceRenderer::stop();
         efx.restoreCurrent(previous);
         efx.shutdown();
         g_workerReady.store(false, std::memory_order_release);
@@ -269,18 +264,11 @@ void workerLoop() noexcept {
         return;
     }
 
-    // Connect the loopback source to the effect slots. Skipping this leaves every
-    // slot without a send, and OpenAL computes no wet path for a slot a source is not
-    // connected to: the effects exist, the render runs, and the output is the dry
-    // signal plus the render history - heard as a slap with no room.
-    // Ask the toggles at wiring time as well. Wiring happens on the worker thread
-    // shortly after tick() has stored the current feature state, so this reflects the
-    // user's actual menu settings rather than a compile-time default.
-    const bool reverbEnabled = g_reverb.load(std::memory_order_relaxed);
-    const bool echoEnabled = g_echo.load(std::memory_order_relaxed);
-    const bool wired = efx.wireLoopbackSource(source, 0.0f,
-                                              echoEnabled ? kEchoSendGain : 0.0f);
-    (void)reverbEnabled;
+    // All sends start strictly at zero gain. Engine is initialized and ready, never
+    // audible until valid fresh world acoustics authorize input and output.
+    const bool wired = efx.wireLoopbackSource(source, 0.0f, 0.0f);
+    efx.applySilentSends(source);
+    alSourcei(source, AL_DIRECT_FILTER, static_cast<ALint>(muteDirect));
     const auto wiring = efx.inspectWiring(source);
     g_wiredSends.store(wiring.auxiliarySends, std::memory_order_relaxed);
     g_wiredEcho.store(wiring.echoSendIndex >= 0, std::memory_order_relaxed);
@@ -288,29 +276,27 @@ void workerLoop() noexcept {
 
     g_workerReady.store(true, std::memory_order_release);
     g_dryOnly.store(false, std::memory_order_release);
-    SPRZ_LOGI("OpenAL Soft EFX master DSP attached (rate={} Hz, auxSends={}, loopback={})",
+    SPRZ_LOGI("OpenAL Soft EFX master DSP ready (rate={} Hz, auxSends={}, loopback={}, defaultSilent=true)",
               efx.outputRate(), efx.maxAuxiliarySends(), efx.isLoopback());
     SPRZ_LOGI("EFX send wiring: wired={} reverbSend={} echoSend={} error=0x{:x}", wired,
               wiring.reverbSendIndex, wiring.echoSendIndex,
               static_cast<unsigned>(wiring.lastError));
     if (!wired || wiring.reverbSendIndex < 0)
-        SPRZ_LOGW("EFX bridge: the loopback source is not connected to the reverb slot; "
-                  "reverb cannot be audible in this configuration");
+        SPRZ_LOGW("EFX bridge: loopback source is not connected to the reverb slot");
 
-    std::vector<float> rendered(static_cast<std::size_t>(kMaxBlockFrames) * kChannels);
-    std::vector<short> pcm(static_cast<std::size_t>(kMaxBlockFrames) * kChannels);
+    std::vector<ALuint> queued;
+    queued.reserve(8);
+    std::vector<float> rendered(static_cast<std::size_t>(kMaxBlockFrames) * kChannels, 0.0f);
+    std::vector<short> pcm(static_cast<std::size_t>(kMaxBlockFrames) * kChannels, 0);
     std::array<float, 4> smoothedReverbSend{};
     float smoothedEchoSend = 0.0f;
     sprz::audio::AcousticPermission permission;
-    efx.applySilentSends(source);
+    bool pendingShapeDeferred = false;
+    float deferredDecay = 0.0f;
+    float deferredDensity = 0.0f;
+    float deferredGainHF = 1.0f;
 
     while (g_workerRun.load(std::memory_order_acquire)) {
-        // The mixer publishes the input ring itself (see readCallback). The worker only
-        // consumes. Publishing here instead was a genuine single-producer violation and
-        // it had two visible symptoms: the worker could publish a half-written slot the
-        // mixer was still filling, and when the ring filled up, publish() silently
-        // dropped the heading block while the read index kept advancing - so the dry
-        // audio skipped and stale slots were handed out.
         Block* in = g_inRing.consumerSlot();
         if (in == nullptr) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -318,219 +304,238 @@ void workerLoop() noexcept {
         }
 
         const int frames = std::min(in->frames, kMaxBlockFrames);
-        spr::AcousticResult acoustics;
-        bool have = false;
+        if (frames <= 0) {
+            g_inRing.release();
+            continue;
+        }
+
         const auto now = std::chrono::steady_clock::now();
+        spr::AcousticResult acoustics{};
+        bool fresh = false;
         {
             std::lock_guard<std::mutex> lock(g_acousticsMutex);
             acoustics = g_acoustics;
-            have = g_haveAcoustics && acoustics.evaluated &&
-                now >= g_acousticsTime && now - g_acousticsTime < std::chrono::seconds(2);
+            fresh = g_haveAcoustics &&
+                    now >= g_acousticsTime &&
+                    (now - g_acousticsTime) < kFreshnessWindow;
         }
-        bool finite = std::isfinite(acoustics.echoSendGain);
-        float reverbEnergy = 0;
-        for (float gain : acoustics.sendGain) {
-            finite = finite && std::isfinite(gain);
-            reverbEnergy = std::max(reverbEnergy, gain);
+
+        float reverbEnergy = 0.0f;
+        const bool valid = fresh && validateAcoustics(acoustics, reverbEnergy);
+        const bool reverbOn = g_reverb.load(std::memory_order_relaxed);
+        const bool echoOn = g_echo.load(std::memory_order_relaxed);
+        const float rawWet = g_wet.load(std::memory_order_relaxed);
+        const float baseWet = std::isfinite(rawWet) ? std::clamp(rawWet, 0.0f, 0.8f) : 0.0f;
+
+        const bool reverbAllowed =
+            valid && reverbOn && baseWet > 1.0e-5f && reverbEnergy > 1.0e-5f;
+        const bool echoAllowed =
+            valid && echoOn && acoustics.echoSendGain > 1.0e-5f;
+        const bool allowed = reverbAllowed || echoAllowed;
+
+        const float dt = rate > 0 ? static_cast<float>(frames) / static_cast<float>(rate) : 0.01f;
+        const double nowSeconds = std::chrono::duration<double>(now.time_since_epoch()).count();
+        const float outputPerm = (reverbOn || echoOn)
+            ? permission.step(allowed, nowSeconds, dt)
+            : (permission.reset(), 0.0f);
+
+        g_inputPermitted.store(permission.inputAllowed, std::memory_order_relaxed);
+        g_tailActive.store(permission.tailActive, std::memory_order_relaxed);
+        g_outputPermission.store(outputPerm, std::memory_order_relaxed);
+
+        // Unqueue finished streaming buffers every block to keep memory bounded.
+        ALint doneCount = 0;
+        alGetSourcei(source, AL_BUFFERS_PROCESSED, &doneCount);
+        while (doneCount-- > 0 && !queued.empty()) {
+            ALuint finished = 0;
+            alSourceUnqueueBuffers(source, 1, &finished);
+            if (finished != 0) alDeleteBuffers(1, &finished);
+            queued.erase(queued.begin());
         }
-        have = have && finite;
-        const bool allowed = have &&
-            ((g_reverb.load(std::memory_order_relaxed) && reverbEnergy > 1e-5f) ||
-             (g_echo.load(std::memory_order_relaxed) && acoustics.echoSendGain > 1e-5f));
-        const float dt = rate > 0 ? static_cast<float>(frames) / rate : .01f;
-        const double seconds = std::chrono::duration<double>(now.time_since_epoch()).count();
-        const float outputPermission = permission.step(allowed, seconds, dt);
-        const float baseWet = std::clamp(g_wet.load(std::memory_order_relaxed), 0.0f, .8f);
-        const float wet = baseWet * outputPermission;
-        // The per-source renderer must keep running even when the master bus is
-        // bypassed: with reverb toggled off g_wet is 0, and gating per-source work on
-        // it starved every channel and filled the batch ring until it dropped blocks.
-        const bool anyWetPath = true; // Drain queues/render tails even when the return is muted.
-        if (frames > 0 && anyWetPath) {
+
+        // Evaluate UI/menu gate before routing any sends so UI clicks never excite
+        // reverb or echo, regardless of surrounding world acoustics.
+        const std::uint64_t window = g_uiGateWindowNs.load(std::memory_order_relaxed);
+        const std::uint64_t lastUi = FmodSourceTap::lastUiSoundNs();
+        const std::uint64_t nowNs = FmodSourceTap::nowMonotonicNs();
+        g_uiGateLastDeltaNs.store(lastUi != 0 && nowNs >= lastUi ? nowNs - lastUi : 0,
+                                  std::memory_order_relaxed);
+        g_uiGateEvaluations.fetch_add(1, std::memory_order_relaxed);
+        const bool uiRecent = lastUi != 0 && nowNs >= lastUi && (nowNs - lastUi) <= window;
+        g_uiGateActive.store(uiRecent, std::memory_order_relaxed);
+
+        if (uiRecent) {
+            efx.applySilentSends(source);
+            alSourcei(source, AL_DIRECT_FILTER, static_cast<ALint>(muteDirect));
+            g_uiGateBlocks.fetch_add(1, std::memory_order_relaxed);
+            g_lastReverbSend.store(0.0f, std::memory_order_relaxed);
+            g_lastEchoSend.store(0.0f, std::memory_order_relaxed);
+            if (PushSourceRenderer::running())
+                PushSourceRenderer::pumpGated(rendered.data(), frames, false, false, false, 0.0f);
+            std::fill_n(rendered.begin(), static_cast<std::size_t>(frames) * kChannels, 0.0f);
+            renderSamples(efx.device(), rendered.data(), frames);
+            publishSilentWetBlock(frames, in->sequence);
+            g_inRing.release();
+            g_processed.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+
+        // Capture any newly published room shape; commit to OpenAL slots only while
+        // reverb input is actively permitted so decaying tails after exit are never
+        // reshaped or truncated.
+        if (g_roomShapePending.exchange(false, std::memory_order_acq_rel)) {
+            deferredDecay = g_roomDecay.load(std::memory_order_relaxed);
+            deferredDensity = g_roomDensity.load(std::memory_order_relaxed);
+            deferredGainHF = g_roomGainHF.load(std::memory_order_relaxed);
+            pendingShapeDeferred = std::isfinite(deferredDecay) && deferredDecay > 0.0f;
+            if (!pendingShapeDeferred) {
+                g_appliedRoomDecay.store(0.0f, std::memory_order_relaxed);
+                g_appliedRoomDensity.store(0.0f, std::memory_order_relaxed);
+            }
+        }
+        if (pendingShapeDeferred && reverbAllowed) {
+            if (efx.applyReverbShape(deferredDecay, deferredDensity, deferredGainHF)) {
+                g_appliedRoomDecay.store(efx.roomDecay(), std::memory_order_relaxed);
+                g_appliedRoomDensity.store(efx.roomDensity(), std::memory_order_relaxed);
+            }
+            pendingShapeDeferred = false;
+        }
+
+        if (allowed) {
+            // Queue the incoming block into the wet-only loopback source only when
+            // input permission is granted; during silent/tail states no new game
+            // audio enters the OpenAL source queue at all.
             for (int i = 0; i < frames * kChannels; ++i) {
-                const float v = std::clamp(in->samples[static_cast<std::size_t>(i)], -1.0f, 1.0f);
+                const float raw = in->samples[static_cast<std::size_t>(i)];
+                const float v = std::isfinite(raw) ? std::clamp(raw, -1.0f, 1.0f) : 0.0f;
                 pcm[static_cast<std::size_t>(i)] = static_cast<short>(v * 32767.0f);
             }
             ALuint queueBuffer = 0;
             alGenBuffers(1, &queueBuffer);
-            alBufferData(queueBuffer, AL_FORMAT_STEREO16, pcm.data(),
-                         static_cast<ALsizei>(static_cast<std::size_t>(frames) * kChannels * sizeof(short)),
-                         efx.outputRate());
-            alSourceQueueBuffers(source, 1, &queueBuffer);
-            if (const ALenum queueError = alGetError(); queueError != AL_NO_ERROR) {
-                static bool warnedQueue = false;
-                if (!warnedQueue) {
-                    warnedQueue = true;
-                    SPRZ_LOGW("EFX bridge: per-block queue onto the loopback failed (0x{:x}); "
-                              "the wet path receives no audio", static_cast<unsigned>(queueError));
+            if (queueBuffer != 0) {
+                alBufferData(queueBuffer, AL_FORMAT_STEREO16, pcm.data(),
+                             static_cast<ALsizei>(
+                                 static_cast<std::size_t>(frames) * kChannels * sizeof(short)),
+                             efx.outputRate());
+                alSourceQueueBuffers(source, 1, &queueBuffer);
+                if (const ALenum queueError = alGetError(); queueError != AL_NO_ERROR) {
+                    static bool warnedQueue = false;
+                    if (!warnedQueue) {
+                        warnedQueue = true;
+                        SPRZ_LOGW("EFX bridge: loopback buffer queue failed (0x{:x})",
+                                  static_cast<unsigned>(queueError));
+                    }
+                    alDeleteBuffers(1, &queueBuffer);
+                } else {
+                    queued.push_back(queueBuffer);
                 }
-                alDeleteBuffers(1, &queueBuffer);
-            } else {
-                queued.push_back(queueBuffer);
             }
-            // A streaming source that runs out of buffers STOPS. FMOD delivers blocks as
-            // the game runs, so the loopback routinely underruns between blocks; without
-            // this the source stays stopped after the first gap and the wet path is dead
-            // from then on. Restarting is cheap and idempotent.
             ALint state = 0;
             alGetSourcei(source, AL_SOURCE_STATE, &state);
             if (state != AL_PLAYING) alSourcePlay(source);
-            ALint done = 0;
-            alGetSourcei(source, AL_BUFFERS_PROCESSED, &done);
-            while (done-- > 0 && !queued.empty()) {
-                ALuint finished = 0;
-                alSourceUnqueueBuffers(source, 1, &finished);
-                alDeleteBuffers(1, &finished);
-                queued.erase(queued.begin());
-            }
 
-            // MENU GATE. The master bus cannot distinguish sounds - a menu click and a
-            // mob are the same buffer by the time this runs - so the only available
-            // signal is "a UI sound was played recently". While that holds, mute every
-            // auxiliary send and pass the original FMOD block straight through, so the
-            // menu remains audible but dry. This master-bus gate cannot distinguish UI
-            // from world audio in the same block; per-source routing is the eventual
-            // precise solution.
-            //
-            // This runs before everything else so a UI block never gets a room or an
-            // echo, regardless of what the acoustics say.
-            {
-                const std::uint64_t window = g_uiGateWindowNs.load(std::memory_order_relaxed);
-                const std::uint64_t lastUi = FmodSourceTap::lastUiSoundNs();
-                const std::uint64_t nowNs = FmodSourceTap::nowMonotonicNs();
-                g_uiGateLastDeltaNs.store(lastUi != 0 && nowNs >= lastUi ? nowNs - lastUi : 0,
-                                          std::memory_order_relaxed);
-                g_uiGateEvaluations.fetch_add(1, std::memory_order_relaxed);
-                const bool uiRecent = lastUi != 0 && nowNs >= lastUi && (nowNs - lastUi) <= window;
-                g_uiGateActive.store(uiRecent, std::memory_order_relaxed);
-                if (uiRecent) {
-                    efx.applySilentSends(source);
-                    g_uiGateBlocks.fetch_add(1, std::memory_order_relaxed);
-                    g_lastReverbSend.store(0.0f, std::memory_order_relaxed);
-                    g_lastEchoSend.store(0.0f, std::memory_order_relaxed);
-                    // Keep the loopback queue moving so UI audio cannot leave old wet
-                    // blocks queued, but do not publish that render. The master DSP is
-                    // a summed bus: the UI sample and world sample are indistinguishable
-                    // here. Publish the original block verbatim instead. Previously this
-                    // path continued without publishing, allowing a stale/empty block
-                    // from g_outRing to replace the live FMOD input and mute menu clicks.
-                    std::fill(rendered.begin(), rendered.end(), 0.0f);
-                    renderSamples(efx.device(), rendered.data(), frames);
-                    Block* out = g_outRing.producerSlot();
-                    if (out != nullptr) {
-                    out->frames = frames;
-                    out->sequence = in->sequence;
-                    std::copy_n(in->samples.begin(),
-                                static_cast<std::size_t>(frames) * kChannels,
-                                out->samples.begin());
-                    g_outRing.publish();
-                    }
-                    g_processed.fetch_add(1, std::memory_order_relaxed);
-                    g_inRing.release();
-                    continue;
-                }
-            }
-
-            // Shape the room itself. A room is not a per-block property, so it is
-            // written only when it changes; the effect parameters then persist while
-            // the per-block sends modulate how loud that room is right now.
-            if (g_roomShapePending.exchange(false, std::memory_order_acq_rel)) {
-                const float decay = g_roomDecay.load(std::memory_order_relaxed);
-                const float density = g_roomDensity.load(std::memory_order_relaxed);
-                const float hf = g_roomGainHF.load(std::memory_order_relaxed);
-                if (decay > 0.0f) efx.applyReverbShape(decay, density, hf);
-            }
-
-            // Apply the room measured on the game thread. The context is bound on
-            // this thread, which is the one thing everything below depends on: a
-            // context that is not current makes every call fail silently and the
-            // render comes out dry while reporting no error to the caller.
-            {
-                if (allowed) {
-                    // Smooth send-level changes on the audio worker. Falling sends use
-                    // a longer time constant so cave exits do not click; only the input
-                    // to each effect is ramped. EFX effect gain/decay stay intact, so
-                    // already-generated reverb continues through its natural tail.
-                    const float dt = rate > 0 ? static_cast<float>(frames) / rate : 0.01f;
-                    for (std::size_t i = 0; i < acoustics.sendGain.size(); ++i) {
-                        const float target = g_reverb.load(std::memory_order_relaxed)
-                            ? std::clamp(acoustics.sendGain[i] * baseWet, 0.0f, 1.0f) : 0.0f;
-                        smoothedReverbSend[i] = sprz::audio::smoothSend(
-                            smoothedReverbSend[i], target, dt);
-                        acoustics.sendGain[i] = smoothedReverbSend[i];
-                    }
-                    const bool echoOn = g_echo.load(std::memory_order_relaxed);
-                    const float echoTarget = echoOn
-                        ? std::clamp(acoustics.echoSendGain, 0.0f, 1.0f) : 0.0f;
-                    smoothedEchoSend = sprz::audio::smoothSend(
-                        smoothedEchoSend, echoTarget, dt);
-                    acoustics.echoSendGain = smoothedEchoSend;
-                    efx.applyLoopbackAcoustics(source, acoustics, 1.0f);
-                    const float send = *std::max_element(acoustics.sendGain.begin(),
-                                                         acoustics.sendGain.end());
-                    g_lastReverbSend.store(send, std::memory_order_relaxed);
-                    g_lastEchoSend.store(smoothedEchoSend, std::memory_order_relaxed);
+            for (std::size_t i = 0; i < acoustics.sendGain.size(); ++i) {
+                if (!reverbOn) {
+                    smoothedReverbSend[i] = 0.0f;
                 } else {
-                    // FAIL CLOSED. This branch did not exist, and its absence is what
-                    // the device heard: with no measurement ever published
-                    // (acousticUpdates=0 for a whole session), the sends were never
-                    // written at all, so they stayed at OpenAL's defaults - non-zero.
-                    // Reverb and echo then ran at full strength on the summed master
-                    // mix, in every location, on every sound including menu clicks.
-                    // "Effects work on their own and cannot be controlled" was literally
-                    // true: nothing was controlling them.
-                    //
-                    // Silence both sends until a real measurement exists. The direct
-                    // path is untouched, so this costs dry audio nothing.
-                    efx.applySilentSends(source);
-                    smoothedReverbSend.fill(0.0f);
-                    smoothedEchoSend = 0.0f;
-                    g_lastReverbSend.store(0.0f, std::memory_order_relaxed);
-                    g_lastEchoSend.store(0.0f, std::memory_order_relaxed);
-                    g_failClosedBlocks.fetch_add(1, std::memory_order_relaxed);
+                    const float target = reverbAllowed
+                        ? std::clamp(acoustics.sendGain[i] * baseWet, 0.0f, 1.0f)
+                        : 0.0f;
+                    smoothedReverbSend[i] =
+                        sprz::audio::smoothSend(smoothedReverbSend[i], target, dt);
                 }
+                acoustics.sendGain[i] = smoothedReverbSend[i];
             }
-
-            std::fill(rendered.begin(), rendered.end(), 0.0f);
-            renderSamples(efx.device(), rendered.data(), frames);
-            // Each tracked channel renders into its own source and the wet return is
-            // summed onto the master render. Both paths share one loopback device, so
-            // this costs one extra mix per block rather than a second engine.
-            if (PushSourceRenderer::running())
-                PushSourceRenderer::pump(rendered.data(), frames);
-
-            Block* out = g_outRing.producerSlot();
-            if (out != nullptr) {
-                out->frames = frames;
-                out->sequence = in->sequence;
-                for (int i = 0; i < frames * kChannels; ++i) {
-                    const float dry = in->samples[static_cast<std::size_t>(i)];
-                    // Blend the rendered bus against the original instead of adding
-                    // its direct component a second time. With no wet EFX, rendered
-                    // equals dry and the output remains bit-level steady in gain.
-                    const float processed = rendered[static_cast<std::size_t>(i)];
-                    out->samples[static_cast<std::size_t>(i)] =
-                        dry + (processed - dry) * wet;
-                }
-                g_outRing.publish();
+            if (!echoOn) {
+                smoothedEchoSend = 0.0f;
+            } else {
+                const float echoTarget = echoAllowed
+                    ? std::clamp(acoustics.echoSendGain, 0.0f, 1.0f)
+                    : 0.0f;
+                smoothedEchoSend = sprz::audio::smoothSend(smoothedEchoSend, echoTarget, dt);
             }
+            acoustics.echoSendGain = smoothedEchoSend;
+            // Direct dry path on the loopback source always stays at zero; per-source
+            // occlusion operates on individual FMOD channels via FmodSourceOcclusion.
+            acoustics.directGain = 0.0f;
+            acoustics.directCutoff = 0.0f;
+            efx.applyLoopbackAcoustics(source, acoustics, 1.0f);
+            alSourcei(source, AL_DIRECT_FILTER, static_cast<ALint>(muteDirect));
+
+            const float maxSend =
+                *std::max_element(acoustics.sendGain.begin(), acoustics.sendGain.end());
+            g_lastReverbSend.store(maxSend, std::memory_order_relaxed);
+            g_lastEchoSend.store(smoothedEchoSend, std::memory_order_relaxed);
+        } else {
+            // Permission withheld: mute all incoming sends immediately while leaving
+            // EFX effect slots untouched so already-generated tails decay naturally
+            // through the bounded 3 s window and 200 ms fade to zero.
+            efx.applySilentSends(source);
+            alSourcei(source, AL_DIRECT_FILTER, static_cast<ALint>(muteDirect));
+            smoothedReverbSend.fill(0.0f);
+            smoothedEchoSend = 0.0f;
+            g_lastReverbSend.store(0.0f, std::memory_order_relaxed);
+            g_lastEchoSend.store(0.0f, std::memory_order_relaxed);
+            g_failClosedBlocks.fetch_add(1, std::memory_order_relaxed);
         }
+
+        // Pump per-source channels BEFORE rendering so permitted channel sends feed
+        // this block's EFX render and gated channels are drained silently.
+        if (PushSourceRenderer::running()) {
+            PushSourceRenderer::pumpGated(rendered.data(), frames, allowed,
+                                          reverbOn && baseWet > 1.0e-5f, echoOn,
+                                          reverbOn ? baseWet : 0.0f);
+        }
+
+        // Advance the loopback mixer every block so accumulated tails drain cleanly,
+        // buffer queues flush, and re-entry never replays stale effect memory.
+        std::fill_n(rendered.begin(), static_cast<std::size_t>(frames) * kChannels, 0.0f);
+        renderSamples(efx.device(), rendered.data(), frames);
+
+        Block* out = g_outRing.producerSlot();
+        if (out != nullptr) {
+            out->frames = frames;
+            out->sequence = in->sequence;
+            const std::size_t count = static_cast<std::size_t>(frames) * kChannels;
+            if (outputPerm <= 0.0f) {
+                std::fill_n(out->samples.begin(), count, 0.0f);
+            } else {
+                for (std::size_t i = 0; i < count; ++i) {
+                    const float sample = rendered[i];
+                    out->samples[i] = std::isfinite(sample) ? sample * outputPerm : 0.0f;
+                }
+            }
+            g_outRing.publish();
+        }
+
         g_inRing.release();
         g_processed.fetch_add(1, std::memory_order_relaxed);
     }
 
     if (PushSourceRenderer::running()) PushSourceRenderer::stop();
     alSourceStop(source);
-    for (ALuint queuedBuffer : queued) alDeleteBuffers(1, &queuedBuffer);
+    alSourcei(source, AL_DIRECT_FILTER, AL_FILTER_NULL);
+    ALint remaining = 0;
+    alGetSourcei(source, AL_BUFFERS_QUEUED, &remaining);
+    while (remaining-- > 0) {
+        ALuint buf = 0;
+        alSourceUnqueueBuffers(source, 1, &buf);
+        if (buf != 0) alDeleteBuffers(1, &buf);
+    }
     queued.clear();
+    alDeleteFilters(1, &muteDirect);
     alDeleteSources(1, &source);
-    alDeleteBuffers(1, &buffer);
     efx.restoreCurrent(previous);
     efx.shutdown();
+    g_inputPermitted.store(false, std::memory_order_relaxed);
+    g_tailActive.store(false, std::memory_order_relaxed);
+    g_outputPermission.store(0.0f, std::memory_order_relaxed);
     g_workerReady.store(false, std::memory_order_release);
 }
 
-// FMOD mixer thread. No locks, no allocation, no ALC.
+// FMOD mixer thread. Zero locks, zero allocation, zero ALC/AL calls.
+// Dry FMOD audio passes through bit-exact at zero latency; permission-gated wet EFX
+// return is summed additively when available.
 Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
                     int channels, int* outChannels) noexcept {
     if (out == nullptr || in == nullptr || channels <= 0) return 1;
@@ -543,16 +548,10 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
     const std::size_t samples = nframes * nchannels;
     if (out != in) std::memmove(out, in, samples * sizeof(float));
 
-    // Unsupported layouts and blocks outside the bounded worker capacity stay as
-    // complete dry pass-through. Never clamp frames and leave the tail uninitialized.
     if (channels != kChannels || frames == 0 || frames > kMaxBlockFrames ||
         g_dryOnly.load(std::memory_order_acquire)) return 0;
 
-    // UI audio must never be replaced by the asynchronous master-bus result. The
-    // callback has already copied the current FMOD block to `out`; during a recent
-    // UI-sound window, drain queued output and return that block unchanged. The worker
-    // still has its own send gate, while this callback-side bypass prevents stale
-    // audio from replacing menu clicks.
+    // UI sound bypass: flush pending wet blocks and preserve dry menu audio verbatim.
     const std::uint64_t lastUi = FmodSourceTap::lastUiSoundNs();
     const std::uint64_t nowNs = FmodSourceTap::nowMonotonicNs();
     const std::uint64_t uiWindow = g_uiGateWindowNs.load(std::memory_order_relaxed);
@@ -576,27 +575,35 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
     }
     slot->frames = frameCount;
     slot->sequence = callbackSequence;
-    for (int i = 0; i < frameCount * kChannels; ++i)
-        slot->samples[static_cast<std::size_t>(i)] = in[static_cast<std::size_t>(i)];
+    std::copy_n(in, static_cast<std::size_t>(frameCount) * kChannels, slot->samples.begin());
     g_inRing.publish();
 
-    // Drain all ready outputs and use the newest eligible block within one ring
-    // depth. Stale/future/mismatched blocks are released, never allowed to wedge the
-    // consumer or replace this callback with invalid audio.
-    bool matched = false;
+    // Drain ready wet outputs and select the newest bounded block matching frameCount.
+    // Because `out` already holds untouched dry `in`, adding at most one pure-wet block
+    // never duplicates, delays, or drops dry game audio.
+    const Block* selected = nullptr;
     Block* done = g_outRing.consumerSlot();
     while (done != nullptr) {
         const bool notFuture = done->sequence <= callbackSequence;
         const bool bounded = notFuture &&
             callbackSequence - done->sequence < static_cast<std::uint64_t>(kQueueSlots);
         if (bounded && done->frames == frameCount) {
-            std::copy_n(done->samples.begin(), static_cast<std::size_t>(frameCount) * kChannels, out);
-            matched = true;
+            selected = done;
         }
         g_outRing.release();
         done = g_outRing.consumerSlot();
     }
-    if (!matched) g_dryBlocks.fetch_add(1, std::memory_order_relaxed);
+    if (selected != nullptr) {
+        const std::size_t count = static_cast<std::size_t>(frameCount) * kChannels;
+        for (std::size_t i = 0; i < count; ++i) {
+            const float wetSample = selected->samples[i];
+            if (wetSample != 0.0f && std::isfinite(wetSample)) {
+                out[i] = std::clamp(out[i] + wetSample, -kMaxMixClamp, kMaxMixClamp);
+            }
+        }
+    } else {
+        g_dryBlocks.fetch_add(1, std::memory_order_relaxed);
+    }
     (void)state;
     return 0;
 }
@@ -633,7 +640,6 @@ DspDescription makeMasterDescription() noexcept {
 }
 
 bool attachDsp(void* system, void* group) noexcept {
-    // FMOD may retain this pointer for the DSP lifetime. It must never be stack-local.
     static const DspDescription description = makeMasterDescription();
     if (g_lockDsp != nullptr) g_lockDsp(system);
     void* dsp = nullptr;
@@ -669,7 +675,7 @@ void FmodMasterEfxBridge::tick(void* fmodSystem, bool reverb, bool echo,
                 std::memory_order_relaxed);
 
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_dsp != nullptr) return; // already attached
+    if (g_dsp != nullptr) return;
 
     if (g_system != fmodSystem || g_createDsp == nullptr) {
         g_system = fmodSystem;
@@ -689,8 +695,6 @@ void FmodMasterEfxBridge::tick(void* fmodSystem, bool reverb, bool echo,
     dlclose(library);
     if (!formatOk || !masterOk || rate < 8000 || rate > 192000) return;
 
-    // Start the worker first and wait briefly for its loopback device: the DSP must
-    // not be attached before there is something to process audio with.
     if (!g_workerRun.load(std::memory_order_acquire)) {
         if (g_worker.joinable()) g_worker.join();
         g_workerRun.store(true, std::memory_order_release);
@@ -710,7 +714,7 @@ void FmodMasterEfxBridge::tick(void* fmodSystem, bool reverb, bool echo,
 
     if (attachDsp(fmodSystem, group))
         SPRZ_LOGI("FMOD master DSP attached to master channel group (rate={} Hz)",
-              static_cast<int>(rate));
+                  static_cast<int>(rate));
 }
 
 void FmodMasterEfxBridge::publishAcoustics(const spr::AcousticResult& acoustics) noexcept {
@@ -721,6 +725,19 @@ void FmodMasterEfxBridge::publishAcoustics(const spr::AcousticResult& acoustics)
     g_acousticUpdates.fetch_add(1, std::memory_order_relaxed);
 }
 
+void FmodMasterEfxBridge::clearAcoustics() noexcept {
+    {
+        std::lock_guard<std::mutex> lock(g_acousticsMutex);
+        g_acoustics = spr::AcousticResult{};
+        g_haveAcoustics = false;
+    }
+    g_wet.store(0.0f, std::memory_order_relaxed);
+    g_roomDecay.store(0.0f, std::memory_order_relaxed);
+    g_roomDensity.store(0.0f, std::memory_order_relaxed);
+    g_roomGainHF.store(1.0f, std::memory_order_relaxed);
+    g_roomShapePending.store(false, std::memory_order_release);
+}
+
 void FmodMasterEfxBridge::setUiGateWindowMs(std::uint32_t milliseconds) noexcept {
     g_uiGateWindowNs.store(static_cast<std::uint64_t>(milliseconds) * 1'000'000ULL,
                            std::memory_order_relaxed);
@@ -728,12 +745,16 @@ void FmodMasterEfxBridge::setUiGateWindowMs(std::uint32_t milliseconds) noexcept
 
 void FmodMasterEfxBridge::publishRoomShape(float decaySeconds, float density,
                                            float gainHF) noexcept {
-    g_roomDecay.store(std::isfinite(decaySeconds) ? decaySeconds : 0.0f,
+    const bool valid = std::isfinite(decaySeconds) && decaySeconds > 0.0f &&
+                       std::isfinite(density) && std::isfinite(gainHF);
+    g_roomDecay.store(valid ? std::clamp(decaySeconds, 0.1f, 20.0f) : 0.0f,
                       std::memory_order_relaxed);
-    g_roomDensity.store(std::isfinite(density) ? density : 0.0f, std::memory_order_relaxed);
-    g_roomGainHF.store(std::isfinite(gainHF) ? gainHF : 1.0f, std::memory_order_relaxed);
+    g_roomDensity.store(valid ? std::clamp(density, 0.0f, 1.0f) : 0.0f,
+                        std::memory_order_relaxed);
+    g_roomGainHF.store(valid ? std::clamp(gainHF, 0.0f, 1.0f) : 1.0f,
+                       std::memory_order_relaxed);
     g_roomShapePending.store(true, std::memory_order_release);
-    g_roomShapes.fetch_add(1, std::memory_order_relaxed);
+    if (valid) g_roomShapes.fetch_add(1, std::memory_order_relaxed);
 }
 
 void FmodMasterEfxBridge::stop() noexcept {
@@ -750,11 +771,30 @@ void FmodMasterEfxBridge::stop() noexcept {
     g_workerRun.store(false, std::memory_order_release);
     if (g_worker.joinable()) g_worker.join();
     g_workerReady.store(false, std::memory_order_release);
-    {
-        std::lock_guard<std::mutex> acousticsLock(g_acousticsMutex);
-        g_acoustics = spr::AcousticResult{};
-        g_haveAcoustics = false;
-    }
+    g_inRing.reset();
+    g_outRing.reset();
+    clearAcoustics();
+    g_inputPermitted.store(false, std::memory_order_relaxed);
+    g_tailActive.store(false, std::memory_order_relaxed);
+    g_outputPermission.store(0.0f, std::memory_order_relaxed);
+    g_appliedRoomDecay.store(0.0f, std::memory_order_relaxed);
+    g_appliedRoomDensity.store(0.0f, std::memory_order_relaxed);
+    g_lastReverbSend.store(0.0f, std::memory_order_relaxed);
+    g_lastEchoSend.store(0.0f, std::memory_order_relaxed);
+    g_uiGateActive.store(false, std::memory_order_relaxed);
+    g_uiGateBlocks.store(0, std::memory_order_relaxed);
+    g_uiCallbackBypassBlocks.store(0, std::memory_order_relaxed);
+    g_uiGateEvaluations.store(0, std::memory_order_relaxed);
+    g_uiGateLastDeltaNs.store(0, std::memory_order_relaxed);
+    g_processed.store(0, std::memory_order_relaxed);
+    g_callbackSequence.store(0, std::memory_order_relaxed);
+    g_dryBlocks.store(0, std::memory_order_relaxed);
+    g_acousticUpdates.store(0, std::memory_order_relaxed);
+    g_failClosedBlocks.store(0, std::memory_order_relaxed);
+    g_roomShapes.store(0, std::memory_order_relaxed);
+    g_wiredSends.store(0, std::memory_order_relaxed);
+    g_wiredEcho.store(false, std::memory_order_relaxed);
+    g_wiredReverb.store(false, std::memory_order_relaxed);
 }
 
 bool FmodMasterEfxBridge::attached() noexcept {
@@ -765,6 +805,22 @@ FmodMasterEfxStatus FmodMasterEfxBridge::status() noexcept {
     FmodMasterEfxStatus out;
     out.workerReady = g_workerReady.load(std::memory_order_acquire);
     out.dspAttached = g_dsp != nullptr;
+    out.inputPermitted = g_inputPermitted.load(std::memory_order_relaxed);
+    out.tailActive = g_tailActive.load(std::memory_order_relaxed);
+    out.outputPermission = g_outputPermission.load(std::memory_order_relaxed);
+    out.commandedWet = g_wet.load(std::memory_order_relaxed);
+    out.appliedRoomDecay = g_appliedRoomDecay.load(std::memory_order_relaxed);
+    out.appliedRoomDensity = g_appliedRoomDensity.load(std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(g_acousticsMutex);
+        if (g_haveAcoustics) {
+            const auto now = std::chrono::steady_clock::now();
+            out.acousticsAgeMs = now >= g_acousticsTime
+                ? std::chrono::duration_cast<std::chrono::milliseconds>(
+                      now - g_acousticsTime).count()
+                : 0;
+        }
+    }
     out.sampleRate = g_sampleRate.load(std::memory_order_relaxed);
     out.auxiliarySends = g_auxSends.load(std::memory_order_relaxed);
     out.processedBlocks = g_processed.load(std::memory_order_relaxed);
@@ -785,6 +841,7 @@ FmodMasterEfxStatus FmodMasterEfxBridge::status() noexcept {
         out.perSourceEnabled = perSource.enabled;
         out.perSourceLive = perSource.liveSources;
         out.perSourceRendered = perSource.blocksRendered;
+        out.perSourceSuppressed = perSource.blocksSuppressed;
         out.perSourceDropped = perSource.blocksDropped;
     }
     out.echoWired = g_wiredEcho.load(std::memory_order_relaxed);

@@ -152,11 +152,26 @@ void dumpState(const char* reason) {
     logPrint("I", line("echoSendWired", efx.echoWired ? 1 : 0).c_str());
     logPrint("I", line("wiredSends", static_cast<long long>(efx.wiredSends)).c_str());
     logPrint("I", line("acousticUpdates", static_cast<long long>(efx.acousticUpdates)).c_str());
+    logPrint("I", line("acousticsAgeMs", static_cast<long long>(efx.acousticsAgeMs)).c_str());
     logPrint("I", line("failClosedBlocks", static_cast<long long>(efx.failClosedBlocks)).c_str());
-    char reverbSend[64];
-    std::snprintf(reverbSend, sizeof(reverbSend), "[efx master bridge] lastReverbSend=%.3f",
-                  static_cast<double>(efx.lastReverbSend));
-    logPrint("I", reverbSend);
+    logPrint("I", line("inputPermitted", yesNo(efx.inputPermitted).c_str()).c_str());
+    logPrint("I", line("tailActive", yesNo(efx.tailActive).c_str()).c_str());
+    logPrint("I", line("uiGateBlocks", static_cast<long long>(efx.uiGateBlocks)).c_str());
+    logPrint("I", line("uiCallbackBypassBlocks", static_cast<long long>(efx.uiCallbackBypassBlocks)).c_str());
+    logPrint("I", line("perSourceRendered", static_cast<long long>(efx.perSourceRendered)).c_str());
+    logPrint("I", line("perSourceSuppressed", static_cast<long long>(efx.perSourceSuppressed)).c_str());
+    logPrint("I", line("perSourceDropped", static_cast<long long>(efx.perSourceDropped)).c_str());
+    char bridgeSummary[160]{};
+    std::snprintf(bridgeSummary, sizeof(bridgeSummary),
+                  "[efx master bridge] outPerm=%.3f wet=%.3f reverbSend=%.3f echoSend=%.3f "
+                  "roomDecay=%.2fs roomDensity=%.3f",
+                  static_cast<double>(efx.outputPermission),
+                  static_cast<double>(efx.commandedWet),
+                  static_cast<double>(efx.lastReverbSend),
+                  static_cast<double>(efx.lastEchoSend),
+                  static_cast<double>(efx.appliedRoomDecay),
+                  static_cast<double>(efx.appliedRoomDensity));
+    logPrint("I", bridgeSummary);
 
     logPrint("I", "[source occlusion]");
     logPrint("I", line("attachedSources", static_cast<long long>(occlusion.attachedSources)).c_str());

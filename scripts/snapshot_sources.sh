@@ -47,12 +47,13 @@ if [ "$missing" -ne 0 ]; then
     exit 1
 fi
 
-mkdir -p /home/user/sprz_backup
-out="/home/user/sprz_backup/sources_${ver}.tgz"
+mkdir -p "$root/backups"
+out="${2:-$root/backups/sources_${ver}.tgz}"
 tmp="${out}.tmp"
 
 tar czf "$tmp" \
-    --exclude=build-host --exclude=build-android \
+    --exclude=build --exclude=build-host --exclude=build-android \
+    --exclude=backups --exclude=dist --exclude=deliverables --exclude=out \
     --exclude=vendor/openal-soft --exclude=vendor/openal-soft-full \
     --exclude=.git --exclude=__pycache__ \
     .
@@ -74,7 +75,7 @@ count="$(wc -l < "$listing")"
 rm -f "$listing"
 
 mv "$tmp" "$out"
-cp "$out" /home/user/sprz_backup/sources_latest.tgz
+cp "$out" "$root/backups/sources_latest.tgz"
 
 echo "snapshot: $out"
 echo "snapshot: entries=$count"

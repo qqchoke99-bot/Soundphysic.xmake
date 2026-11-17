@@ -30,12 +30,16 @@ int main() {
     room.radius=100;
     base=spr::measureEnvironment(world,listener,{});
     assert(base.probe.openSky > .75f);
-    result=spr::measureSppRoom(world,listener,base);
-    assert(result.roofDetected); // A distant ceiling must veto the 48m sky guess.
+    auto dir=spr::measureDirectionalRoom(world,listener);
+    result=spr::measureSppRoom(world,listener,base,&dir);
+    assert(dir.ceilingHits == 5 && dir.ceilingUnresolved == 4 &&
+           dir.ceilingCoverage > .5f && result.roofDetected);
     room.empty=true;
     base=spr::measureEnvironment(world,listener,{});
-    result=spr::measureSppRoom(world,listener,base);
+    dir=spr::measureDirectionalRoom(world,listener);
+    result=spr::measureSppRoom(world,listener,base,&dir);
     assert(!result.valid && !result.roofDetected && result.visibleReturns == 0);
+    assert(dir.ceilingHits == 0 && dir.ceilingUnresolved == spr::DirectionalRoomAnalysis::kCeilingRays);
     assert(spr::isOpenTerrain(base.probe));
     world.clear();
     assert(!world.available());

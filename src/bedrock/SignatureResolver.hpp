@@ -106,6 +106,14 @@ std::uintptr_t scanRanges(const unsigned char* const* begins, const std::size_t*
 bool clipToMappedTest(uintptr_t begin, uintptr_t end,
                       const std::pair<uintptr_t, uintptr_t>* ranges, std::size_t count,
                       uintptr_t* outBegin, uintptr_t* outEnd) noexcept;
+// Collects every readable sub-span of [begin,end), merging adjacent readable VMAs
+// (such as COW/hook-split pages inside a single PT_LOAD) while keeping non-adjacent
+// spans separated around PROT_NONE/unmapped gaps. Returns number of spans written.
+std::size_t clipAllMappedTest(uintptr_t begin, uintptr_t end,
+                              const std::pair<uintptr_t, uintptr_t>* ranges,
+                              std::size_t count,
+                              std::pair<uintptr_t, uintptr_t>* outSpans,
+                              std::size_t maxOut) noexcept;
 
 // Same, for the anchor fallback.
 std::uintptr_t anchorRanges(const unsigned char* const* begins, const std::size_t* sizes,

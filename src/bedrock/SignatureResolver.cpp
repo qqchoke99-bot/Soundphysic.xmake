@@ -105,35 +105,30 @@ struct ReadableRange {
 
 bool moduleMatches(const dl_phdr_info* info, std::string_view moduleName) {
     if (info == nullptr || info->dlpi_name == nullptr) return false;
-    const char* name = info->dlpi_name;
-    const size_t nameLen = std::strlen(name);
-    if (nameLen < moduleName.size()) return false;
-    return std::string_view(name + (nameLen - moduleName.size()), moduleName.size()) == moduleName;
+    const std::string_view name(info->dlpi_name);
+    if (moduleName.empty()) return name.empty();
+    const std::size_t pos = name.rfind(moduleName);
+    if (pos == std::string_view::npos) return false;
+    if (pos > 0 && name[pos - 1] != '/' && name[pos - 1] != '!') return false;
+    return pos + moduleName.size() == name.size();
 }
 
-// Reads /proc/self/maps and keeps only readable ranges belonging to `module`.
-// This is the cross-check on top of the PT_LOAD walk: it proves the range we are
-// about to read is really mapped, not merely described by the program headers.
-std::vector<ReadableRange> readableRangesFor(std::string_view moduleName, bool executableOnly) {
+// Reads /proc/self/maps and keeps all kernel-verified readable virtual spans.
+// dl_iterate_phdr already owns module identity (segBegin..segEnd); maps verifies
+// page readability without dropping APK-direct mappings (split_config.arm64_v8a.apk)
+// or COW/mprotect-split pages inside an executable PT_LOAD segment.
+std::vector<ReadableRange> allReadableRanges() {
     std::vector<ReadableRange> ranges;
     FILE* f = std::fopen("/proc/self/maps", "re");
     if (f == nullptr) return ranges;
 
-    char line[512];
+    char line[1024];
     while (std::fgets(line, sizeof(line), f) != nullptr) {
         unsigned long long lo = 0, hi = 0;
         char perms[8] = {0};
         if (std::sscanf(line, "%llx-%llx %7s", &lo, &hi, perms) != 3) continue;
-        if (perms[0] != 'r') continue; // PROT_NONE guard holes are skipped here
+        if (perms[0] != 'r' || hi <= lo) continue; // PROT_NONE guard holes skipped
         const bool isExec = perms[2] == 'x';
-        if (executableOnly && !isExec) continue;
-        const char* path = std::strchr(line, '/');
-        if (path == nullptr) continue;
-        size_t trimmed = std::strlen(path);
-        while (trimmed > 0 && (path[trimmed - 1] == '\n' || path[trimmed - 1] == '\r')) --trimmed;
-        if (trimmed < moduleName.size()) continue;
-        if (std::string_view(path + (trimmed - moduleName.size()), moduleName.size()) != moduleName)
-            continue;
         ranges.push_back(ReadableRange{reinterpret_cast<const uint8_t*>(lo),
                                        reinterpret_cast<const uint8_t*>(hi), isExec});
     }
@@ -141,21 +136,6 @@ std::vector<ReadableRange> readableRangesFor(std::string_view moduleName, bool e
     return ranges;
 }
 
-// Clips a segment to the mapped pages that actually back it. Declared in the header
-// under SPRZ_HOST_TEST so the host suite can pin the behaviour without an ELF module.
-//
-// The previous version required the WHOLE segment, including p_memsz, to sit inside a
-// single /proc/self/maps entry and discarded the segment otherwise. That is wrong for
-// any ELF whose writable PT_LOAD ends in .bss: p_memsz runs past the last file-backed
-// page, so no single maps entry contains the whole span and the segment was dropped.
-//
-// On device this is exactly what happened to the executable segment of
-// libminecraftpe.so: the scan reported
-//   readable=5, exec=2, scanned=12729 KiB, execScanned=4 KiB,
-//   ClientInstanceUpdate=0x0, BlockSolid=0x0
-// i.e. it reported the exec segments as present but contributed almost none of their
-// bytes, so every signature missed. Clipping is the correct behaviour: the pages that
-// are mapped are safe to read, the ones that are not are skipped.
 bool clipToMapped(uintptr_t begin, uintptr_t end, const std::vector<ReadableRange>& ranges,
                   uintptr_t* outBegin, uintptr_t* outEnd) noexcept {
     for (const ReadableRange& r : ranges) {
@@ -172,11 +152,42 @@ bool clipToMapped(uintptr_t begin, uintptr_t end, const std::vector<ReadableRang
     return false;
 }
 
+// Emits EVERY readable sub-range of [begin,end) rather than stopping at the first
+// VMA. Adjacent readable VMAs inside the same PT_LOAD (e.g. a single hooked COW
+// page splitting a 280 MB .text segment) are coalesced so signatures before, inside,
+// across, and after the split all resolve; PROT_NONE and unmapped holes remain gaps.
+std::size_t appendClippedRanges(uintptr_t begin, uintptr_t end,
+                                const std::vector<ReadableRange>& ranges,
+                                bool isExec,
+                                std::vector<ReadableRange>& out) {
+    if (end <= begin) return 0;
+    const std::size_t startIndex = out.size();
+    std::size_t totalBytes = 0;
+    for (const ReadableRange& r : ranges) {
+        const auto rlo = reinterpret_cast<uintptr_t>(r.begin);
+        const auto rhi = reinterpret_cast<uintptr_t>(r.end);
+        if (rhi <= begin) continue;
+        if (rlo >= end) continue;
+        const uintptr_t lo = begin > rlo ? begin : rlo;
+        const uintptr_t hi = end < rhi ? end : rhi;
+        if (hi <= lo) continue;
+        const auto* loPtr = reinterpret_cast<const uint8_t*>(lo);
+        const auto* hiPtr = reinterpret_cast<const uint8_t*>(hi);
+        if (out.size() > startIndex && out.back().end == loPtr) {
+            out.back().end = hiPtr;
+        } else {
+            out.push_back(ReadableRange{loPtr, hiPtr, isExec});
+        }
+        totalBytes += static_cast<std::size_t>(hi - lo);
+    }
+    return totalBytes;
+}
+
 // [begin,end) spans that are safe to read: either PF_X segments (code) or, when
 // `wantExecutable` is false, every readable PT_LOAD.
 std::vector<ReadableRange> segmentsFor(std::string_view moduleName, bool wantExecutable,
                                        ScanReport* report) {
-    const std::vector<ReadableRange> readable = readableRangesFor(moduleName, false);
+    const std::vector<ReadableRange> readable = allReadableRanges();
     std::vector<ReadableRange> out;
 
     struct Ctx {
@@ -205,25 +216,23 @@ std::vector<ReadableRange> segmentsFor(std::string_view moduleName, bool wantExe
             const uintptr_t segEnd = segBegin + static_cast<uintptr_t>(ph.p_memsz);
             if (segEnd <= segBegin) continue;
 
-            // Scan only the part of the segment that is actually mapped and readable.
-            uintptr_t scanBegin = segBegin;
-            uintptr_t scanEnd = segEnd;
-            if (!c->readable->empty() &&
-                !clipToMapped(segBegin, segEnd, *c->readable, &scanBegin, &scanEnd))
-                continue;
-            if (scanEnd <= scanBegin) continue;
+            std::size_t mappedBytes = 0;
+            if (c->readable->empty()) {
+                c->out->push_back(ReadableRange{reinterpret_cast<const uint8_t*>(segBegin),
+                                                reinterpret_cast<const uint8_t*>(segEnd), isExec});
+                mappedBytes = static_cast<std::size_t>(segEnd - segBegin);
+            } else {
+                mappedBytes = appendClippedRanges(segBegin, segEnd, *c->readable, isExec, *c->out);
+            }
+            if (mappedBytes == 0) continue;
 
             if (c->report != nullptr) {
                 ++c->report->readableSegments;
-                c->report->bytesScanned += static_cast<std::size_t>(scanEnd - scanBegin);
-                if (isExec) c->report->bytesExecutable += static_cast<std::size_t>(scanEnd - scanBegin);
-                // A partially mapped segment is the interesting case for diagnosis:
-                // report the share that was actually usable rather than hiding it.
-                if (isExec && (scanEnd - scanBegin) < (segEnd - segBegin))
+                c->report->bytesScanned += mappedBytes;
+                if (isExec) c->report->bytesExecutable += mappedBytes;
+                if (isExec && mappedBytes < static_cast<std::size_t>(segEnd - segBegin))
                     ++c->report->partiallyMappedExecSegments;
             }
-            c->out->push_back(ReadableRange{reinterpret_cast<const uint8_t*>(scanBegin),
-                                            reinterpret_cast<const uint8_t*>(scanEnd), isExec});
         }
         return 1; // one object is enough
     }, &ctx);
@@ -412,6 +421,26 @@ bool clipToMappedTest(uintptr_t begin, uintptr_t end,
         mapped.push_back(ReadableRange{reinterpret_cast<const uint8_t*>(ranges[i].first),
                                        reinterpret_cast<const uint8_t*>(ranges[i].second), false});
     return clipToMapped(begin, end, mapped, outBegin, outEnd);
+}
+
+std::size_t clipAllMappedTest(uintptr_t begin, uintptr_t end,
+                              const std::pair<uintptr_t, uintptr_t>* ranges,
+                              std::size_t count,
+                              std::pair<uintptr_t, uintptr_t>* outSpans,
+                              std::size_t maxOut) noexcept {
+    std::vector<ReadableRange> mapped;
+    mapped.reserve(count);
+    for (std::size_t i = 0; i < count; ++i)
+        mapped.push_back(ReadableRange{reinterpret_cast<const uint8_t*>(ranges[i].first),
+                                       reinterpret_cast<const uint8_t*>(ranges[i].second), true});
+    std::vector<ReadableRange> clipped;
+    (void)appendClippedRanges(begin, end, mapped, true, clipped);
+    const std::size_t written = clipped.size() < maxOut ? clipped.size() : maxOut;
+    for (std::size_t i = 0; i < written && outSpans != nullptr; ++i) {
+        outSpans[i] = {reinterpret_cast<uintptr_t>(clipped[i].begin),
+                       reinterpret_cast<uintptr_t>(clipped[i].end)};
+    }
+    return clipped.size();
 }
 
 std::uintptr_t scanRanges(const unsigned char* const* begins, const std::size_t* sizes,

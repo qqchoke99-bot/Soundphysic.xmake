@@ -19,6 +19,7 @@
 #include "bedrock/SignatureResolver.hpp"
 
 using sprbedrock::memory::detail::clipToMappedTest;
+using sprbedrock::memory::detail::clipAllMappedTest;
 
 namespace {
 
@@ -79,6 +80,29 @@ int main() {
         uintptr_t begin = 0, end = 0;
         clipToMappedTest(0x1000, 0x12000, mapped, 1, &begin, &end);
         expect((end - begin) > 0, "clipping must never yield an empty scan range here");
+    }
+
+    // Multi-VMA executable segment (exact Android 26.52 failure shape): first 4 KiB
+    // r-xp page, contiguous COW hooked r-xp page, ---p guard gap, and main 256 MiB
+    // .text body. Adjacent readable VMAs must coalesce so cross-page signatures match,
+    // the guard gap must stay excluded, and the trailing body must NOT be dropped.
+    {
+        const std::pair<uintptr_t, uintptr_t> mapped[] = {
+            {0x10000, 0x11000},   // initial 4 KiB page
+            {0x11000, 0x12000},   // adjacent COW page (hooked prologue)
+            // [0x12000, 0x14000) is an unreadable ---p gap
+            {0x14000, 0x900000},  // main executable text body
+            {0x950000, 0x960000}, // outside segment
+        };
+        std::pair<uintptr_t, uintptr_t> spans[8]{};
+        const std::size_t count = clipAllMappedTest(0x10000, 0x920000, mapped, 4, spans, 8);
+        expect(count == 2, "multi-VMA segment emits coalesced pre-gap + post-gap spans");
+        if (count == 2) {
+            expect(spans[0].first == 0x10000 && spans[0].second == 0x12000,
+                   "adjacent readable VMAs coalesce cleanly across page boundary");
+            expect(spans[1].first == 0x14000 && spans[1].second == 0x900000,
+                   "entire post-gap executable text range is retained and clipped at VMA end");
+        }
     }
 
     if (failures == 0) std::printf("[clip] segment clipping behaviour verified\n");

@@ -28,10 +28,17 @@ fi
 # the mod links against. Absence of any of these means the zip is a lie.
 required=(src/audio/OpenAlSoftEfx.cpp src/audio/FmodMasterEfxBridge.cpp
           src/audio/FmodSourceTap.cpp src/audio/FmodSourceOcclusion.cpp
+          src/audio/PushSourceRenderer.cpp src/bedrock/SignatureResolver.cpp
           src/bedrock/BedrockRuntime.cpp src/bedrock/Arm64Reloc.hpp src/bedrock/InlineHook.cpp
-          src/spr/AcousticEvaluator.cpp tests/CMakeLists.txt tests/efx_reverb_audible_test.cpp
-          CMakeLists.txt include/sprz/Version.hpp assets/NOTICE assets/LICENSE assets/icon.png
-          docs/SPRZ-VS-RESOUND.md docs/SPRZ-VS-SOUNDPHYSICZ.md
+          src/spr/AcousticEvaluator.cpp
+          include/spr/DirectionalRoomAnalysis.hpp include/spr/RoomAcousticController.hpp
+          include/spr/SppRoomMeasurement.hpp include/sprz/AcousticPermission.hpp
+          tests/CMakeLists.txt tests/efx_reverb_audible_test.cpp
+          tests/directional_room_controller_test.cpp
+          tests/efx_gate_lifecycle_integration_test.cpp
+          CMakeLists.txt include/sprz/Version.hpp
+          assets/NOTICE assets/LICENSE assets/SPP-LICENSE.txt assets/icon.png
+          docs/SPP-STAGE1.md docs/SPRZ-VS-RESOUND.md docs/SPRZ-VS-SOUNDPHYSICZ.md
           third_party/preloader/include/pl/Logger.hpp
           third_party/preloader/include/pl/ModMenu.hpp
           vendor/openal-soft-full/CMakeLists.txt)
@@ -41,7 +48,8 @@ for f in "${required[@]}"; do
 done
 [ "$missing" -eq 0 ] || { echo "zip: refusing to ship an incomplete source archive" >&2; exit 1; }
 
-out="/home/user/SPRZ-EFX-${ver}-source.zip"
+out="${2:-$root/backups/SPRZ-EFX-${ver}-source.zip}"
+mkdir -p "$(dirname "$out")"
 rm -f "$out"
 
 # -x patterns are matched against the paths as stored, which are prefixed with the
@@ -51,7 +59,8 @@ import os, sys, zipfile
 
 out, ver = sys.argv[1], sys.argv[2]
 base = "SPRZ-EFX-" + ver
-skip_dirs = {"build-host", "build-android", ".git", "__pycache__", ".cache", "out"}
+skip_dirs = {"build", "build-host", "build-android", "backups", "dist",
+             "deliverables", ".git", "__pycache__", ".cache", "out"}
 skip_files = {"sources_latest.tgz"}
 
 count = 0

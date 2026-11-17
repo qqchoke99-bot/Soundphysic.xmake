@@ -14,25 +14,19 @@ namespace sprbedrock::audio {
 // The master-bus path copies FMOD's already-summed stereo and processes it as one
 // signal. That cannot express per-source sends, so every sound shares one room and
 // one global direct filter. This renderer instead gives each channel its own OpenAL
-// source, its own auxiliary sends and its own measured acoustics.
+// source, its own per-source send filters and its own measured acoustics.
 //
-// The design decision that makes it safe: each source contributes only its WET
-// return. The direct path of every source is muted (AL_DIRECT_FILTER, gain 0), so
-// the renderer adds reverb and echo on top of FMOD's mix and never replaces or
-// duplicates dry audio. If the renderer fails, stalls, overruns or is compiled out,
-// the game sounds exactly like vanilla with no effects - never broken, never doubled.
-//
-// Allocation-free on the mixer thread: the mixer copies block data into a pre-sized
-// ring; the worker owns every OpenAL object.
+// Each source contributes only its WET return. The direct path of every source is
+// muted (AL_DIRECT_FILTER, gain 0), so the renderer adds reverb and echo on top of
+// FMOD's mix and never replaces or duplicates dry audio. When bridge permission is
+// withheld, pending source blocks are drained safely with zero send gain while any
+// already-accumulated effect tails decay undisturbed.
 class PushSourceRenderer final {
 public:
-    // A ceiling on simultaneously rendered sources. FMOD can have far more active
-    // channels than are worth individual EFX sends; the oldest are dropped, which
-    // costs a tail rather than the whole render.
     static constexpr std::size_t kMaxSources = 32;
-    static constexpr int kMaxFrames = 1024;
+    static constexpr int kMaxFrames = 2048;
     static constexpr int kChannels = 2;
-    static constexpr std::size_t kBatchSlots = 4;
+    static constexpr std::size_t kBatchSlots = 8;
 
     struct Block {
         std::uint32_t channelId = 0;
@@ -56,17 +50,19 @@ public:
     static void publishChannelAcoustics(std::uint32_t channelId,
                                         const spr::AcousticResult& acoustics) noexcept;
 
-    // Game thread. Ends tracking for a channel; its source is released.
+    // Game thread. Ends tracking for a channel; its source is released on the worker.
     static void retire(std::uint32_t channelId) noexcept;
 
-    // Worker thread. Renders every queued source and ADDS the wet result into `out`.
-    // Called from the bridge's worker loop, which owns the loopback context.
+    // Worker thread. Queues eligible source blocks into the shared EFX slots.
     static void pump(float* out, int frames) noexcept;
+    static void pumpGated(float* out, int frames, bool allowInput, bool reverbEnabled,
+                          bool echoEnabled, float reverbScale = 1.0f) noexcept;
 
     struct Status {
         std::uint64_t blocksSubmitted = 0;
         std::uint64_t blocksRendered = 0;
-        std::uint64_t blocksDropped = 0;   // ring full: dry audio only, no wet
+        std::uint64_t blocksDropped = 0;      // ring full: dry audio only, no wet
+        std::uint64_t blocksSuppressed = 0;   // drained silently while permission gated
         std::uint32_t liveSources = 0;
         std::uint32_t sourcesRetired = 0;
         std::uint32_t sourceCapHits = 0;

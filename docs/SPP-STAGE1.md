@@ -1,60 +1,50 @@
-# SPRZ 0.1.8.7 — SPP stage 1 source candidate
+# SPRZ 0.1.8.8 — SPP Stage 1 + Directional Room Controller + EFX Permission Gate
 
-Not an Android release. No device listening/crash testing or Android link performed.
-Original 0.1.8.6 sources remain untouched.
+Target: Minecraft Bedrock **1.26.52 / 26.52 Android arm64-v8a** (`preload-native` / LeviLauncher preloader).
+Untouched upstream baselines `SPRZ-EFX-0.1.8.6-beta-source.zip` and `SPRZ-EFX-0.1.8.7-spp-stage1-gated-source.zip` are retained separately in `backups/`.
 
-## Preserved
-FMOD/OpenAL EFX bridge architecture, existing source occlusion and Doppler paths, menu/features, dry audio route, original smoothing, original material fallback. Existing license/NOTICE files are retained, not relicensed.
+## Preserved architecture & licensing
+- Original SPRZ identity, launcher menu toggles, per-source FMOD occlusion (volume + lowpass), Doppler path, and the hybrid **FMOD master DSP -> OpenAL Soft EFX loopback** bridge are preserved.
+- Existing `assets/LICENSE` and `assets/NOTICE` remain intact and unmodified; unrelated code is not relicensed.
+- Sound Physics Perfected (`SoundPhysicsPerfected-Master` 1.17.5) Stage 1 adapter retains `Copyright (c) 2025 RedLifeDev` (MIT) in `assets/SPP-LICENSE.txt` (bundled in `.levipack` alongside `LICENSE` and `NOTICE`).
 
-## Bug fixes
-- Read native StateVector position into a 12-byte float structure, not the 24-byte acoustic double vector.
-- Restrict FMOD listener fallback to a present player and region, avoiding obvious teardown reuse.
-- Publish zero new acoustic sends on invalid inputs or region transitions while update callbacks continue, and on evaluator failure.
-- Clear cached acoustic state on bridge stop.
-- Stop the audio fallback pump overwriting measured wet strength once the driver hook is installed.
-- Use a 500ms elapsed-time room cadence instead of 30 update calls.
-- Correct scanner anchor coverage at the end of a readable range.
+## Root-cause fixes in 0.1.8.8
+1. **OpenAL EFX auxiliary-slot commit & 4-band cavern routing (`src/audio/OpenAlSoftEfx.{hpp,cpp}`)**:
+   - `configureReverbBands()`, `applyReverbShape()`, and `alsource_setEcho()` now commit updated effect properties to their live `AL_EFFECTSLOT_EFFECT` slots (OpenAL Soft updates same-type effect slots in place without clearing running reverb tails). Previously slots stayed on OpenAL default `EAXREVERB`/`ECHO` regardless of measured room geometry.
+   - `applyReverbShape()` preserves SPR's ascending early -> mid -> late -> cavern band decay/density hierarchy (`0.25x / 0.60x / 1.00x / 1.40x`) with epsilon suppression.
+   - Echo slot commits only when `echoSendGain > 1e-5` and a parameter changed, leaving decaying tails undisturbed.
+   - Late reverb send 3 combines SPR bands 2 and 3 so large caverns (> 48 m) drive the long reverb slot.
+2. **Default-silent permission gate & pure-wet additive master mix (`src/audio/FmodMasterEfxBridge.{hpp,cpp}`, `include/sprz/AcousticPermission.hpp`)**:
+   - Loopback engine initializes ready and warm (`ready != audible`) with all send gains at `0.0`, `outputPermission = 0.0`, and `AL_DIRECT_FILTER` muted so `alcRenderSamplesSOFT` emits exclusively wet EFX return while FMOD's live dry stream passes through at zero latency without delayed-block dry duplication or gain inflation.
+   - New effect input requires a fresh (`< 2.0 s`), evaluated, finite world acoustic measurement with positive energy on an enabled effect.
+   - Withdrawing permission (exiting to open terrain, world unload, null region, or stale `>= 2.0 s` measurement) silences incoming sends immediately, preserves already-generated tails across a bounded `3.0 s` window while outdoor dry sounds inject zero new reverb, and linearly fades wet output over `200 ms` to exact `0.0`.
+   - Open-area echo-only spaces (cliffs, open-top canyons, `reverb=false/echo=true`) authorize discrete echo without requiring indoor reverb. Disabling a toggle silences its send immediately; disabling both silences output immediately.
+   - `stop()` clears cached acoustics, room shape, rings, and permission gauges so restarted sessions inherit zero prior permission.
+3. **Per-source renderer gating & filter isolation (`src/audio/PushSourceRenderer.{hpp,cpp}`)**:
+   - Per-source channels now obey the bridge permission gate and reverb/echo toggles (draining queued blocks safely with zero send gain when gated).
+   - Each tracked source allocates its own reverb and echo lowpass filters rather than attaching `AL_FILTER_NULL` or mutating the shared master echo filter, and `retire()` unqueues and deletes OpenAL resources cleanly.
+4. **Android multi-VMA signature scanner (`src/bedrock/SignatureResolver.{hpp,cpp}`)**:
+   - Intersects `dl_iterate_phdr` `PT_LOAD` segments against all readable (`perms[0] == 'r'`) `/proc/self/maps` VMAs regardless of pathname (covering `extractNativeLibs="false"` APK mappings such as `split_config.arm64_v8a.apk` and anonymous COW pages created by inline hooks), coalesces adjacent readable pages so cross-page patterns match, keeps unreadable `---p` guard holes isolated, and scans all readable sub-spans of each segment instead of stopping after the first 4 KiB VMA.
+   - Preserves verified 1.26.52 AArch64 signatures and slots (`ClientInstanceUpdate`, `ClientInstance` slots 31/32, `Actor` StateVector `+0x208` 12-byte float layout, and `BlockSolid` pointer-to-integer forwarding thunk `0xfb93630` -> `BlockSource` vtable `#0x1b8`). Does **not** use the unsafe slot-54 fallback or 26.60+ offsets.
+5. **Additive directional horizontal + vertical geometry & single room controller (`include/spr/DirectionalRoomAnalysis.hpp`, `include/spr/SppRoomMeasurement.hpp`, `include/spr/RoomAcousticController.hpp`, `src/bedrock/BedrockRuntime.{hpp,cpp}`)**:
+   - Adds a deterministic, allocation-free 30-ray directional measurement alongside the original 24-ray SPR spherical probe, 16-ray SPR `AcousticEvaluator`, and 12-path SPP multi-bounce visibility model:
+     - **Horizontal wall ring**: 8 level sectors to `96 m`, opposing wall pairs, minimum lateral span, corridor length, corridor aspect ratio, and wall-clear probe source offset.
+     - **Upper-horizon ring**: 8 interleaved `+24 deg` sectors to `96 m`, distinguishing vertical cliff/wall faces from flat low porch roof undersides.
+     - **Vertical upward dome**: 9 rays (zenith + `24 deg` and `42 deg` cones) to `128 m`, distinguishing real ceilings and inward-curving domes from sheer open-top canyon walls, and recording misses explicitly as `ceilingUnresolved` (unknown beyond 128 m, never claimed as proven skylight).
+     - **Vertical downward cone**: 5 rays to `64 m` for floor clearance and drop-offs.
+   - Replaces the prior 5x256 binary roof veto with aperture-weighted Sabine decay (open boundaries act as unit-absorption `alpha = 1.0` escape surfaces) and continuous `reverbAuthority`/`echoAuthority` grading across `open_void`, `open_field`, `cliff`, `shelter`, `canyon`, `tunnel`, `enclosed_room`, and `large_cavern` (including > 48 m underground and Nether caverns, End islands, dynamic block edits, and doorway/entrance walkthroughs).
+   - `RoomAcousticController` is the sole owner of `environmentWet`, room shape, and sends on a `500 ms` steady-clock cadence; `pumpAudioWithoutHook()` attaches with `environmentWet = 0.0`.
 
-## SPP-derived integration
-Reference: supplied SoundPhysicsPerfected-Master, version 1.17.5, RaycastingHelper.java castBlueRay / calculateEnhancedReverb.
-- Listener-centred deterministic paths: 12 paths, at most 3 surface hits each.
-- Reflect direction about measured face normals; test hit-to-listener visibility.
-- Separate early/late return visibility, shaping original SPR send bands by .75 + .25 * visibility.
-- SPP-style mean visible-path-distance cubed volume estimate, adapted with cube-equivalent area and existing absorption. Blend 25% of derived decay with 75% original SPR decay.
-- Five extended roof probes veto false short-range sky classification.
-- Remains bounded, allocation-free in the new measurement, on the game thread.
+## SPP Stage 1 attribution & honest limitations
+- Derived from `SoundPhysicsPerfected-Master` 1.17.5 (`RaycastingHelper.java` listener-centred reflected paths, hit-to-listener early/late visibility split at 50 ms using full return travel at 343 m/s, and mean visible-path cube volume estimate). Copyright (c) 2025 RedLifeDev (MIT); see `assets/SPP-LICENSE.txt`.
+- First-bounce SPP reach is extended to `96 m` (subsequent bounces `48 m`, capped at 12 primary paths x 3 bounces) and blended additively with original SPR Sabine and directional aperture-Sabine rather than replacing SPR.
+- Remaining limitations:
+  - Per-block material naming and native water/skylight queries are not yet wired into `BedrockBlockWorld`; on device, solid blocks currently share a balanced default reflectivity while geometry, enclosure, corridor aspect, aperture loss, and path lengths drive room differences.
+  - Ceilings beyond `128 m` and walls beyond `96 m` are tracked as unresolved beyond range and graded from measured surfaces within range.
+  - Real Android 1.26.52 in-game listening/crash confirmation is still required to fine-tune perceived wet/decay balance and UI gate timing.
 
-This is NOT a faithful complete SPP port. Reflection classification explicitly uses seconds and the full return distance; it does not copy upstream's ticks-named speed/50ms ambiguity. Material identity, unique-surface accounting, sound relocation, propagation/permeation and Java threading are NOT ported. The 25% blend is our conservative integration policy, not an upstream SPP default. Extra casts add CPU work and require device profiling.
-
-## Remaining limitations
-- 256-block roof misses do not prove sky; any nearby overhang detected by a probe vetoes the outdoor gate and can retain effects outdoors under trees/overhangs. Native sky/dimension-aware queries remain future work.
-- Audio-worker freshness gate now expires acoustic authorization after 2 seconds without publication. New sends stop, then a bounded tail window of 3 seconds and a ~200ms exponential fade silence the wet return. These timings require on-device tuning; long natural tails may be shortened.
-- Existing material fallback treats solids alike; water detection remains unavailable.
-- No runtime SPP toggle yet; compare against the untouched original build for A/B listening.
-- Source changes to lifecycle and parameter ownership have syntax checks, not a simulated concurrent/device lifecycle test.
-- Do not use prior slot-54 ABI advice without independent re-verification.
-
-## Validation completed
-Built and ran with g++ C++20 + AddressSanitizer/UndefinedBehaviorSanitizer:
-- spp_stage1_test: float layout, enclosed room, bounded/deterministic returns, distant roof, outdoors, adapter teardown PASS.
-- environment_raycast_test PASS.
-- environment_probe_test PASS.
-- bedrock_world_adapter_test: 8 checks, 0 failures.
-- send_smoothing_test PASS.
-- signature_resolver_gap_test: 9/9 PASS.
-Host syntax-only compile of BedrockRuntime.cpp, SignatureResolver.cpp and FmodMasterEfxBridge.cpp PASS using the test logger shim. This does not verify Android/preloader ABI or final linking.
-Full CMake/OpenAL-backed suite and Android build not run.
-
-## Attribution
-SPP: Copyright (c) 2025 RedLifeDev, MIT. Full notice: assets/SPP-LICENSE.txt.
-The original project and dependency notices remain unchanged; this document makes no claim that all bundled code can be relicensed MIT.
-
-## Default-silent gate revision
-- EFX master wet blend initializes at zero; master sends are explicitly silenced at worker startup.
-- Worker requires a fresh (under 2 seconds), evaluated measurement with finite sends and positive enabled effect energy before authorizing new input.
-- Wet output fades in only after permission. On withdrawal, master sends are silenced; the wet return remains available for a bounded tail then fades to zero.
-- Queues continue draining even with zero wet output. Dry FMOD audio remains the output in the unauthorized startup state.
-- Echo-only mode now retains a return blend when reverb is disabled; reverb sends still obey their own toggle.
-- This output gate covers the combined master/per-source return, but does not redesign per-source acoustic measurement.
-- acoustic_permission_test passed with ASan/UBSan. All six previous test binaries rerun successfully; bridge syntax check passed. Full OpenAL render integration and Android build still pending.
-- Separate horizontal/vertical sector analysis is NOT implemented in this revision. Existing sphere sampling plus the stage-1 roof heuristic remain. Do not treat this revision as completion of the directional-classification redesign.
+## Validation run
+- Full host CMake/Ninja + vendored OpenAL Soft (`ALC_SOFT_loopback`) + fake FMOD suite: **37/37 CTest targets PASS**, covering default-silent startup, bit-exact dry gain preservation, invalid/NaN rejection, OpenAL slot-commit late-tail scaling, cave exit input cutoff + unchanged audible tail during loud outdoor bursts + bounded 3 s tail + 200 ms linear fade to exact zero, 2 s freshness expiry, open-cliff discrete echo, reverb/echo toggles, UI menu bypass, per-source permission gating/retirement/cap, multi-VMA COW/guard signature clipping, and all directional room geometries/transitions/block-edits/dimensions.
+- Game-thread budget benchmark (`directional_room_controller_test`): 118–232 ray segments, 1,157–16,102 voxel checks, ~15–110 us average host execution time per 500 ms update (2 Hz).
+- AddressSanitizer + UndefinedBehaviorSanitizer (`-fsanitize=address,undefined -UNDEBUG`): PASS on directional room controller, SPP stage 1, acoustic permission, multi-VMA segment clip, signature gap, Bedrock world adapter, probe, raycast, send smoothing, live multi-threaded OpenAL gate lifecycle (`core` + `tail`), and per-source renderer (`wet` + `cap`).
+- Android `arm64-v8a` NDK cross-compile & `.levipack` packaging verified via GitHub Actions workflow (`c++_static`, `-Wl,-z,max-page-size=16384`, `-Wl,--no-undefined`).

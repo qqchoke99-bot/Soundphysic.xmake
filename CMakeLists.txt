@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-set(SPRZ_VERSION "0.1.8.7" CACHE STRING "SPRZ EFX version suffix")
+set(SPRZ_VERSION "0.1.8.8-spp-stage1" CACHE STRING "SPRZ EFX version suffix")
 set(SPRZ_OUTPUT_NAME "SPRZ-EFX-${SPRZ_VERSION}-beta")
 
 option(SPRZ_BUILD_ANDROID_MOD "Build the Android mod library" ON)
@@ -70,7 +70,7 @@ if(SPRZ_BUILD_ANDROID_MOD)
     # 'pl/Logger.hpp' file not found. A source zip has to build on its own.
     target_include_directories(SPRZ PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/preloader/include)
-    target_link_options(SPRZ PRIVATE -Wl,--no-undefined)
+    target_link_options(SPRZ PRIVATE -Wl,--no-undefined -Wl,-z,max-page-size=16384)
     target_link_libraries(SPRZ PRIVATE
         preloader-link-stub
         OpenAL

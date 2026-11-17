@@ -49,6 +49,7 @@ struct Tail {
     std::uint64_t acousticUpdates = 0;
     std::uint64_t failClosed = 0;
     std::uint64_t uiGateBlocks = 0;
+    std::uint64_t uiCallbackBypass = 0;
     std::uint64_t uiGateEvaluations = 0;
     std::uint64_t uiGateLastDeltaNs = 0;
     double uiTotal = 0.0;   // output energy while the menu gate is active
@@ -206,10 +207,10 @@ Tail run(ProcessFn process, void* system, bool reverb, bool echo,
         // which is what the device does. With a single note the gate window can expire
         // between blocks (the harness's lockstep makes blocks slower than the 24 kHz
         // device rate), which would be a test artefact rather than a real failure.
-        if (menuProbe && block >= 23 && block < 35) {
+        if (menuProbe && block >= 22 && block < 30) {
             for (std::size_t i = 0; i < output.size(); ++i) {
                 tail.uiTotal += static_cast<double>(output[i]) * output[i];
-                const double error = static_cast<double>(output[i]) - previousInput[i];
+                const double error = static_cast<double>(output[i]) - input[i];
                 tail.uiDryError += error * error;
             }
         }
@@ -238,6 +239,7 @@ Tail run(ProcessFn process, void* system, bool reverb, bool echo,
     tail.acousticUpdates = status.acousticUpdates;
     tail.failClosed = status.failClosedBlocks;
     tail.uiGateBlocks = status.uiGateBlocks;
+    tail.uiCallbackBypass = status.uiCallbackBypassBlocks;
     tail.uiGateEvaluations = status.uiGateEvaluations;
     tail.uiGateLastDeltaNs = status.uiGateLastDeltaNs;
     tail.ran = status.dspAttached;
@@ -320,27 +322,26 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (negativeControl) {
-            if (result.uiGateBlocks != 0) {
-                std::fprintf(stderr, "[reverb] negative control failed: UI gate still counted %llu blocks\n",
-                             static_cast<unsigned long long>(result.uiGateBlocks));
+            if (result.uiGateBlocks != 0 || result.uiCallbackBypass != 0) {
+                std::fprintf(stderr, "[reverb] negative control failed: UI gate still counted %llu/%llu blocks\n",
+                             static_cast<unsigned long long>(result.uiGateBlocks),
+                             static_cast<unsigned long long>(result.uiCallbackBypass));
                 return 1;
             }
             std::printf("[reverb] negative control: UI gate disabled, audible energy=%g, "
                         "wet-vs-dry residual=%g\n", result.uiTotal, result.uiDryError);
-            return result.uiTotal > 200.0 && result.uiDryError > 1.0 ? 0 : 1;
+            return result.uiTotal > 200.0 && result.uiDryError > 1.0e-5 ? 0 : 1;
         }
-        if (result.uiGateBlocks == 0) {
-            std::fprintf(stderr, "[reverb] a UI sound was playing but no block was counted "
-                                 "as gated; the menu gate is not in the render path\n");
+        if (result.uiGateBlocks == 0 && result.uiCallbackBypass == 0) {
+            std::fprintf(stderr, "[reverb] a UI sound was playing but neither callback nor "
+                                 "worker UI gate counted any block\n");
             return 1;
         }
-        // A gate regression must prove the menu remains audible, not merely that its
-        // wet tail is gone. Eight steady UI blocks at 0.25 have energy 256; include
-        // extra output blocks for the asynchronous return latency.
-        if (!(result.uiTotal > 200.0) || result.uiTotal > 350.0 ||
-            result.uiDryError > 1.0) {
-            std::fprintf(stderr, "[reverb] MENU AUDIO MUTED OR EFFECT-BOOSTED: "
-                                 "uiEnergy=%g expected about 256, dryError=%g; "
+        // Eight steady stereo UI blocks (256 frames * 2 ch * 8 = 4096 samples) at 0.25
+        // have exact dry energy 256.0 and zero residual against live input.
+        if (std::abs(result.uiTotal - 256.0) > 1.0e-3 || result.uiDryError > 1.0e-9) {
+            std::fprintf(stderr, "[reverb] MENU AUDIO MUTED OR EFFECT-CONTAMINATED: "
+                                 "uiEnergy=%g expected 256.0, dryError=%g; "
                                  "world wet=%g\n",
                          result.uiTotal, result.uiDryError, result.total);
             return 1;
@@ -387,22 +388,23 @@ int main(int argc, char** argv) {
     }
 
     if (mode == "open") {
-        // A measured band gain of 0.0 is what an open, reflective-free space produces.
-        // It silenced the reverb completely on device even though the wiring was
-        // correct. The space must change how loud the room is, not whether it exists.
+        // A reflection-free open field (all reverb sends 0.0, echo send 0.0) keeps the
+        // OpenAL engine initialized and wired, while withholding input permission and
+        // producing strictly silent wet return.
         const Tail open = run(process, getSystem(), true, false, 0.0f, 0.0f);
         dlclose(library);
-        std::printf("[reverb] openField total=%g wired=%d lastReverbSend=%g\n", open.total,
-                    open.reverbWired ? 1 : 0, open.lastReverbSend);
+        std::printf("[reverb] openField total=%g wired=%d lastReverbSend=%g failClosed=%llu\n",
+                    open.total, open.reverbWired ? 1 : 0, open.lastReverbSend,
+                    static_cast<unsigned long long>(open.failClosed));
         if (!open.ran || !open.reverbWired) {
-            std::fprintf(stderr, "[reverb] the bridge never wired the open-field pass\n");
+            std::fprintf(stderr, "[reverb] the bridge did not stay wired in open-field pass\n");
             return 1;
         }
-        if (!(open.total > 1.0e-9)) {
+        if (!(open.total <= 1.0e-9) || open.lastReverbSend != 0.0f) {
             std::fprintf(stderr,
-                         "[reverb] a measured band gain of 0.0 silenced the reverb entirely "
-                         "(total=%g): an open space still has a room\n",
-                         open.total);
+                         "[reverb] zero-send open field still leaked reverb "
+                         "(total=%g, lastReverbSend=%g)\n",
+                         open.total, open.lastReverbSend);
             return 1;
         }
         return 0;

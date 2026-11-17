@@ -52,6 +52,11 @@ bool BedrockBlockWorld::solidAt(spr::BlockPos block) const noexcept {
     const auto fn = solidFunction_.load(std::memory_order_acquire);
     void* region = region_.load(std::memory_order_acquire);
     if (!fn || !region || !onGameThread()) return false;
+    if (std::abs(static_cast<long long>(block.x)) > 30'000'000LL ||
+        std::abs(static_cast<long long>(block.y)) > 4096LL ||
+        std::abs(static_cast<long long>(block.z)) > 30'000'000LL) {
+        return false;
+    }
     const std::int32_t position[3] = {block.x, block.y, block.z};
     return fn(region, position);
 }

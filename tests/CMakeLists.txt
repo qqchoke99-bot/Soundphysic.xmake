@@ -39,6 +39,7 @@ sprz_add_test(environment_probe_test)
 sprz_add_test(send_smoothing_test)
 sprz_add_test(environment_raycast_test)
 sprz_add_test(spp_stage1_test)
+sprz_add_test(directional_room_controller_test)
 sprz_add_test(acoustic_permission_test)
 target_sources(spp_stage1_test PRIVATE ../src/bedrock/BedrockBlockWorld.cpp)
 sprz_add_test(block_materials_test)
@@ -66,7 +67,8 @@ set_target_properties(fake_fmod PROPERTIES OUTPUT_NAME fmod)
 
 foreach(al_test fmod_openal_efx_bridge_test fmod_source_occlusion_test
                 openal_soft_efx_effects_test openal_soft_efx_loopback_test
-                efx_reverb_audible_test per_source_render_test aux_send_count_test
+                efx_reverb_audible_test efx_gate_lifecycle_integration_test
+                per_source_render_test aux_send_count_test
                 channel_tap_wiring_test)
     add_executable(${al_test} ${al_test}.cpp
         ../src/audio/FmodMasterEfxBridge.cpp
@@ -95,10 +97,13 @@ foreach(al_test fmod_openal_efx_bridge_test fmod_source_occlusion_test
                 "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fake_fmod>:${CMAKE_BINARY_DIR}/vendor/openal-soft-full")
         endforeach()
     elseif(al_test STREQUAL "efx_reverb_audible_test")
-        # Three passes, one process each: see the comment at the top of main(). These
-        # were previously three runs inside a single process and the later ones
-        # measured silence because a restart raced the previous worker's teardown.
-        foreach(mode wired dry open)
+        foreach(mode wired dry open nofeed menugate menugate-off)
+            add_test(NAME ${al_test}_${mode} COMMAND ${al_test} ${mode})
+            set_tests_properties(${al_test}_${mode} PROPERTIES ENVIRONMENT
+                "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fake_fmod>:${CMAKE_BINARY_DIR}/vendor/openal-soft-full")
+        endforeach()
+    elseif(al_test STREQUAL "efx_gate_lifecycle_integration_test")
+        foreach(mode core tail)
             add_test(NAME ${al_test}_${mode} COMMAND ${al_test} ${mode})
             set_tests_properties(${al_test}_${mode} PROPERTIES ENVIRONMENT
                 "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fake_fmod>:${CMAKE_BINARY_DIR}/vendor/openal-soft-full")

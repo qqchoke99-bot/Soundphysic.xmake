@@ -47,14 +47,19 @@ def package(library: Path, icon: Path, version_header: Path, license_path: Path,
     manifest = build_manifest(metadata(version_header))
     output.parent.mkdir(parents=True, exist_ok=True)
     output.unlink(missing_ok=True)
+    spp_license = license_path.parent / "SPP-LICENSE.txt"
+    expected = {"manifest.json", LIBRARY_NAME, "icon.png", "LICENSE", "NOTICE"}
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         z.writestr("manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
         z.write(library, LIBRARY_NAME)
         z.write(icon, "icon.png")
         z.write(license_path, "LICENSE")
         z.write(notice_path, "NOTICE")
+        if spp_license.is_file():
+            z.write(spp_license, "SPP-LICENSE.txt")
+            expected.add("SPP-LICENSE.txt")
     with zipfile.ZipFile(output) as z:
-        if set(z.namelist()) != {"manifest.json", LIBRARY_NAME, "icon.png", "LICENSE", "NOTICE"}:
+        if set(z.namelist()) != expected:
             raise RuntimeError("Unexpected package entries")
         parsed = json.loads(z.read("manifest.json"))
         if parsed != manifest or z.getinfo(LIBRARY_NAME).file_size != library.stat().st_size:
