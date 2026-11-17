@@ -1,0 +1,74 @@
+#pragma once
+
+#include "bedrock/BedrockBlockWorld.hpp"
+#include "spr/AcousticEvaluator.hpp"
+#include "spr/RoomAcousticController.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <thread>
+
+namespace sprbedrock::bedrock {
+
+struct RuntimeState {
+    bool hookInstalled = false;
+    bool worldAvailable = false;
+    bool haveListener = false;
+    spr::Vec3 listener{};
+    std::uint64_t frames = 0;
+};
+
+class BedrockRuntime final {
+public:
+    static BedrockRuntime& instance() noexcept;
+    bool load() noexcept;
+    bool enable() noexcept;
+    bool disable() noexcept;
+    bool unload() noexcept;
+    RuntimeState state() const noexcept;
+    BedrockBlockWorld& world() noexcept { return world_; }
+    // Invoked only by the ClientInstanceUpdate detour, on Bedrock's game thread.
+    void onClientUpdate(void* clientInstance) noexcept;
+    void pumpAudioWithoutHook() noexcept;
+    // Writes the full state table to the diagnostic log and logcat. Callable from
+    // any mod thread; the runtime only reads atomics.
+    void dumpDiagnostics(const char* reason) noexcept;
+
+private:
+    BedrockRuntime() = default;
+    void watcher() noexcept;
+    bool installHook() noexcept;
+    void removeHook() noexcept;
+
+    std::atomic<bool> loaded_{false};
+    std::atomic<bool> enabled_{false};
+    std::atomic<bool> stopWatcher_{false};
+    std::atomic<bool> hookInstalled_{false};
+    std::atomic<bool> menuRegistered_{false};
+    bool menuGaveUp_ = false;
+    int menuAttempts_ = 0;
+    static constexpr int kMenuAttemptLimit = 25; // ~5 s at the watcher cadence
+    bool audioSelfInitLogged_ = false;
+    std::uint64_t audioPumpFrame_ = 0;
+    // Watcher state: the retry loop runs every 200 ms, so diagnostics and warnings
+    // are gated on state changes instead of firing on every attempt.
+    bool diagnosedMissingModule_ = false;
+    bool diagnosedMissingSignature_ = false;
+    bool announcedScanPossible_ = false;
+    std::atomic<bool> haveListener_{false};
+    std::atomic<void*> clientInstance_{nullptr};
+    std::atomic<void*> region_{nullptr};
+    std::atomic<void*> player_{nullptr};
+    std::atomic<double> listenerX_{0.0};
+    std::atomic<double> listenerY_{0.0};
+    std::atomic<double> listenerZ_{0.0};
+    std::atomic<std::uint64_t> frames_{0};
+    std::thread watcherThread_;
+    BedrockBlockWorld world_;
+    spr::RoomAcousticController roomController_{};
+    bool hadValidAcousticInputs_ = false;
+    std::chrono::steady_clock::time_point nextMeasurement_{};
+};
+
+} // namespace sprbedrock::bedrock

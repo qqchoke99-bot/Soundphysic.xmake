@@ -1,21 +1,109 @@
-cmake_minimum_required(VERSION 3.22)
-project(sound_physics_bedrock LANGUAGES CXX)
+cmake_minimum_required(VERSION 3.20)
+project(SPRZEFX LANGUAGES CXX)
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-include(FetchContent)
-FetchContent_Declare(
-  preloader_android
-  GIT_REPOSITORY https://github.com/LiteLDev/preloader-android.git
-  GIT_TAG 0.2.2
+set(SPRZ_VERSION "0.1.8.8-spp-stage1" CACHE STRING "SPRZ EFX version suffix")
+set(SPRZ_OUTPUT_NAME "SPRZ-EFX-${SPRZ_VERSION}-beta")
+
+option(SPRZ_BUILD_ANDROID_MOD "Build the Android mod library" ON)
+option(SPRZ_BUILD_TESTS "Build the host test suite" OFF)
+
+# ---------------------------------------------------------------------------
+# Preloader link stub (soname only, never shipped)
+# ---------------------------------------------------------------------------
+add_library(preloader-link-stub SHARED tools/preloader_stub/preloader_link_stub.cpp)
+# OUTPUT_NAME drives CMake's generated -Wl,-soname, so the soname is what the
+# launcher looks for. Appending an explicit -soname here would be overwritten by
+# CMake's later flag, which is how an earlier build ended up NEEDED-ing
+# "libpreloader_stub.so" and failing to load.
+set_target_properties(preloader-link-stub PROPERTIES OUTPUT_NAME preloader)
+
+# ---------------------------------------------------------------------------
+# OpenAL Soft (vendored, static)
+# ---------------------------------------------------------------------------
+set(ALSOFT_LIBTYPE STATIC CACHE STRING "" FORCE)
+set(LIBTYPE STATIC CACHE STRING "" FORCE)
+set(ALSOFT_ENABLE_MODULES OFF CACHE BOOL "" FORCE)
+set(ALSOFT_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(ALSOFT_UTILS OFF CACHE BOOL "" FORCE)
+set(ALSOFT_TESTS OFF CACHE BOOL "" FORCE)
+set(ALSOFT_INSTALL OFF CACHE BOOL "" FORCE)
+set(ALSOFT_BACKEND_OBOE OFF CACHE BOOL "" FORCE)
+set(ALSOFT_BACKEND_OPENSL OFF CACHE BOOL "" FORCE)
+add_subdirectory(vendor/openal-soft-full EXCLUDE_FROM_ALL)
+
+# ---------------------------------------------------------------------------
+# Mod sources
+# ---------------------------------------------------------------------------
+set(SPRZ_SOURCES
+    src/audio/FmodMasterEfxBridge.cpp
+    src/audio/FmodSourceOcclusion.cpp
+    src/audio/FmodSourceTap.cpp
+    src/audio/OpenAlSoftEfx.cpp
+    src/audio/PushSourceRenderer.cpp
+    src/audio/FmodChannelTap.cpp
+    src/bedrock/BedrockBlockWorld.cpp
+    src/bedrock/BedrockRuntime.cpp
+    src/bedrock/FeatureModules.cpp
+    src/bedrock/FeatureState.cpp
+    src/bedrock/InlineHook.cpp
+    src/bedrock/ModMain.cpp
+    src/bedrock/SignatureResolver.cpp
+    src/diag/DiagLog.cpp
+    src/diag/DiagState.cpp
+    src/launcher/LauncherMenu.cpp
+    src/spr/AcousticEvaluator.cpp
 )
-FetchContent_MakeAvailable(preloader_android)
 
-add_library(sound_physics_bedrock SHARED
-  src/SoundPhysicsBedrock.cpp
-  src/SoundPhysics.cpp
-  src/SoundHooks.cpp
-)
+if(SPRZ_BUILD_ANDROID_MOD)
+    add_library(SPRZ SHARED ${SPRZ_SOURCES})
+    target_include_directories(SPRZ PRIVATE src include
+        vendor/openal-soft-full/include
+        vendor/openal-soft-full/fmt-11.2.0/include)
+    target_compile_definitions(SPRZ PRIVATE AL_LIBTYPE_STATIC AL_ALEXT_PROTOTYPES)
+    # The preloader headers are vendored at third_party/preloader/include so the tree
+    # is self-contained. They used to be pulled from a sibling reference checkout,
+    # which meant a source archive of this project could not be built outside this
+    # workspace: the include path resolved to nothing and the build died on
+    # 'pl/Logger.hpp' file not found. A source zip has to build on its own.
+    target_include_directories(SPRZ PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/preloader/include)
+    target_compile_options(SPRZ PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(SPRZ PRIVATE
+        -Wl,--no-undefined
+        -Wl,--gc-sections
+        -Wl,-z,max-page-size=16384
+        -Wl,--exclude-libs,ALL)
+    target_link_libraries(SPRZ PRIVATE
+        -Wl,--no-as-needed preloader-link-stub -Wl,--as-needed
+        OpenAL
+        dl
+        log
+        m
+        android)
+    # fmt is linked whole-archive by its target name: OpenAL Soft's static library
+    # only pulls the formatting templates it instantiates, and the preloader
+    # resolves the rest at run time. Referencing the target (not -lfmt) keeps the
+    # link path correct for the vendored copy.
+    if(TARGET alsoft::fmt)
+        target_link_libraries(SPRZ PRIVATE $<LINK_LIBRARY:WHOLE_ARCHIVE,alsoft::fmt>)
+    endif()
+    set_target_properties(SPRZ PROPERTIES
+        OUTPUT_NAME SPRZ
+        C_VISIBILITY_PRESET hidden
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+        BUILD_WITH_INSTALL_RPATH TRUE
+        INSTALL_RPATH "")
+    # The NDK Release build keeps -g; the mod is shipped stripped.
+    target_link_options(SPRZ PRIVATE -Wl,-s)
+endif()
 
-target_include_directories(sound_physics_bedrock PRIVATE src)
-target_link_libraries(sound_physics_bedrock PRIVATE preloader)
+if(SPRZ_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()

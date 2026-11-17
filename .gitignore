@@ -1,5 +1,10 @@
 build/
+build-*/
 dist/
-.vscode/
-.idea/
-*.so
+out/
+backups/
+deliverables/
+sources_latest.tgz
+__pycache__/
+*.pyc
+.cache/

@@ -1,0 +1,345 @@
+#include "audio/FmodSourceTap.hpp"
+#include "audio/FmodChannelTap.hpp"
+#include "audio/OpenAlEchoEligibility.hpp"
+
+#include "bedrock/InlineHook.hpp"
+#include "sprz/Log.hpp"
+
+#include <dlfcn.h>
+#include <link.h>
+
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string_view>
+#include <time.h>
+#include <unistd.h>
+
+namespace sprbedrock::audio {
+namespace {
+using Result = int;
+struct FmodVector { float x, y, z; };
+using PlaySoundFn = Result (*)(void*, void*, void*, bool, void**);
+using GetChannelModeFn = Result (*)(void*, unsigned int*);
+using GetSoundNameFn = Result (*)(void*, char*, int);
+using Set3DAttributesFn = Result (*)(void*, const FmodVector*, const FmodVector*);
+using Set3DListenerFn = Result (*)(void*, int, const FmodVector*, const FmodVector*,
+                                   const FmodVector*, const FmodVector*);
+
+constexpr char kPlaySoundName[] =
+    "_ZN4FMOD6System9playSoundEPNS_5SoundEPNS_12ChannelGroupEbPPNS_7ChannelE";
+constexpr char kGetChannelModeName[] = "_ZN4FMOD14ChannelControl7getModeEPj";
+constexpr char kGetSoundNameName[] = "_ZN4FMOD5Sound7getNameEPci";
+constexpr char kSetSource3DName[] =
+    "_ZN4FMOD14ChannelControl15set3DAttributesEPK11FMOD_VECTORS3_";
+constexpr char kSetListener3DName[] =
+    "_ZN4FMOD6System23set3DListenerAttributesEiPK11FMOD_VECTORS3_S3_S3_";
+
+std::mutex g_installMutex;
+void* g_library = nullptr;
+void* g_playTarget = nullptr;
+void* g_sourceTarget = nullptr;
+void* g_listenerTarget = nullptr;
+std::atomic<PlaySoundFn> g_playOriginal{nullptr};
+std::atomic<GetChannelModeFn> g_getChannelMode{nullptr};
+std::atomic<GetSoundNameFn> g_getSoundName{nullptr};
+std::atomic<Set3DAttributesFn> g_sourceOriginal{nullptr};
+std::atomic<Set3DListenerFn> g_listenerOriginal{nullptr};
+std::atomic<bool> g_installed{false};
+std::atomic<void*> g_latestSystem{nullptr};
+std::atomic<std::uint64_t> g_playCalls{0};
+std::atomic<std::uint64_t> g_sourceUpdates{0};
+std::atomic<std::uint64_t> g_listenerUpdates{0};
+std::atomic<std::uintptr_t> g_lastChannel{0};
+std::atomic<float> g_sourceX{0.0f}, g_sourceY{0.0f}, g_sourceZ{0.0f};
+std::atomic<float> g_listenerX{0.0f}, g_listenerY{0.0f}, g_listenerZ{0.0f};
+std::atomic<std::uint64_t> g_uiSoundCalls{0};
+std::atomic<std::uint64_t> g_world3DCandidates{0};
+std::atomic<std::uint64_t> g_unknownModeCalls{0};
+std::atomic<std::uint64_t> g_lastUiSoundNs{0};
+std::atomic<std::uint32_t> g_lastChannelMode{0};
+std::atomic<bool> g_modeQueryAvailable{false};
+std::atomic<bool> g_soundNameQueryAvailable{false};
+
+// Diagnostics: kept in plain memory instead of being formatted inside install(),
+// because install() can run on whichever thread first notices FMOD.
+char g_installFailure[128]{};
+std::uint32_t g_playWords[8]{};
+std::uint32_t g_sourceWords[8]{};
+std::uintptr_t g_playAddress = 0;
+std::uintptr_t g_sourceAddress = 0;
+std::uintptr_t g_listenerAddress = 0;
+std::atomic<std::uint64_t> g_fmodBase{0};
+std::atomic<std::uint64_t> g_fmodSize{0};
+
+void recordFailure(const char* text) noexcept {
+    std::snprintf(g_installFailure, sizeof(g_installFailure), "%s", text);
+}
+
+void recordWords(std::uint32_t* destination, const void* function) noexcept {
+    if (function == nullptr) {
+        std::memset(destination, 0, 8 * sizeof(std::uint32_t));
+        return;
+    }
+    std::memcpy(destination, function, 8 * sizeof(std::uint32_t));
+}
+
+std::uintptr_t addressOf(const void* function) noexcept {
+    return reinterpret_cast<std::uintptr_t>(function);
+}
+
+std::uint64_t monotonicNs() noexcept {
+    timespec now{};
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0;
+    return static_cast<std::uint64_t>(now.tv_sec) * 1'000'000'000ULL +
+           static_cast<std::uint64_t>(now.tv_nsec);
+}
+
+Result playSoundDetour(void* system, void* sound, void* group, bool paused,
+                       void** channelOut) {
+    const auto original = g_playOriginal.load(std::memory_order_acquire);
+    if (!original) return -1;
+    g_latestSystem.store(system, std::memory_order_release);
+    const Result result = original(system, sound, group, paused, channelOut);
+    if (result == 0 && channelOut && *channelOut) {
+        void* const channel = *channelOut;
+        g_lastChannel.store(reinterpret_cast<std::uintptr_t>(channel), std::memory_order_relaxed);
+        g_playCalls.fetch_add(1, std::memory_order_relaxed);
+
+        unsigned int mode = 0;
+        const auto getMode = g_getChannelMode.load(std::memory_order_acquire);
+        const bool modeKnown = getMode && getMode(channel, &mode) == 0;
+        if (modeKnown) g_lastChannelMode.store(mode, std::memory_order_relaxed);
+
+        char soundName[96]{};
+        const auto getName = g_getSoundName.load(std::memory_order_acquire);
+        bool nameKnown = false;
+        if (getName && sound &&
+            getName(sound, soundName, static_cast<int>(sizeof(soundName))) == 0) {
+            soundName[sizeof(soundName) - 1] = '\0';
+            nameKnown = true;
+        }
+        const bool uiName = nameKnown && isMenuOrUiSoundId(soundName);
+        const bool ui2D = modeKnown && (mode & kFmodMode2D) != 0;
+
+        // Attach a per-channel DSP so this channel's audio can be rendered on its own.
+        //
+        // This is the step that was missing, and it is why the per-source renderer has
+        // reported rendered=0 on every device session: FmodChannelTap::attach() existed
+        // and worked, but nothing ever called it, so no channel ever carried a tap and
+        // the renderer was never handed a single block. Per-source rendering needs
+        // positions from the world query; attaching a tap needs only the Channel pointer
+        // and the System pointer, both of which are right here.
+        //
+        // 2D/menu channels are deliberately EXCLUDED: a tap exists so a sound can be
+        // given its own room, and menu audio must never get one. Skipping them here is
+        // the per-sound decision the master bus can never make.
+        if (!(ui2D || uiName) && modeKnown) {
+            FmodChannelTap::attach(system, channel, nullptr);
+        }
+
+        if (ui2D || uiName) {
+            g_uiSoundCalls.fetch_add(1, std::memory_order_relaxed);
+            g_lastUiSoundNs.store(monotonicNs(), std::memory_order_relaxed);
+        } else if (modeKnown && (mode & kFmodMode3D) != 0) {
+            g_world3DCandidates.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            g_unknownModeCalls.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    return result;
+}
+
+Result set3DAttributesDetour(void* control, const FmodVector* position,
+                             const FmodVector* velocity) {
+    const auto original = g_sourceOriginal.load(std::memory_order_acquire);
+    if (!original) return -1;
+    const Result result = original(control, position, velocity);
+    if (result == 0 && position) {
+        g_sourceX.store(position->x, std::memory_order_relaxed);
+        g_sourceY.store(position->y, std::memory_order_relaxed);
+        g_sourceZ.store(position->z, std::memory_order_relaxed);
+        g_sourceUpdates.fetch_add(1, std::memory_order_relaxed);
+    }
+    return result;
+}
+
+Result set3DListenerDetour(void* system, int listener,
+                           const FmodVector* position, const FmodVector* velocity,
+                           const FmodVector* forward, const FmodVector* up) {
+    const auto original = g_listenerOriginal.load(std::memory_order_acquire);
+    if (!original) return -1;
+    g_latestSystem.store(system, std::memory_order_release);
+    const Result result = original(system, listener, position, velocity, forward, up);
+    if (result == 0 && position) {
+        g_listenerX.store(position->x, std::memory_order_relaxed);
+        g_listenerY.store(position->y, std::memory_order_relaxed);
+        g_listenerZ.store(position->z, std::memory_order_relaxed);
+        g_listenerUpdates.fetch_add(1, std::memory_order_relaxed);
+    }
+    return result;
+}
+
+bool installOne(void* target, void* detour, void** original) noexcept {
+    return target && sprbedrock::memory::hook(target, detour, original) == 0 && *original;
+}
+
+} // namespace
+
+bool FmodSourceTap::install() noexcept {
+    std::lock_guard<std::mutex> lock(g_installMutex);
+    if (g_installed.load(std::memory_order_acquire)) return true;
+
+    void* library = dlopen("libfmod.so", RTLD_NOW | RTLD_NOLOAD);
+    if (!library) return false;
+    auto resolve = [library](const char* name) -> void* { return dlsym(library, name); };
+    void* play = resolve(kPlaySoundName);
+    void* source3D = resolve(kSetSource3DName);
+    void* listener3D = resolve(kSetListener3DName);
+    void* getMode = resolve(kGetChannelModeName); // optional classification telemetry
+    void* getSoundName = resolve(kGetSoundNameName); // optional UI-ID blacklist
+    if (!play || !source3D || !listener3D) {
+        // This used to fail silently, which made "FMOD present but wrappers could
+        // not be resolved" impossible to act on. Name the missing symbols: a bare
+        // version bump usually renames one or two of them, and knowing which is the
+        // difference between a one-line fix and another round of guessing.
+        SPRZ_LOGW("FMOD tap: missing exported wrapper(s) playSound={} set3DAttributes={} "
+                  "set3DListenerAttributes={} (libfmod.so is mapped, so this is a symbol "
+                  "name/version mismatch, not a load-order problem)",
+                  play != nullptr, source3D != nullptr, listener3D != nullptr);
+        dlclose(library);
+        return false;
+    }
+
+    g_playAddress = addressOf(play);
+    g_sourceAddress = addressOf(source3D);
+    g_listenerAddress = addressOf(listener3D);
+    recordWords(g_playWords, play);
+    recordWords(g_sourceWords, source3D);
+
+    void* originalPlay = nullptr;
+    void* originalSource = nullptr;
+    void* originalListener = nullptr;
+    if (!installOne(play, reinterpret_cast<void*>(&playSoundDetour), &originalPlay)) {
+        recordFailure("playSound detour refused");
+        SPRZ_LOGW("FMOD tap: detour install failed on playSound at {} (see prologue words)",
+                  play);
+        dlclose(library);
+        return false;
+    }
+    if (!installOne(source3D, reinterpret_cast<void*>(&set3DAttributesDetour), &originalSource)) {
+        recordFailure("set3DAttributes detour refused");
+        SPRZ_LOGW("FMOD tap: detour install failed on set3DAttributes at {} (see prologue words)",
+                  source3D);
+        sprbedrock::memory::unhook(play, reinterpret_cast<void*>(&playSoundDetour));
+        dlclose(library);
+        return false;
+    }
+    if (!installOne(listener3D, reinterpret_cast<void*>(&set3DListenerDetour), &originalListener)) {
+        recordFailure("set3DListenerAttributes detour refused");
+        SPRZ_LOGW("FMOD tap: detour install failed on set3DListenerAttributes at {} "
+                  "(see prologue words)", listener3D);
+        sprbedrock::memory::unhook(source3D, reinterpret_cast<void*>(&set3DAttributesDetour));
+        sprbedrock::memory::unhook(play, reinterpret_cast<void*>(&playSoundDetour));
+        dlclose(library);
+        return false;
+    }
+
+    g_library = library;
+    g_playTarget = play;
+    g_sourceTarget = source3D;
+    g_listenerTarget = listener3D;
+    g_playOriginal.store(reinterpret_cast<PlaySoundFn>(originalPlay), std::memory_order_release);
+    g_getChannelMode.store(reinterpret_cast<GetChannelModeFn>(getMode), std::memory_order_release);
+    g_getSoundName.store(reinterpret_cast<GetSoundNameFn>(getSoundName), std::memory_order_release);
+    g_modeQueryAvailable.store(getMode != nullptr, std::memory_order_relaxed);
+    g_soundNameQueryAvailable.store(getSoundName != nullptr, std::memory_order_relaxed);
+    g_sourceOriginal.store(reinterpret_cast<Set3DAttributesFn>(originalSource), std::memory_order_release);
+    g_listenerOriginal.store(reinterpret_cast<Set3DListenerFn>(originalListener), std::memory_order_release);
+    g_installed.store(true, std::memory_order_release);
+    recordFailure("");
+    return true;
+}
+
+void FmodSourceTap::uninstall() noexcept {
+    std::lock_guard<std::mutex> lock(g_installMutex);
+    if (!g_installed.exchange(false, std::memory_order_acq_rel)) return;
+    if (g_listenerTarget) sprbedrock::memory::unhook(g_listenerTarget, reinterpret_cast<void*>(&set3DListenerDetour));
+    if (g_sourceTarget) sprbedrock::memory::unhook(g_sourceTarget, reinterpret_cast<void*>(&set3DAttributesDetour));
+    if (g_playTarget) sprbedrock::memory::unhook(g_playTarget, reinterpret_cast<void*>(&playSoundDetour));
+    g_listenerTarget = g_sourceTarget = g_playTarget = nullptr;
+    g_listenerOriginal.store(nullptr, std::memory_order_release);
+    g_sourceOriginal.store(nullptr, std::memory_order_release);
+    g_playOriginal.store(nullptr, std::memory_order_release);
+    g_getChannelMode.store(nullptr, std::memory_order_release);
+    g_getSoundName.store(nullptr, std::memory_order_release);
+    g_modeQueryAvailable.store(false, std::memory_order_relaxed);
+    g_soundNameQueryAvailable.store(false, std::memory_order_relaxed);
+    if (g_library) dlclose(g_library);
+    g_library = nullptr;
+}
+
+void* FmodSourceTap::latestChannel() noexcept {
+    return reinterpret_cast<void*>(g_lastChannel.load(std::memory_order_relaxed));
+}
+
+void* FmodSourceTap::latestSystem() noexcept {
+    return g_latestSystem.load(std::memory_order_acquire);
+}
+
+bool FmodSourceTap::uiRecentlyPlayed(std::uint64_t windowNs) noexcept {
+    const std::uint64_t last = g_lastUiSoundNs.load(std::memory_order_relaxed);
+    if (last == 0) return false;
+    const std::uint64_t now = monotonicNs();
+    if (now < last) return false;      // clock went backwards; treat as quiet
+    return (now - last) <= windowNs;
+}
+
+std::uint64_t FmodSourceTap::nowMonotonicNs() noexcept { return monotonicNs(); }
+
+std::uint64_t FmodSourceTap::lastUiSoundNs() noexcept {
+    return g_lastUiSoundNs.load(std::memory_order_relaxed);
+}
+
+#if defined(SPRZ_HOST_TEST)
+void FmodSourceTap::noteUiSoundForTest() noexcept {
+    g_uiSoundCalls.fetch_add(1, std::memory_order_relaxed);
+    g_lastUiSoundNs.store(monotonicNs(), std::memory_order_relaxed);
+}
+#endif
+
+bool FmodSourceTap::installed() noexcept {
+    return g_installed.load(std::memory_order_acquire);
+}
+
+FmodSourceTapSnapshot FmodSourceTap::snapshot() noexcept {
+    FmodSourceTapSnapshot snapshot;
+    snapshot.playSoundCalls = g_playCalls.load(std::memory_order_relaxed);
+    snapshot.positionedSources = g_sourceUpdates.load(std::memory_order_relaxed);
+    snapshot.listenerUpdates = g_listenerUpdates.load(std::memory_order_relaxed);
+    snapshot.lastChannel = g_lastChannel.load(std::memory_order_relaxed);
+    snapshot.sourceX = g_sourceX.load(std::memory_order_relaxed);
+    snapshot.sourceY = g_sourceY.load(std::memory_order_relaxed);
+    snapshot.sourceZ = g_sourceZ.load(std::memory_order_relaxed);
+    snapshot.listenerX = g_listenerX.load(std::memory_order_relaxed);
+    snapshot.listenerY = g_listenerY.load(std::memory_order_relaxed);
+    snapshot.listenerZ = g_listenerZ.load(std::memory_order_relaxed);
+    snapshot.uiSoundCalls = g_uiSoundCalls.load(std::memory_order_relaxed);
+    snapshot.explicit3DWorldCandidates = g_world3DCandidates.load(std::memory_order_relaxed);
+    snapshot.unknownModeCalls = g_unknownModeCalls.load(std::memory_order_relaxed);
+    snapshot.lastUiSoundNs = g_lastUiSoundNs.load(std::memory_order_relaxed);
+    snapshot.lastChannelMode = g_lastChannelMode.load(std::memory_order_relaxed);
+    snapshot.modeQueryAvailable = g_modeQueryAvailable.load(std::memory_order_relaxed);
+    snapshot.soundNameQueryAvailable = g_soundNameQueryAvailable.load(std::memory_order_relaxed);
+    std::snprintf(snapshot.installFailure, sizeof(snapshot.installFailure), "%s",
+                  g_installFailure);
+    std::memcpy(snapshot.playSoundWords, g_playWords, sizeof(snapshot.playSoundWords));
+    std::memcpy(snapshot.set3DAttributesWords, g_sourceWords,
+                sizeof(snapshot.set3DAttributesWords));
+    snapshot.playSoundAddress = g_playAddress;
+    snapshot.set3DAttributesAddress = g_sourceAddress;
+    snapshot.listenerAddress = g_listenerAddress;
+    return snapshot;
+}
+
+} // namespace sprbedrock::audio
