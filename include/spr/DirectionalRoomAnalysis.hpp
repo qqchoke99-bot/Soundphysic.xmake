@@ -1,6 +1,6 @@
 #pragma once
 
-// Additive directional room analysis for SPRZ: measures horizontal wall sectors,
+// Additive directional room analysis for SPZR: measures horizontal wall sectors,
 // corridor length/width, upper-horizon rim enclosure, overhead ceiling height and
 // coverage, and downward floor distance separately alongside the original spherical
 // SPR probe and SPP multi-bounce visibility model.

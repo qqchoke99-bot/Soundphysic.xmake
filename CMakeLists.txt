@@ -1,16 +1,16 @@
 cmake_minimum_required(VERSION 3.20)
-project(SPRZEFX LANGUAGES CXX)
+project(SPZREFX LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-set(SPRZ_VERSION "0.1.8.9-spp-stage1" CACHE STRING "SPRZ EFX version suffix")
-set(SPRZ_OUTPUT_NAME "SPRZ-EFX-${SPRZ_VERSION}-beta")
+set(SPZR_VERSION "0.1.8.9-spp-stage1" CACHE STRING "SPZR EFX version suffix")
+set(SPZR_OUTPUT_NAME "SPZR-EFX-${SPZR_VERSION}-beta")
 
-option(SPRZ_BUILD_ANDROID_MOD "Build the Android mod library" ON)
-option(SPRZ_BUILD_TESTS "Build the host test suite" OFF)
+option(SPZR_BUILD_ANDROID_MOD "Build the Android mod library" ON)
+option(SPZR_BUILD_TESTS "Build the host test suite" OFF)
 
 # ---------------------------------------------------------------------------
 # Preloader link stub (soname only, never shipped)
@@ -39,7 +39,7 @@ add_subdirectory(vendor/openal-soft-full EXCLUDE_FROM_ALL)
 # ---------------------------------------------------------------------------
 # Mod sources
 # ---------------------------------------------------------------------------
-set(SPRZ_SOURCES
+set(SPZR_SOURCES
     src/audio/FmodMasterEfxBridge.cpp
     src/audio/FmodSourceOcclusion.cpp
     src/audio/FmodSourceTap.cpp
@@ -59,26 +59,26 @@ set(SPRZ_SOURCES
     src/spr/AcousticEvaluator.cpp
 )
 
-if(SPRZ_BUILD_ANDROID_MOD)
-    add_library(SPRZ SHARED ${SPRZ_SOURCES})
-    target_include_directories(SPRZ PRIVATE src include
+if(SPZR_BUILD_ANDROID_MOD)
+    add_library(SPZR SHARED ${SPZR_SOURCES})
+    target_include_directories(SPZR PRIVATE src include
         vendor/openal-soft-full/include
         vendor/openal-soft-full/fmt-11.2.0/include)
-    target_compile_definitions(SPRZ PRIVATE AL_LIBTYPE_STATIC AL_ALEXT_PROTOTYPES)
+    target_compile_definitions(SPZR PRIVATE AL_LIBTYPE_STATIC AL_ALEXT_PROTOTYPES)
     # The preloader headers are vendored at third_party/preloader/include so the tree
     # is self-contained. They used to be pulled from a sibling reference checkout,
     # which meant a source archive of this project could not be built outside this
     # workspace: the include path resolved to nothing and the build died on
     # 'pl/Logger.hpp' file not found. A source zip has to build on its own.
-    target_include_directories(SPRZ PRIVATE
+    target_include_directories(SPZR PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/preloader/include)
-    target_compile_options(SPRZ PRIVATE -ffunction-sections -fdata-sections)
-    target_link_options(SPRZ PRIVATE
+    target_compile_options(SPZR PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(SPZR PRIVATE
         -Wl,--no-undefined
         -Wl,--gc-sections
         -Wl,-z,max-page-size=16384
         -Wl,--exclude-libs,ALL)
-    target_link_libraries(SPRZ PRIVATE
+    target_link_libraries(SPZR PRIVATE
         -Wl,--no-as-needed preloader-link-stub -Wl,--as-needed
         OpenAL
         dl
@@ -90,20 +90,20 @@ if(SPRZ_BUILD_ANDROID_MOD)
     # resolves the rest at run time. Referencing the target (not -lfmt) keeps the
     # link path correct for the vendored copy.
     if(TARGET alsoft::fmt)
-        target_link_libraries(SPRZ PRIVATE $<LINK_LIBRARY:WHOLE_ARCHIVE,alsoft::fmt>)
+        target_link_libraries(SPZR PRIVATE $<LINK_LIBRARY:WHOLE_ARCHIVE,alsoft::fmt>)
     endif()
-    set_target_properties(SPRZ PROPERTIES
-        OUTPUT_NAME SPRZ
+    set_target_properties(SPZR PROPERTIES
+        OUTPUT_NAME SPZR
         C_VISIBILITY_PRESET hidden
         CXX_VISIBILITY_PRESET hidden
         VISIBILITY_INLINES_HIDDEN ON
         BUILD_WITH_INSTALL_RPATH TRUE
         INSTALL_RPATH "")
     # The NDK Release build keeps -g; the mod is shipped stripped.
-    target_link_options(SPRZ PRIVATE -Wl,-s)
+    target_link_options(SPZR PRIVATE -Wl,-s)
 endif()
 
-if(SPRZ_BUILD_TESTS)
+if(SPZR_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
 endif()

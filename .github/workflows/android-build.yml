@@ -11,12 +11,12 @@ permissions:
   contents: write
 
 concurrency:
-  group: sprz-android-${{ github.ref }}
+  group: spzr-android-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build-android:
-    name: SPRZ Android arm64-v8a + LeviPack
+    name: SPZR Android arm64-v8a + LeviPack
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -27,12 +27,12 @@ jobs:
         id: meta
         run: |
           set -euo pipefail
-          ver="$(grep -oE '"0\.[0-9]+\.[0-9]+\.[0-9]+[^"]*"' include/sprz/Version.hpp | head -1 | tr -d '"')"
+          ver="$(grep -oE '"0\.[0-9]+\.[0-9]+\.[0-9]+[^"]*"' include/spzr/Version.hpp | head -1 | tr -d '"')"
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           mkdir -p dist
-          bash scripts/ship_source_zip.sh "$ver" "$PWD/dist/SPRZ-EFX-${ver}-source.zip"
+          bash scripts/ship_source_zip.sh "$ver" "$PWD/dist/SPZR-EFX-${ver}-source.zip"
 
-      - name: Configure & build libSPRZ.so (arm64-v8a)
+      - name: Configure & build libSPZR.so (arm64-v8a)
         run: |
           set -uo pipefail
           emit_err() {
@@ -60,22 +60,22 @@ jobs:
             -DANDROID_PLATFORM=android-28 \
             -DANDROID_STL=c++_static \
             -DCMAKE_BUILD_TYPE=Release \
-            -DSPRZ_BUILD_ANDROID_MOD=ON \
-            -DSPRZ_BUILD_TESTS=OFF >> dist/build.log 2>&1 || { tail -n 80 dist/build.log; emit_err dist/build.log; exit 1; }
+            -DSPZR_BUILD_ANDROID_MOD=ON \
+            -DSPZR_BUILD_TESTS=OFF >> dist/build.log 2>&1 || { tail -n 80 dist/build.log; emit_err dist/build.log; exit 1; }
 
-          cmake --build build-android --target SPRZ --parallel >> dist/build.log 2>&1 || { tail -n 80 dist/build.log; emit_err dist/build.log; exit 1; }
+          cmake --build build-android --target SPZR --parallel >> dist/build.log 2>&1 || { tail -n 80 dist/build.log; emit_err dist/build.log; exit 1; }
 
-          cp build-android/libSPRZ.so dist/libSPRZ.so
+          cp build-android/libSPZR.so dist/libSPZR.so
           READELF="$(find "$NDK/toolchains/llvm/prebuilt" -name llvm-readelf | head -n 1)"
           {
             echo "NDK=$NDK"
-            "$READELF" -h -l -d dist/libSPRZ.so
+            "$READELF" -h -l -d dist/libSPZR.so
             echo "=== EXPORTED DYNAMIC SYMBOLS ==="
-            "$READELF" --dyn-syms dist/libSPRZ.so | awk 'NR<=3 || $7 != "UND"'
+            "$READELF" --dyn-syms dist/libSPZR.so | awk 'NR<=3 || $7 != "UND"'
           } > dist/elf-report.txt 2>&1
           cat dist/elf-report.txt
 
-          python3 - dist/libSPRZ.so dist/elf-report.txt <<'PY' || { emit_err dist/elf-report.txt; exit 1; }
+          python3 - dist/libSPZR.so dist/elf-report.txt <<'PY' || { emit_err dist/elf-report.txt; exit 1; }
           import pathlib, re, struct, sys
           data = pathlib.Path(sys.argv[1]).read_bytes()
           report = pathlib.Path(sys.argv[2]).read_text()
@@ -110,20 +110,20 @@ jobs:
           set -euo pipefail
           ver="${{ steps.meta.outputs.version }}"
           python3 scripts/package_levipack.py \
-            --library dist/libSPRZ.so \
+            --library dist/libSPZR.so \
             --icon assets/icon.png \
-            --version-header include/sprz/Version.hpp \
+            --version-header include/spzr/Version.hpp \
             --license assets/LICENSE \
             --notice assets/NOTICE \
-            --output "dist/SPRZ-EFX-${ver}.levipack"
-          (cd dist && sha256sum libSPRZ.so "SPRZ-EFX-${ver}.levipack" "SPRZ-EFX-${ver}-source.zip" > SHA256SUMS.txt)
+            --output "dist/SPZR-EFX-${ver}.levipack"
+          (cd dist && sha256sum libSPZR.so "SPZR-EFX-${ver}.levipack" "SPZR-EFX-${ver}-source.zip" > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
           python3 - "$ver" "${{ github.repository }}" <<'PY'
           import base64, json, os, pathlib, subprocess, sys
           ver, repo = sys.argv[1], sys.argv[2]
           out = {"version": ver, "files": {}}
-          for name in ["libSPRZ.so", f"SPRZ-EFX-{ver}.levipack", "elf-report.txt", "SHA256SUMS.txt"]:
+          for name in ["libSPZR.so", f"SPZR-EFX-{ver}.levipack", "elf-report.txt", "SHA256SUMS.txt"]:
               p = pathlib.Path("dist") / name
               raw = p.read_bytes()
               payload = json.dumps({"content": base64.b64encode(raw).decode(), "encoding": "base64"})
@@ -140,25 +140,25 @@ jobs:
       - name: Upload Android build & source artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: SPRZ-EFX-${{ steps.meta.outputs.version }}-android-arm64
+          name: SPZR-EFX-${{ steps.meta.outputs.version }}-android-arm64
           path: |
-            dist/libSPRZ.so
-            dist/SPRZ-EFX-${{ steps.meta.outputs.version }}.levipack
-            dist/SPRZ-EFX-${{ steps.meta.outputs.version }}-source.zip
+            dist/libSPZR.so
+            dist/SPZR-EFX-${{ steps.meta.outputs.version }}.levipack
+            dist/SPZR-EFX-${{ steps.meta.outputs.version }}-source.zip
             dist/SHA256SUMS.txt
             dist/elf-report.txt
           if-no-files-found: error
           retention-days: 30
 
   test-host:
-    name: SPRZ Host CTest Suite (37 tests)
+    name: SPZR Host CTest Suite (38 tests)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Configure, build & run 37 host tests
+      - name: Configure, build & run 38 host tests
         env:
           ALSOFT_DRIVERS: "null"
         run: |
@@ -173,8 +173,8 @@ jobs:
           }
           cmake -S . -B build-host -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DSPRZ_BUILD_ANDROID_MOD=OFF \
-            -DSPRZ_BUILD_TESTS=ON > host.log 2>&1 || { tail -n 80 host.log; emit_err host.log; exit 1; }
+            -DSPZR_BUILD_ANDROID_MOD=OFF \
+            -DSPZR_BUILD_TESTS=ON > host.log 2>&1 || { tail -n 80 host.log; emit_err host.log; exit 1; }
           cmake --build build-host --parallel >> host.log 2>&1 || { tail -n 80 host.log; emit_err host.log; exit 1; }
           ctest --test-dir build-host -j1 --output-on-failure > ctest.log 2>&1 || { cat ctest.log; emit_err ctest.log; exit 1; }
           tail -n 45 ctest.log

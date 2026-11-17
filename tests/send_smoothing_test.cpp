@@ -1,9 +1,9 @@
 #include <cmath>
 #include <cstdio>
-#include "sprz/SendSmoothing.hpp"
+#include "spzr/SendSmoothing.hpp"
 
 int main() {
-    using sprz::audio::smoothSend;
+    using spzr::audio::smoothSend;
     int failures = 0;
     const auto expect = [&](bool ok, const char* message) {
         if (!ok) { std::fprintf(stderr, "[send-smoothing] FAILED: %s\n", message); ++failures; }

@@ -3,7 +3,7 @@
 #include "audio/OpenAlEchoEligibility.hpp"
 
 #include "bedrock/InlineHook.hpp"
-#include "sprz/Log.hpp"
+#include "spzr/Log.hpp"
 
 #include <dlfcn.h>
 #include <link.h>
@@ -211,7 +211,7 @@ bool FmodSourceTap::install() noexcept {
         // not be resolved" impossible to act on. Name the missing symbols: a bare
         // version bump usually renames one or two of them, and knowing which is the
         // difference between a one-line fix and another round of guessing.
-        SPRZ_LOGW("FMOD tap: missing exported wrapper(s) playSound={} set3DAttributes={} "
+        SPZR_LOGW("FMOD tap: missing exported wrapper(s) playSound={} set3DAttributes={} "
                   "set3DListenerAttributes={} (libfmod.so is mapped, so this is a symbol "
                   "name/version mismatch, not a load-order problem)",
                   play != nullptr, source3D != nullptr, listener3D != nullptr);
@@ -237,14 +237,14 @@ bool FmodSourceTap::install() noexcept {
 
     if (!installOne(play, reinterpret_cast<void*>(&playSoundDetour), &g_playOriginalRaw)) {
         recordFailure("playSound detour refused");
-        SPRZ_LOGW("FMOD tap: detour install failed on playSound at {} (see prologue words)",
+        SPZR_LOGW("FMOD tap: detour install failed on playSound at {} (see prologue words)",
                   play);
         dlclose(library);
         return false;
     }
     if (!installOne(source3D, reinterpret_cast<void*>(&set3DAttributesDetour), &g_sourceOriginalRaw)) {
         recordFailure("set3DAttributes detour refused");
-        SPRZ_LOGW("FMOD tap: detour install failed on set3DAttributes at {} (see prologue words)",
+        SPZR_LOGW("FMOD tap: detour install failed on set3DAttributes at {} (see prologue words)",
                   source3D);
         sprbedrock::memory::unhook(play, reinterpret_cast<void*>(&playSoundDetour));
         __atomic_store_n(&g_playOriginalRaw, nullptr, __ATOMIC_RELEASE);
@@ -253,7 +253,7 @@ bool FmodSourceTap::install() noexcept {
     }
     if (!installOne(listener3D, reinterpret_cast<void*>(&set3DListenerDetour), &g_listenerOriginalRaw)) {
         recordFailure("set3DListenerAttributes detour refused");
-        SPRZ_LOGW("FMOD tap: detour install failed on set3DListenerAttributes at {} "
+        SPZR_LOGW("FMOD tap: detour install failed on set3DListenerAttributes at {} "
                   "(see prologue words)", listener3D);
         sprbedrock::memory::unhook(source3D, reinterpret_cast<void*>(&set3DAttributesDetour));
         sprbedrock::memory::unhook(play, reinterpret_cast<void*>(&playSoundDetour));
@@ -313,7 +313,7 @@ std::uint64_t FmodSourceTap::lastUiSoundNs() noexcept {
     return g_lastUiSoundNs.load(std::memory_order_relaxed);
 }
 
-#if defined(SPRZ_HOST_TEST)
+#if defined(SPZR_HOST_TEST)
 void FmodSourceTap::noteUiSoundForTest() noexcept {
     g_uiSoundCalls.fetch_add(1, std::memory_order_relaxed);
     g_lastUiSoundNs.store(monotonicNs(), std::memory_order_relaxed);

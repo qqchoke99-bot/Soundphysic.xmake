@@ -1,4 +1,4 @@
-#include "sprz/DiagLog.hpp"
+#include "spzr/DiagLog.hpp"
 
 #include <sys/utsname.h>
 #include <time.h>
@@ -10,13 +10,13 @@
 #include <string>
 #include <vector>
 
-namespace sprz::diag {
+namespace spzr::diag {
 namespace {
 
 constexpr std::size_t kBufferLines = 512;
 constexpr std::size_t kFlushIntervalMs = 1500;
-constexpr const char* kFileName = "sprz-log.txt";
-constexpr const char* kPrevFileName = "sprz-log.prev.txt";
+constexpr const char* kFileName = "spzr-log.txt";
+constexpr const char* kPrevFileName = "spzr-log.prev.txt";
 
 std::mutex g_mutex;
 std::string g_directory;
@@ -147,4 +147,4 @@ void flushIfDue() noexcept {
     flushLocked();
 }
 
-} // namespace sprz::diag
+} // namespace spzr::diag

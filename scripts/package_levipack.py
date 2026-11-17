@@ -10,7 +10,7 @@ VALUE_PATTERN = re.compile(
     r'^\s*inline\s+constexpr\s+std::string_view\s+'
     r'(Name|Author|Description|Version)\s*=\s*"((?:\\.|[^"\\])*)";\s*$'
 )
-LIBRARY_NAME = "libSPRZ.so"
+LIBRARY_NAME = "libSPZR.so"
 
 
 def metadata(path: Path) -> dict:

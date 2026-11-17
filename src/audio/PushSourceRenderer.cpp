@@ -13,7 +13,7 @@
 #include <vector>
 
 #include "OpenAlSoftEfx.hpp"
-#include "sprz/Log.hpp"
+#include "spzr/Log.hpp"
 
 namespace sprbedrock::audio {
 namespace {
@@ -282,7 +282,7 @@ bool PushSourceRenderer::start(int sampleRate) noexcept {
         g_byChannel.clear();
     }
     g_running.store(true, std::memory_order_release);
-    SPRZ_LOGI("per-source renderer started (rate={} Hz, cap={} sources)", sampleRate,
+    SPZR_LOGI("per-source renderer started (rate={} Hz, cap={} sources)", sampleRate,
               static_cast<int>(kMaxSources));
     return true;
 }
@@ -305,7 +305,7 @@ void PushSourceRenderer::stop() noexcept {
     }
     g_batch.reset();
     g_pcm.clear();
-    SPRZ_LOGI("per-source renderer stopped (rendered={}, suppressed={}, dropped={}, retired={})",
+    SPZR_LOGI("per-source renderer stopped (rendered={}, suppressed={}, dropped={}, retired={})",
               static_cast<unsigned long long>(g_rendered.load()),
               static_cast<unsigned long long>(g_suppressed.load()),
               static_cast<unsigned long long>(g_dropped.load()),

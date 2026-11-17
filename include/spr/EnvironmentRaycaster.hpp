@@ -5,7 +5,7 @@
 // This is the part of upstream SoundPhysics that actually looks at the world: cast a
 // fan of rays out from the listener, see what they hit and how far away it is, and
 // reduce that to a description of the space. Upstream does it against Java's
-// BlockGetter; this does it against SPRZ's IBlockWorld, so the same physics runs on any
+// BlockGetter; this does it against SPZR's IBlockWorld, so the same physics runs on any
 // platform that can answer "what is at this block".
 //
 // Why this exists as a separate translation unit rather than inside the evaluator:

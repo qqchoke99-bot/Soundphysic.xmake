@@ -9,11 +9,11 @@
 # sources you just built are in a tarball that somebody has listed back out.
 #
 # Usage: scripts/snapshot_sources.sh [version]
-#   version defaults to whatever include/sprz/Version.hpp says.
+#   version defaults to whatever include/spzr/Version.hpp says.
 #
 # Writes:
-#   /home/user/sprz_backup/sources_<ver>.tgz   full tree, no build dirs
-#   /home/user/sprz_backup/sources_latest.tgz  copy of the above
+#   /home/user/spzr_backup/sources_<ver>.tgz   full tree, no build dirs
+#   /home/user/spzr_backup/sources_latest.tgz  copy of the above
 #   prints the file list count and the sha256 so the caller can paste it into a report.
 
 set -euo pipefail
@@ -23,7 +23,7 @@ cd "$root"
 
 ver="${1:-}"
 if [ -z "$ver" ]; then
-    ver="$(grep -oE '"0\.[0-9]+\.[0-9]+\.[0-9]+[^"]*"' include/sprz/Version.hpp | head -1 | tr -d '"')"
+    ver="$(grep -oE '"0\.[0-9]+\.[0-9]+\.[0-9]+[^"]*"' include/spzr/Version.hpp | head -1 | tr -d '"')"
 fi
 if [ -z "$ver" ]; then
     echo "snapshot: cannot determine version" >&2
@@ -36,8 +36,8 @@ fi
 required=(src/audio/OpenAlSoftEfx.cpp src/audio/FmodMasterEfxBridge.cpp
           src/bedrock/BedrockRuntime.cpp src/bedrock/Arm64Reloc.hpp src/bedrock/InlineHook.cpp
           src/spr/AcousticEvaluator.cpp tests/CMakeLists.txt tests/efx_reverb_audible_test.cpp
-          CMakeLists.txt include/sprz/Version.hpp assets/NOTICE assets/LICENSE assets/icon.png
-          docs/SPRZ-VS-RESOUND.md docs/SPRZ-VS-SOUNDPHYSICZ.md)
+          CMakeLists.txt include/spzr/Version.hpp assets/NOTICE assets/LICENSE assets/icon.png
+          docs/SPZR-VS-RESOUND.md docs/SPZR-VS-SOUNDPHYSICZ.md)
 missing=0
 for f in "${required[@]}"; do
     [ -e "$f" ] || { echo "snapshot: MISSING $f" >&2; missing=1; }
@@ -53,7 +53,7 @@ tmp="${out}.tmp"
 
 tar czf "$tmp" \
     --exclude=build --exclude=build-host --exclude=build-android \
-    --exclude=backups --exclude=dist --exclude=deliverables --exclude=out \
+    --exclude=backups --exclude=dist --exclude=deliverables --exclude=release --exclude=out \
     --exclude=vendor/openal-soft --exclude=vendor/openal-soft-full \
     --exclude=.git --exclude=__pycache__ \
     .
@@ -84,6 +84,6 @@ echo "snapshot: sha256=$(sha256sum "$out" | cut -d' ' -f1)"
 # The vendored OpenAL tree is excluded above because it is large and pristine; it has
 # its own archive. Warn loudly if that archive is gone, since vendor/ alone will not
 # rebuild the mod.
-if [ ! -s /home/user/sprz_backup/openal-full.tgz ]; then
+if [ ! -s /home/user/spzr_backup/openal-full.tgz ]; then
     echo "snapshot: WARNING openal-full.tgz is missing; vendor/ would not be restorable" >&2
 fi

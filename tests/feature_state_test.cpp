@@ -38,6 +38,6 @@ int main() {
     state.setOcclusionVolume(true);
     state.setSoundOcclusion(true);
     state.setOcclusionLowpass(true);
-    std::printf("SPRZ feature state: %d checks, %d failures\n", checks, failures);
+    std::printf("SPZR feature state: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

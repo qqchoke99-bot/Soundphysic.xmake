@@ -54,6 +54,6 @@ int main() {
     in.openArea = true;
     check(!shouldApplyOpenAlEcho(in), "open area does not receive Echo");
 
-    std::printf("SPRZ OpenAL Echo eligibility: %d checks, %d failures\n", checks, failures);
+    std::printf("SPZR OpenAL Echo eligibility: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

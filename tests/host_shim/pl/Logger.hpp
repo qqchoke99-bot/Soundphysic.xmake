@@ -1,6 +1,6 @@
 #pragma once
-// Host stand-in for the preloader logger. Engine TUs compiled with SPRZ_HOST_TEST
-// route through sprz/Log.hpp instead, so this only has to satisfy the few TUs
+// Host stand-in for the preloader logger. Engine TUs compiled with SPZR_HOST_TEST
+// route through spzr/Log.hpp instead, so this only has to satisfy the few TUs
 // that still include <pl/Logger.hpp> directly.
 #include <cstdio>
 #include <string_view>

@@ -8,7 +8,7 @@
 
 #include "FmodDspAbi.hpp"
 #include "PushSourceRenderer.hpp"
-#include "sprz/Log.hpp"
+#include "spzr/Log.hpp"
 
 namespace sprbedrock::audio {
 namespace {
@@ -98,7 +98,7 @@ Result createCallback(DspState* state) noexcept {
 DspDescription makeDescription() noexcept {
     DspDescription description{};
     description.pluginSdkVersion = kPluginSdkVersion;
-    std::strncpy(description.name, "SPRZ Channel Tap", 31);
+    std::strncpy(description.name, "SPZR Channel Tap", 31);
     description.version = 1;
     description.numInputBuffers = 1;
     description.numOutputBuffers = 1;

@@ -28,7 +28,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-namespace sprz::mem {
+namespace spzr::mem {
 
 constexpr std::size_t kMaxSafeReadBytes = 256;
 
@@ -245,4 +245,4 @@ inline bool safeReadField(const void* object, std::size_t byteOffset, T& out) no
     return safeReadValue<T>(reinterpret_cast<const void*>(base + byteOffset), out);
 }
 
-} // namespace sprz::mem
+} // namespace spzr::mem

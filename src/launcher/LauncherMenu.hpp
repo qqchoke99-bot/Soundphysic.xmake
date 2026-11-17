@@ -8,9 +8,9 @@
 
 #include <string_view>
 
-namespace sprz::launcher {
+namespace spzr::launcher {
 
-// Registers the five SPRZ cards with the launcher's mod menu.
+// Registers the five SPZR cards with the launcher's mod menu.
 // Returns false if the launcher's registerModule could not be resolved; the
 // caller treats that as a soft failure (audio toggles stay at their defaults).
 bool registerLauncherMenu() noexcept;
@@ -27,4 +27,4 @@ void unregisterLauncherMenu() noexcept;
 // `fallback` when the launcher cannot be queried.
 bool configValue(std::string_view moduleId, std::string_view key, bool fallback) noexcept;
 
-} // namespace sprz::launcher
+} // namespace spzr::launcher

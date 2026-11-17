@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace sprz::audio {
+namespace spzr::audio {
 
 // First-order send ramp. A slower falling time constant avoids a step change at a
 // cave exit; the effect itself is never touched, so its accumulated tail can ring out.
@@ -21,4 +21,4 @@ inline float smoothSend(float current, float target, float deltaSeconds,
     return current + (target - current) * alpha;
 }
 
-} // namespace sprz::audio
+} // namespace spzr::audio

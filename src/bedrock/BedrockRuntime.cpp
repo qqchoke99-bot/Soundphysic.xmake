@@ -11,9 +11,9 @@
 #include "spr/EnvironmentRaycaster.hpp"
 #include "spr/SppRoomMeasurement.hpp"
 #include "bedrock/GamePosition.hpp"
-#include "sprz/DiagLog.hpp"
-#include "sprz/Log.hpp"
-#include "sprz/SafeRead.hpp"
+#include "spzr/DiagLog.hpp"
+#include "spzr/Log.hpp"
+#include "spzr/SafeRead.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -79,23 +79,23 @@ std::atomic<bool> g_fmodTapFailureLogged{false};
 
 bool safeRead(const void* remote, void* local, std::size_t bytes,
               std::size_t alignment = 1) noexcept {
-    return sprz::mem::safeRead(remote, local, bytes, alignment);
+    return spzr::mem::safeRead(remote, local, bytes, alignment);
 }
 
 template <typename T>
 bool safeValue(const void* remote, T& out) noexcept {
-    return sprz::mem::safeReadValue<T>(remote, out);
+    return spzr::mem::safeReadValue<T>(remote, out);
 }
 
 template <typename T>
 bool safeField(const void* base, std::size_t offset, T& out) noexcept {
-    return sprz::mem::safeReadField<T>(base, offset, out);
+    return spzr::mem::safeReadField<T>(base, offset, out);
 }
 
 bool validObjectInstance(const void* instance, void**& vtableOut) noexcept {
     vtableOut = nullptr;
     if (!safeValue(instance, vtableOut)) return false;
-    return sprz::mem::plausibleUserRange(vtableOut, sizeof(void*), alignof(void*));
+    return spzr::mem::plausibleUserRange(vtableOut, sizeof(void*), alignof(void*));
 }
 
 void* virtualCall0(void* instance, std::size_t slot) noexcept {
@@ -103,7 +103,7 @@ void* virtualCall0(void* instance, std::size_t slot) noexcept {
     if (!validObjectInstance(instance, table)) return nullptr;
     void* rawFn = nullptr;
     if (!safeValue(table + slot, rawFn)) return nullptr;
-    if (!sprz::mem::plausibleCodePointer(rawFn)) return nullptr;
+    if (!spzr::mem::plausibleCodePointer(rawFn)) return nullptr;
     return reinterpret_cast<VtableGetterFn>(rawFn)(instance);
 }
 
@@ -115,7 +115,7 @@ void* queryLocalPlayer(void* client) noexcept {
     }
     void* rawFn = nullptr;
     if (!safeValue(table + kClientInstanceGetLocalPlayerSlot, rawFn)) return nullptr;
-    if (!sprz::mem::plausibleCodePointer(rawFn)) return nullptr;
+    if (!spzr::mem::plausibleCodePointer(rawFn)) return nullptr;
     return reinterpret_cast<VtableGetterFn>(rawFn)(client);
 }
 
@@ -166,7 +166,7 @@ bool BedrockRuntime::enable() noexcept {
         watcherThread_ = std::thread(&BedrockRuntime::watcher, this);
     } catch (...) {
         enabled_.store(false, std::memory_order_release);
-        SPRZ_LOGE("could not start Bedrock attach worker");
+        SPZR_LOGE("could not start Bedrock attach worker");
         return false;
     }
     return true;
@@ -217,24 +217,24 @@ void BedrockRuntime::watcher() noexcept {
                 if (registerFeatureModules()) {
                     menuRegistered_.store(true, std::memory_order_release);
                     menuGaveUp_ = true; // success: never retry again
-                    SPRZ_LOGI("feature module cards registered on retry");
+                    SPZR_LOGI("feature module cards registered on retry");
                 } else if (++menuAttempts_ >= kMenuAttemptLimit) {
                     menuGaveUp_ = true;
-                    SPRZ_LOGW("feature module cards unavailable after {} attempts; "
+                    SPZR_LOGW("feature module cards unavailable after {} attempts; "
                               "toggles stay at their defaults", menuAttempts_);
                 }
             }
         }
         // The diagnostic file is flushed from this thread, so it keeps working even
         // when no game-thread tick exists (unresolved hook, menu only).
-        sprz::diag::flushIfDue();
+        spzr::diag::flushIfDue();
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
 }
 
 void BedrockRuntime::dumpDiagnostics(const char* reason) noexcept {
-    sprz::diag::dumpState(reason);
-    sprz::diag::flushIfDue();
+    spzr::diag::dumpState(reason);
+    spzr::diag::flushIfDue();
 }
 
 void BedrockRuntime::pumpAudioWithoutHook() noexcept {
@@ -246,10 +246,10 @@ void BedrockRuntime::pumpAudioWithoutHook() noexcept {
             dlclose(handle);
             if (audio::FmodSourceTap::install()) {
                 audioSelfInitLogged_ = true;
-                SPRZ_LOGI("FMOD source taps attached without the world hook "
+                SPZR_LOGI("FMOD source taps attached without the world hook "
                           "(playSound, source 3D, listener 3D)");
             } else {
-                SPRZ_LOGW("FMOD present but its wrappers could not be resolved");
+                SPZR_LOGW("FMOD present but its wrappers could not be resolved");
             }
         }
         return;
@@ -273,7 +273,7 @@ bool BedrockRuntime::installHook() noexcept {
         sprbedrock::memory::AnchorDiagnostic anchors[8]{};
         updateMatch = sprbedrock::memory::resolveByAnchor("libminecraftpe.so", anchors, 8);
         if (updateMatch) {
-            SPRZ_LOGI("ClientInstanceUpdate resolved by anchor fallback at 0x{:x}",
+            SPZR_LOGI("ClientInstanceUpdate resolved by anchor fallback at 0x{:x}",
                       updateMatch.address);
         }
     }
@@ -292,7 +292,7 @@ bool BedrockRuntime::installHook() noexcept {
             if (!diagnosedMissingModule_) {
                 diagnosedMissingModule_ = true;
                 diagnosedMissingSignature_ = false;
-                SPRZ_LOGW("Bedrock library not mapped yet; hook scan deferred. "
+                SPZR_LOGW("Bedrock library not mapped yet; hook scan deferred. "
                           "ClientInstanceUpdate=0x{:x} BlockSolid=0x{:x}",
                           updateAddress, solidAddress);
             }
@@ -300,7 +300,7 @@ bool BedrockRuntime::installHook() noexcept {
             diagnosedMissingModule_ = false;
             if (!diagnosedMissingSignature_) {
                 diagnosedMissingSignature_ = true;
-                SPRZ_LOGW("Bedrock 1.26.52 ClientInstanceUpdate unresolved; no game-thread "
+                SPZR_LOGW("Bedrock 1.26.52 ClientInstanceUpdate unresolved; no game-thread "
                           "driver means no player position or acoustic updates "
                           "(PT_LOAD={}, readable={}, exec={}, scanned={} KiB, "
                           "execScanned={} KiB, partialExec={}, patternBytes={}, "
@@ -311,7 +311,7 @@ bool BedrockRuntime::installHook() noexcept {
                           report.partiallyMappedExecSegments, report.patternBytes,
                           updateMatch.hits, solidAddress);
                 if (report.executableSegments > 0 && report.bytesExecutable < 64 * 1024)
-                    SPRZ_LOGW("hook scan reached only {} KiB of {} executable segment(s); "
+                    SPZR_LOGW("hook scan reached only {} KiB of {} executable segment(s); "
                               "the signature scanner may not be covering the full game library",
                               report.bytesExecutable / 1024, report.executableSegments);
             }
@@ -332,14 +332,14 @@ bool BedrockRuntime::installHook() noexcept {
     if (!entryCheck.ok || entryCheck.entry == 0) {
         char words[64]{};
         formatArm64Words(updateAddress, 4, words, sizeof(words));
-        SPRZ_LOGE("ClientInstanceUpdate entry verification failed at 0x{:x} ({}, words=[{}]); "
+        SPZR_LOGE("ClientInstanceUpdate entry verification failed at 0x{:x} ({}, words=[{}]); "
                   "failing closed to protect game stability",
                   updateAddress, entryCheck.note, words);
         return false;
     }
     char words[64]{};
     formatArm64Words(entryCheck.entry, 4, words, sizeof(words));
-    SPRZ_LOGI("ClientInstanceUpdate entry 0x{:x} (matched=0x{:x}, variant={}, rewound={}B, "
+    SPZR_LOGI("ClientInstanceUpdate entry 0x{:x} (matched=0x{:x}, variant={}, rewound={}B, "
               "check={}, prologue=[{}])",
               entryCheck.entry, updateAddress, updateMatch.variant,
               entryCheck.rewoundBytes, entryCheck.note, words);
@@ -349,22 +349,22 @@ bool BedrockRuntime::installHook() noexcept {
     // Publish helper function pointers BEFORE live-patching ClientInstanceUpdate so
     // the first enabled frame sees the full resolved table without any race window.
     if (playerAddress != 0 &&
-        sprz::mem::plausibleCodePointer(reinterpret_cast<const void*>(playerAddress))) {
+        spzr::mem::plausibleCodePointer(reinterpret_cast<const void*>(playerAddress))) {
         g_getLocalPlayerFn.store(reinterpret_cast<VtableGetterFn>(playerAddress),
                                  std::memory_order_release);
-        SPRZ_LOGI("ClientInstanceGetLocalPlayer resolved at 0x{:x} (slot {} fallback ready)",
+        SPZR_LOGI("ClientInstanceGetLocalPlayer resolved at 0x{:x} (slot {} fallback ready)",
                   playerAddress, kClientInstanceGetLocalPlayerSlot);
     } else {
         g_getLocalPlayerFn.store(nullptr, std::memory_order_release);
-        SPRZ_LOGI("ClientInstanceGetLocalPlayer signature unresolved (hits={}); using vtable slot {}",
+        SPZR_LOGI("ClientInstanceGetLocalPlayer signature unresolved (hits={}); using vtable slot {}",
                   playerMatch.hits, kClientInstanceGetLocalPlayerSlot);
     }
 
     if (solidAddress != 0 &&
-        sprz::mem::plausibleCodePointer(reinterpret_cast<const void*>(solidAddress))) {
+        spzr::mem::plausibleCodePointer(reinterpret_cast<const void*>(solidAddress))) {
         g_solidFunction.store(reinterpret_cast<SolidFn>(solidAddress),
                               std::memory_order_release);
-        SPRZ_LOGI("world block query attached at 0x{:x} (ambiguity={}, updateAmbiguity={})",
+        SPZR_LOGI("world block query attached at 0x{:x} (ambiguity={}, updateAmbiguity={})",
                   solidAddress, solidMatch.hits, updateMatch.hits);
     } else {
         g_solidFunction.store(nullptr, std::memory_order_release);
@@ -373,7 +373,7 @@ bool BedrockRuntime::installHook() noexcept {
             warnedNoWorldQuery = true;
             const auto report = sprbedrock::memory::scanDiagnostics(
                 kBlockSolidPattern, "libminecraftpe.so");
-            SPRZ_LOGW("world block query unresolved (BlockSolid=0x0, ambiguity={}, "
+            SPZR_LOGW("world block query unresolved (BlockSolid=0x0, ambiguity={}, "
                       "patternBytes={}, execScanned={} KiB). Consequence: occlusion and "
                       "room acoustics stay fail-closed (silent wet return, untouched dry "
                       "audio) while the frame hook remains attached.",
@@ -389,18 +389,18 @@ bool BedrockRuntime::installHook() noexcept {
                                             &g_originalUpdateRaw);
     if (rc != 0 || __atomic_load_n(&g_originalUpdateRaw, __ATOMIC_ACQUIRE) == nullptr) {
         __atomic_store_n(&g_originalUpdateRaw, nullptr, __ATOMIC_RELEASE);
-        SPRZ_LOGE("ClientInstanceUpdate hook refused (rc={})", rc);
+        SPZR_LOGE("ClientInstanceUpdate hook refused (rc={})", rc);
         return false;
     }
 
     g_updateTarget.store(reinterpret_cast<void*>(updateAddress), std::memory_order_release);
     hookInstalled_.store(true, std::memory_order_release);
-    SPRZ_LOGI("Bedrock 1.26.52 frame/world hooks attached (safeRead=pipe, sigsysFree=true)");
+    SPZR_LOGI("Bedrock 1.26.52 frame/world hooks attached (safeRead=pipe, sigsysFree=true)");
     if (audio::FmodSourceTap::install()) {
-        SPRZ_LOGI("FMOD source taps attached; OpenAL Soft EFX master bridge will start after FMOD system initialization");
+        SPZR_LOGI("FMOD source taps attached; OpenAL Soft EFX master bridge will start after FMOD system initialization");
     } else {
         g_fmodTapFailureLogged.store(true, std::memory_order_release);
-        SPRZ_LOGW("FMOD source tap not attached yet; original game audio is untouched");
+        SPZR_LOGW("FMOD source tap not attached yet; original game audio is untouched");
     }
     return true;
 }
@@ -418,7 +418,7 @@ void BedrockRuntime::removeHook() noexcept {
     __atomic_store_n(&g_originalUpdateRaw, nullptr, __ATOMIC_RELEASE);
     g_getLocalPlayerFn.store(nullptr, std::memory_order_release);
     g_solidFunction.store(nullptr, std::memory_order_release);
-    SPRZ_LOGI("Bedrock update hook detached");
+    SPZR_LOGI("Bedrock update hook detached");
 }
 
 void BedrockRuntime::onClientUpdate(void* client) noexcept {
@@ -429,16 +429,16 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
     clientInstance_.store(client, std::memory_order_release);
     const std::uint64_t frame = frames_.fetch_add(1, std::memory_order_relaxed) + 1;
     if (frame == 1U) {
-        SPRZ_LOGI("first game frame active: client={} vtable={}",
+        SPZR_LOGI("first game frame active: client={} vtable={}",
                   client, static_cast<const void*>(clientVtable));
-        sprz::diag::flushIfDue();
+        spzr::diag::flushIfDue();
     }
 
     // FMOD may be loaded a little after the game library; retry on the game
     // thread until its exported wrappers are available.
     if (!audio::FmodSourceTap::installed() && (frame % 60U) == 0U) {
         if (audio::FmodSourceTap::install()) {
-            SPRZ_LOGI("FMOD source taps attached (playSound, source 3D, listener 3D); effects route pending");
+            SPZR_LOGI("FMOD source taps attached (playSound, source 3D, listener 3D); effects route pending");
         }
     }
     if (audio::FmodSourceTap::installed() && (frame % 300U) == 0U) {
@@ -446,7 +446,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         static std::uint64_t shownPlay = 0, shownSources = 0, shownListeners = 0;
         if (counts.playSoundCalls != shownPlay || counts.positionedSources != shownSources ||
             counts.listenerUpdates != shownListeners) {
-            SPRZ_LOGI("FMOD tap observed: playSound={}, source3D={}, listener3D={}, last=({:.2f},{:.2f},{:.2f})",
+            SPZR_LOGI("FMOD tap observed: playSound={}, source3D={}, listener3D={}, last=({:.2f},{:.2f},{:.2f})",
                       counts.playSoundCalls, counts.positionedSources,
                       counts.listenerUpdates, counts.sourceX, counts.sourceY,
                       counts.sourceZ);
@@ -458,7 +458,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         if (counts.uiSoundCalls != shownUi ||
             counts.explicit3DWorldCandidates != shownWorld3D ||
             counts.unknownModeCalls != shownUnknownMode) {
-            SPRZ_LOGI("FMOD EFX source census: explicit3D={}, UI-excluded={}, unknownMode={}, lastMode=0x{:x}, getMode={}, getName={}",
+            SPZR_LOGI("FMOD EFX source census: explicit3D={}, UI-excluded={}, unknownMode={}, lastMode=0x{:x}, getMode={}, getName={}",
                       counts.explicit3DWorldCandidates, counts.uiSoundCalls,
                       counts.unknownModeCalls, counts.lastChannelMode,
                       counts.modeQueryAvailable, counts.soundNameQueryAvailable);
@@ -471,7 +471,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         static bool showedOcclusionProcessing = false;
         if (occlusion.attachedSources != shownOcclusionSources ||
             (!showedOcclusionProcessing && occlusion.processedBlocks > 0)) {
-            SPRZ_LOGI("FMOD source occlusion DSP: sources={}, processed={}, worldEvaluations={}",
+            SPZR_LOGI("FMOD source occlusion DSP: sources={}, processed={}, worldEvaluations={}",
                       occlusion.attachedSources, occlusion.processedBlocks,
                       occlusion.evaluatedSources);
             shownOcclusionSources = occlusion.attachedSources;
@@ -519,7 +519,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                                : reason == 1 ? "state vector component is null (offset 0x208)"
                                : reason == 2 ? "state vector component is not readable"
                                              : "state vector held non-finite or out-of-range values";
-            SPRZ_LOGI("listener inactive: {}; acoustics stay silent and dry audio passes through "
+            SPZR_LOGI("listener inactive: {}; acoustics stay silent and dry audio passes through "
                       "(client={}, player={})",
                       what, client != nullptr, player != nullptr);
         }
@@ -553,7 +553,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                 static bool announcedFmodListener = false;
                 if (!announcedFmodListener) {
                     announcedFmodListener = true;
-                    SPRZ_LOGI("listener position from FMOD ({:.2f}, {:.2f}, {:.2f}) after "
+                    SPZR_LOGI("listener position from FMOD ({:.2f}, {:.2f}, {:.2f}) after "
                               "{} update(s)",
                               position.x, position.y, position.z,
                               static_cast<unsigned long long>(tap.listenerUpdates));
@@ -588,7 +588,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         const auto tap = audio::FmodSourceTap::snapshot();
         const char* sourceName = positionSource == 2 ? "FMOD listener fallback" :
                                  positionSource == 1 ? "game player component" : "none";
-        SPRZ_LOGI("SPRZ acoustic inputs: frame={}, client={}, player={}, component={}, "
+        SPZR_LOGI("SPZR acoustic inputs: frame={}, client={}, player={}, component={}, "
                   "regionPresent={}, solidQuery={}, worldAvailable={}, "
                   "positionSource='{}', gameReadOk={}, gameValuesOk={}, "
                   "usedPos=({:.2f},{:.2f},{:.2f}), haveListener={}, "
@@ -613,7 +613,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                                reason == 2 ? "no world region" :
                                reason == 3 ? "world solid-query unresolved" :
                                              "world adapter unavailable";
-            SPRZ_LOGI("SPRZ acoustics standby: {}; havePosition={}, regionPresent={}, "
+            SPZR_LOGI("SPZR acoustics standby: {}; havePosition={}, regionPresent={}, "
                       "solidQuery={}, worldAvailable={}",
                       what, havePosition, region != nullptr, solidQueryAvailable,
                       worldAvailable);
@@ -710,8 +710,8 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                 shownDecay = snap.decaySeconds;
                 shownWet = snap.environmentWet;
                 shownEcho = snap.acoustics.echoSendGain;
-                SPRZ_LOGI(
-                    "SPRZ room: kind={} auth(in={},rev={},echo={}) "
+                SPZR_LOGI(
+                    "SPZR room: kind={} auth(in={},rev={},echo={}) "
                     "horiz(w={}/8,pairs={},span={:.1f}m,corr={:.1f}m,rim={}/8) "
                     "vert(ceil={}/9,unres={},h={:.1f}m,floor={:.1f}m) "
                     "base(enc={:.2f},dist={:.1f}m) "
@@ -741,20 +741,20 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         }
 
         if (firstWorldMeasurement) {
-            sprz::diag::flushIfDue();
+            spzr::diag::flushIfDue();
         }
 
         const auto efx = audio::FmodMasterEfxBridge::status();
         static bool dumpedEfxState = false;
         if (efx.dspAttached && !dumpedEfxState) {
             dumpedEfxState = true;
-            sprz::diag::dumpState("EFX master DSP attached");
+            spzr::diag::dumpState("EFX master DSP attached");
         }
         static bool shownPerSource = false;
         if (efx.perSourceEnabled && !shownPerSource) {
             shownPerSource = true;
             const auto taps = audio::FmodChannelTap::status();
-            SPRZ_LOGI("per-source EFX: enabled, live={}, rendered={}, suppressed={}, dropped={}, taps={}",
+            SPZR_LOGI("per-source EFX: enabled, live={}, rendered={}, suppressed={}, dropped={}, taps={}",
                       efx.perSourceLive,
                       static_cast<unsigned long long>(efx.perSourceRendered),
                       static_cast<unsigned long long>(efx.perSourceSuppressed),
@@ -763,7 +763,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         }
         static bool shownEfxAttached = false;
         if (efx.dspAttached != shownEfxAttached) {
-            SPRZ_LOGI("OpenAL Soft EFX master DSP {} (rate={} Hz, inPerm={}, outPerm={:.2f}, "
+            SPZR_LOGI("OpenAL Soft EFX master DSP {} (rate={} Hz, inPerm={}, outPerm={:.2f}, "
                       "processed={}, dryOnly={}, queueDrops={})",
                       efx.dspAttached ? "attached" : "detached", efx.sampleRate,
                       efx.inputPermitted, efx.outputPermission,

@@ -1,5 +1,5 @@
-// Regression suite for SPRZ 0.1.8.9 Android 14 main-menu & world-entry safety fixes:
-//   1. sprz::mem::safeRead* uses seccomp-safe nonblocking pipes (zero SYS_process_vm_readv),
+// Regression suite for SPZR 0.1.8.9 Android 14 main-menu & world-entry safety fixes:
+//   1. spzr::mem::safeRead* uses seccomp-safe nonblocking pipes (zero SYS_process_vm_readv),
 //      reads valid stack/heap/struct memory cleanly across threads, and rejects nullptr,
 //      guard-page addresses, misaligned addresses, PROT_NONE mappings, and page-boundary
 //      straddles without raising SIGSEGV, SIGBUS, or SIGSYS.
@@ -20,7 +20,7 @@
 #include "bedrock/Arm64Reloc.hpp"
 #include "bedrock/BedrockBlockWorld.hpp"
 #include "bedrock/GamePosition.hpp"
-#include "sprz/SafeRead.hpp"
+#include "spzr/SafeRead.hpp"
 
 #include <array>
 #include <atomic>
@@ -53,7 +53,7 @@ struct FakeActor {
 };
 
 void testSafeRead() {
-    using namespace sprz::mem;
+    using namespace spzr::mem;
 
     // Basic stack + struct field read (Actor + 0x208 -> GamePosition).
     sprbedrock::bedrock::GamePosition pos{123.5f, 68.0f, -442.25f};

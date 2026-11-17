@@ -39,11 +39,11 @@ The ordinary C wrapper exports also include `FMOD_System_CreateDSP`, `FMOD_Syste
 - Wrapper return values are 32-bit `FMOD_RESULT`/integer results. Treat nonzero as failure and never assume a call worked because the symbol exists.
 - `getSoftwareFormat` is the rate authority only after initialization. A zero/error result means the effects backend must remain inactive; never substitute a guessed rate.
 
-## What "connect it as an effect" means for SPRZ
+## What "connect it as an effect" means for SPZR
 
-A custom FMOD DSP can be created from a correctly laid out DSP description, then inserted with `ChannelControl::addDSP` on a sound channel or group. Its callback is one possible PCM transfer boundary, but this is only the **OpenAL-first hybrid fallback**, not SPRZ's preferred end state. It is distinct from FMOD's built-in Reverb DSP and its `setReverbProperties` send API.
+A custom FMOD DSP can be created from a correctly laid out DSP description, then inserted with `ChannelControl::addDSP` on a sound channel or group. Its callback is one possible PCM transfer boundary, but this is only the **OpenAL-first hybrid fallback**, not SPZR's preferred end state. It is distinct from FMOD's built-in Reverb DSP and its `setReverbProperties` send API.
 
-SPRZ's priority is a full OpenAL Soft playback path if Bedrock can safely surrender FMOD's physical output and the complete sound lifecycle can be represented in OpenAL. The current binary inspection does not establish that. See `../AUDIO_ARCHITECTURE.md` for the feasibility questions.
+SPZR's priority is a full OpenAL Soft playback path if Bedrock can safely surrender FMOD's physical output and the complete sound lifecycle can be represented in OpenAL. The current binary inspection does not establish that. See `../AUDIO_ARCHITECTURE.md` for the feasibility questions.
 
 If full replacement is infeasible, FMOD may remain only as the game-compatibility boundary:
 

@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-#include "sprz/Log.hpp"
+#include "spzr/Log.hpp"
 
 namespace sprbedrock::memory {
 namespace {
@@ -363,7 +363,7 @@ SignatureMatch resolveSignatureVariants(const char* const* variants, std::size_t
         if (variants[i] == nullptr) continue;
         const Pattern pattern = compile(variants[i]);
         if (pattern.bytes.empty()) {
-            SPRZ_LOGW("signature variant {} failed to parse; skipped", i);
+            SPZR_LOGW("signature variant {} failed to parse; skipped", i);
             continue;
         }
         std::size_t hits = 0;
@@ -410,7 +410,7 @@ ScanReport scanDiagnostics(std::string_view pattern, std::string_view moduleName
     return report;
 }
 
-#if defined(SPRZ_HOST_TEST)
+#if defined(SPZR_HOST_TEST)
 namespace detail {
 bool clipToMappedTest(uintptr_t begin, uintptr_t end,
                       const std::pair<uintptr_t, uintptr_t>* ranges, std::size_t count,

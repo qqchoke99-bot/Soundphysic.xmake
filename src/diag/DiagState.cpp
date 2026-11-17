@@ -1,4 +1,4 @@
-#include "sprz/DiagLog.hpp"
+#include "spzr/DiagLog.hpp"
 
 #include <link.h>
 
@@ -13,7 +13,7 @@
 #include "bedrock/FeatureState.hpp"
 #include "bedrock/BedrockRuntime.hpp"
 
-namespace sprz::diag {
+namespace spzr::diag {
 namespace {
 
 std::string yesNo(bool value) { return value ? "on" : "off"; }
@@ -181,4 +181,4 @@ void dumpState(const char* reason) {
     logPrint("I", "--------------------");
 }
 
-} // namespace sprz::diag
+} // namespace spzr::diag

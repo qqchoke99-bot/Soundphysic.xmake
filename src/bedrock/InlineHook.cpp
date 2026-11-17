@@ -8,7 +8,7 @@
 #include <mutex>
 #include <vector>
 
-#if !defined(SPRZ_HOST_TEST)
+#if !defined(SPZR_HOST_TEST)
 #include <dlfcn.h>
 #endif
 
@@ -16,13 +16,13 @@
 #include "bedrock/Arm64Reloc.hpp"
 #endif
 
-#include "sprz/Log.hpp"
+#include "spzr/Log.hpp"
 
 namespace sprbedrock::memory {
 
 // Instruction-cache maintenance lives outside the anonymous namespace so both the
 // runtime and the host test can call it by its C name.
-extern "C" void sprzInlineHookFlushCode(void* begin, void* end) noexcept {
+extern "C" void spzrInlineHookFlushCode(void* begin, void* end) noexcept {
 #if defined(__aarch64__)
     __builtin___clear_cache(static_cast<char*>(begin), static_cast<char*>(end));
 #else
@@ -57,7 +57,7 @@ HookRecord* findHook(void* target) noexcept {
     return nullptr;
 }
 
-#if !defined(SPRZ_HOST_TEST)
+#if !defined(SPZR_HOST_TEST)
 // LeviLauncher's libpreloader.so exports pl::memory::hook / pl::memory::unhook
 // (ABI-pure void*/int signature, backed by GlossHook with priority hook chaining).
 // Delegating when available avoids overwriting another mod's detour stub and uses
@@ -105,7 +105,7 @@ void writeJump(uint8_t* where, void* destination) noexcept {
     const uint64_t dest = reinterpret_cast<uint64_t>(destination);
     std::memcpy(where + 8, &dest, 8);
     __atomic_store_n(reinterpret_cast<uint32_t*>(where + 4), br, __ATOMIC_RELEASE);
-    sprzInlineHookFlushCode(where + 4, where + 16);
+    spzrInlineHookFlushCode(where + 4, where + 16);
     __atomic_store_n(reinterpret_cast<uint32_t*>(where), ldr, __ATOMIC_RELEASE);
 }
 
@@ -119,7 +119,7 @@ void logWordRun(const char* what, const uint8_t* code, size_t count) noexcept {
                               "%08x ", insn);
     }
     if (used > 0) text[used - 1] = '\0';
-    SPRZ_LOGW("hook: {} {}", what, text);
+    SPZR_LOGW("hook: {} {}", what, text);
 }
 
 #else // host build (x86-64)
@@ -291,17 +291,17 @@ int hook(void* target, void* detour, void** originalTarget) noexcept {
     if (target == nullptr || detour == nullptr || originalTarget == nullptr) return -1;
     std::lock_guard<std::mutex> lock(g_hookMutex);
     if (findHook(target) != nullptr) {
-        SPRZ_LOGW("hook: target {} already hooked", target);
+        SPZR_LOGW("hook: target {} already hooked", target);
         return -2;
     }
 
     HookRecord* slot = findHook(nullptr);
     if (slot == nullptr) {
-        SPRZ_LOGW("hook: hook table full");
+        SPZR_LOGW("hook: hook table full");
         return -6;
     }
 
-#if !defined(SPRZ_HOST_TEST)
+#if !defined(SPZR_HOST_TEST)
     // Prefer LeviLauncher's chained preloader hook API when present in-process.
     // Note: originalTarget must point to static-lifetime storage because the
     // preloader may re-point it when another mod enters or leaves the chain.
@@ -313,11 +313,11 @@ int hook(void* target, void* detour, void** originalTarget) noexcept {
             slot->detour = detour;
             slot->trampoline = *originalTarget;
             slot->viaPreloader = true;
-            SPRZ_LOGI("hook installed (preloader): target={} detour={} trampoline={}",
+            SPZR_LOGI("hook installed (preloader): target={} detour={} trampoline={}",
                       target, detour, *originalTarget);
             return 0;
         }
-        SPRZ_LOGW("hook: preloader hook returned {} for {}, trying inline fallback",
+        SPZR_LOGW("hook: preloader hook returned {} for {}, trying inline fallback",
                   rc, target);
     }
 #endif
@@ -329,7 +329,7 @@ int hook(void* target, void* detour, void** originalTarget) noexcept {
 
     void* tramp = mapTrampoline(target, mapped);
     if (tramp == MAP_FAILED) {
-        SPRZ_LOGW("hook: trampoline mmap failed");
+        SPZR_LOGW("hook: trampoline mmap failed");
         return -5;
     }
     auto* trampCode = static_cast<uint8_t*>(tramp);
@@ -347,7 +347,7 @@ int hook(void* target, void* detour, void** originalTarget) noexcept {
                                              reinterpret_cast<uint64_t>(prologue),
                                              kWindow, body);
     if (!reloc.ok) {
-        SPRZ_LOGW("hook: prologue at {} refused ({})", target, reloc.reason);
+        SPZR_LOGW("hook: prologue at {} refused ({})", target, reloc.reason);
         logWordRun("hook: prologue words:", prologue, 4);
         munmap(tramp, mapped);
         return -3;
@@ -374,7 +374,7 @@ int hook(void* target, void* detour, void** originalTarget) noexcept {
 #else
     displaced = displacedLength(prologue);
     if (displaced == 0) {
-        SPRZ_LOGW("hook: prologue at {} is not safely relocatable", target);
+        SPZR_LOGW("hook: prologue at {} is not safely relocatable", target);
         munmap(tramp, mapped);
         return -3;
     }
@@ -385,7 +385,7 @@ int hook(void* target, void* detour, void** originalTarget) noexcept {
 #endif
 
     if (displaced > kOriginalSnapshot) {
-        SPRZ_LOGW("hook: displaced window too large ({})", displaced);
+        SPZR_LOGW("hook: displaced window too large ({})", displaced);
         munmap(tramp, mapped);
         return -3;
     }
@@ -396,7 +396,7 @@ int hook(void* target, void* detour, void** originalTarget) noexcept {
     const size_t trampolineSize = displaced + kReturnJumpSize;
 #endif
     if (trampolineSize > mapped) {
-        SPRZ_LOGW("hook: trampoline does not fit in one page ({})", trampolineSize);
+        SPZR_LOGW("hook: trampoline does not fit in one page ({})", trampolineSize);
         munmap(tramp, mapped);
         return -5;
     }
@@ -405,8 +405,8 @@ int hook(void* target, void* detour, void** originalTarget) noexcept {
 #endif
 
     if (mprotect(tramp, mapped, PROT_READ | PROT_EXEC) != 0)
-        SPRZ_LOGW("hook: trampoline mprotect failed, leaving page RWX");
-    sprzInlineHookFlushCode(trampCode, trampCode + trampolineSize);
+        SPZR_LOGW("hook: trampoline mprotect failed, leaving page RWX");
+    spzrInlineHookFlushCode(trampCode, trampCode + trampolineSize);
 
     // Patch the entry point last, and only once the trampoline is executable AND
     // *originalTarget is already published with release semantics so a thread
@@ -419,7 +419,7 @@ int hook(void* target, void* detour, void** originalTarget) noexcept {
         ((patchEnd + static_cast<size_t>(pageSize) - 1) / static_cast<size_t>(pageSize)) *
         static_cast<size_t>(pageSize);
     if (mprotect(pagePtr, patchPages, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
-        SPRZ_LOGW("hook: code page mprotect failed");
+        SPZR_LOGW("hook: code page mprotect failed");
         munmap(tramp, mapped);
         return -7;
     }
@@ -440,11 +440,11 @@ int hook(void* target, void* detour, void** originalTarget) noexcept {
     // Pad the remainder of the patched window with NOPs.
     std::memset(prologue + 12, 0x90, displaced - 12);
 #endif
-    sprzInlineHookFlushCode(prologue, prologue + displaced);
+    spzrInlineHookFlushCode(prologue, prologue + displaced);
     if (mprotect(pagePtr, patchPages, PROT_READ | PROT_EXEC) != 0)
-        SPRZ_LOGW("hook: restoring RX on code page failed");
+        SPZR_LOGW("hook: restoring RX on code page failed");
 
-    SPRZ_LOGI("hook installed: target={} detour={} trampoline={} displaced={} relocated={} "
+    SPZR_LOGI("hook installed: target={} detour={} trampoline={} displaced={} relocated={} "
               "directReturn={}",
               target, detour, tramp, displaced, relocatedCount, directReturn);
     return 0;
@@ -455,7 +455,7 @@ bool unhook(void* target, void* detour) noexcept {
     HookRecord* slot = findHook(target);
     if (slot == nullptr || (detour != nullptr && slot->detour != detour)) return false;
 
-#if !defined(SPRZ_HOST_TEST)
+#if !defined(SPZR_HOST_TEST)
     if (slot->viaPreloader) {
         PreloaderHookApi& plApi = preloaderHookApi();
         const bool ok = plApi.resolved && plApi.unhook(slot->target, slot->detour);
@@ -481,7 +481,7 @@ bool unhook(void* target, void* detour) noexcept {
     // Restore the trailing 12 bytes first, then atomically restore the entry word.
     if (slot->displaced > 4) {
         std::memcpy(prologue + 4, slot->original + 4, slot->displaced - 4);
-        sprzInlineHookFlushCode(prologue + 4, prologue + slot->displaced);
+        spzrInlineHookFlushCode(prologue + 4, prologue + slot->displaced);
     }
     uint32_t firstWord = 0;
     std::memcpy(&firstWord, slot->original, 4);
@@ -489,10 +489,10 @@ bool unhook(void* target, void* detour) noexcept {
 #else
     std::memcpy(prologue, slot->original, slot->displaced);
 #endif
-    sprzInlineHookFlushCode(prologue, prologue + slot->displaced);
+    spzrInlineHookFlushCode(prologue, prologue + slot->displaced);
     if (mprotect(reinterpret_cast<uint8_t*>(pageStart), patchPages,
                  PROT_READ | PROT_EXEC) != 0)
-        SPRZ_LOGW("unhook: restoring RX failed");
+        SPZR_LOGW("unhook: restoring RX failed");
 
     munmap(slot->trampoline, slot->trampolineMapped);
     *slot = HookRecord{};

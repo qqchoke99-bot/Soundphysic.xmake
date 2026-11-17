@@ -19,9 +19,9 @@
 #include "audio/OpenAlSoftEfx.hpp"
 #include "audio/PushSourceRenderer.hpp"
 #include "spr/SoundPhysicsConfig.hpp"
-#include "sprz/AcousticPermission.hpp"
-#include "sprz/Log.hpp"
-#include "sprz/SendSmoothing.hpp"
+#include "spzr/AcousticPermission.hpp"
+#include "spzr/Log.hpp"
+#include "spzr/SendSmoothing.hpp"
 
 namespace sprbedrock::audio {
 namespace {
@@ -188,7 +188,7 @@ void workerLoop() noexcept {
     OpenAlSoftEfx efx;
     const int rate = g_sampleRate.load(std::memory_order_acquire);
     if (!efx.initializeLoopback(rate)) {
-        SPRZ_LOGW("EFX bridge: loopback init failed at {} Hz; master DSP stays dry",
+        SPZR_LOGW("EFX bridge: loopback init failed at {} Hz; master DSP stays dry",
                   static_cast<int>(rate));
         g_workerReady.store(false, std::memory_order_release);
         g_dryOnly.store(true, std::memory_order_release);
@@ -199,7 +199,7 @@ void workerLoop() noexcept {
 
     ALCcontext* previous = efx.makeCurrent();
     if (alcGetCurrentContext() != efx.context()) {
-        SPRZ_LOGW("EFX bridge: the loopback context is not current on the worker thread; "
+        SPZR_LOGW("EFX bridge: the loopback context is not current on the worker thread; "
                   "staying dry");
         efx.restoreCurrent(previous);
         efx.shutdown();
@@ -212,17 +212,17 @@ void workerLoop() noexcept {
     spr::SoundPhysicsConfig config;
     const bool bandsOk = efx.configureReverbBands(config);
     const bool perSource = PushSourceRenderer::start(efx.outputRate());
-    SPRZ_LOGI("per-source renderer: {} (cap={} sources)", perSource ? "enabled" : "disabled",
+    SPZR_LOGI("per-source renderer: {} (cap={} sources)", perSource ? "enabled" : "disabled",
               static_cast<int>(PushSourceRenderer::kMaxSources));
     if (!bandsOk)
-        SPRZ_LOGW("EFX bridge: reverb bands rejected; staying on configured slot state");
+        SPZR_LOGW("EFX bridge: reverb bands rejected; staying on configured slot state");
 
     ALuint source = 0;
     ALuint muteDirect = 0;
     alGenSources(1, &source);
     alGenFilters(1, &muteDirect);
     if (source == 0 || muteDirect == 0) {
-        SPRZ_LOGW("EFX bridge: loopback source/filter allocation failed; staying dry");
+        SPZR_LOGW("EFX bridge: loopback source/filter allocation failed; staying dry");
         if (muteDirect != 0) alDeleteFilters(1, &muteDirect);
         if (source != 0) alDeleteSources(1, &source);
         if (PushSourceRenderer::running()) PushSourceRenderer::stop();
@@ -250,7 +250,7 @@ void workerLoop() noexcept {
     auto renderSamples = reinterpret_cast<void (*)(ALCdevice*, ALCvoid*, ALCsizei)>(
         alcGetProcAddress(efx.device(), "alcRenderSamplesSOFT"));
     if (renderSamples == nullptr) {
-        SPRZ_LOGW("EFX bridge: alcRenderSamplesSOFT unavailable; staying dry");
+        SPZR_LOGW("EFX bridge: alcRenderSamplesSOFT unavailable; staying dry");
         alSourceStop(source);
         alSourcei(source, AL_DIRECT_FILTER, AL_FILTER_NULL);
         alDeleteFilters(1, &muteDirect);
@@ -276,13 +276,13 @@ void workerLoop() noexcept {
 
     g_workerReady.store(true, std::memory_order_release);
     g_dryOnly.store(false, std::memory_order_release);
-    SPRZ_LOGI("OpenAL Soft EFX master DSP ready (rate={} Hz, auxSends={}, loopback={}, defaultSilent=true)",
+    SPZR_LOGI("OpenAL Soft EFX master DSP ready (rate={} Hz, auxSends={}, loopback={}, defaultSilent=true)",
               efx.outputRate(), efx.maxAuxiliarySends(), efx.isLoopback());
-    SPRZ_LOGI("EFX send wiring: wired={} reverbSend={} echoSend={} error=0x{:x}", wired,
+    SPZR_LOGI("EFX send wiring: wired={} reverbSend={} echoSend={} error=0x{:x}", wired,
               wiring.reverbSendIndex, wiring.echoSendIndex,
               static_cast<unsigned>(wiring.lastError));
     if (!wired || wiring.reverbSendIndex < 0)
-        SPRZ_LOGW("EFX bridge: loopback source is not connected to the reverb slot");
+        SPZR_LOGW("EFX bridge: loopback source is not connected to the reverb slot");
 
     std::vector<ALuint> queued;
     queued.reserve(8);
@@ -290,7 +290,7 @@ void workerLoop() noexcept {
     std::vector<short> pcm(static_cast<std::size_t>(kMaxBlockFrames) * kChannels, 0);
     std::array<float, 4> smoothedReverbSend{};
     float smoothedEchoSend = 0.0f;
-    sprz::audio::AcousticPermission permission;
+    spzr::audio::AcousticPermission permission;
     bool pendingShapeDeferred = false;
     float deferredDecay = 0.0f;
     float deferredDensity = 0.0f;
@@ -422,7 +422,7 @@ void workerLoop() noexcept {
                     static bool warnedQueue = false;
                     if (!warnedQueue) {
                         warnedQueue = true;
-                        SPRZ_LOGW("EFX bridge: loopback buffer queue failed (0x{:x})",
+                        SPZR_LOGW("EFX bridge: loopback buffer queue failed (0x{:x})",
                                   static_cast<unsigned>(queueError));
                     }
                     alDeleteBuffers(1, &queueBuffer);
@@ -442,7 +442,7 @@ void workerLoop() noexcept {
                         ? std::clamp(acoustics.sendGain[i] * baseWet, 0.0f, 1.0f)
                         : 0.0f;
                     smoothedReverbSend[i] =
-                        sprz::audio::smoothSend(smoothedReverbSend[i], target, dt);
+                        spzr::audio::smoothSend(smoothedReverbSend[i], target, dt);
                 }
                 acoustics.sendGain[i] = smoothedReverbSend[i];
             }
@@ -452,7 +452,7 @@ void workerLoop() noexcept {
                 const float echoTarget = echoAllowed
                     ? std::clamp(acoustics.echoSendGain, 0.0f, 1.0f)
                     : 0.0f;
-                smoothedEchoSend = sprz::audio::smoothSend(smoothedEchoSend, echoTarget, dt);
+                smoothedEchoSend = spzr::audio::smoothSend(smoothedEchoSend, echoTarget, dt);
             }
             acoustics.echoSendGain = smoothedEchoSend;
             // Direct dry path on the loopback source always stays at zero; per-source
@@ -630,7 +630,7 @@ bool resolveFmod() noexcept {
 DspDescription makeMasterDescription() noexcept {
     DspDescription description{};
     description.pluginSdkVersion = kPluginSdkVersion;
-    std::strncpy(description.name, "SPRZ Master EFX", 31);
+    std::strncpy(description.name, "SPZR Master EFX", 31);
     description.version = 1;
     description.numInputBuffers = 1;
     description.numOutputBuffers = 1;
@@ -650,7 +650,7 @@ bool attachDsp(void* system, void* group) noexcept {
 
     if (created != 0 || added != 0 || dsp == nullptr) {
         if (dsp != nullptr && g_releaseDsp != nullptr) g_releaseDsp(dsp);
-        SPRZ_LOGW("EFX bridge: master DSP attach failed (create={}, add={})",
+        SPZR_LOGW("EFX bridge: master DSP attach failed (create={}, add={})",
                   static_cast<int>(created), static_cast<int>(added));
         return false;
     }
@@ -706,11 +706,11 @@ void FmodMasterEfxBridge::tick(void* fmodSystem, bool reverb, bool echo,
             g_worker = std::thread(workerLoop);
         } catch (...) {
             g_workerRun.store(false, std::memory_order_release);
-            SPRZ_LOGE("failed to start OpenAL Soft EFX worker thread");
+            SPZR_LOGE("failed to start OpenAL Soft EFX worker thread");
             return;
         }
     }
-#if defined(SPRZ_HOST_TEST)
+#if defined(SPZR_HOST_TEST)
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
     while (!g_workerReady.load(std::memory_order_acquire) &&
            g_workerRun.load(std::memory_order_acquire) &&
@@ -721,7 +721,7 @@ void FmodMasterEfxBridge::tick(void* fmodSystem, bool reverb, bool echo,
     if (!g_workerReady.load(std::memory_order_acquire)) return;
 
     if (attachDsp(fmodSystem, group))
-        SPRZ_LOGI("FMOD master DSP attached to master channel group (rate={} Hz)",
+        SPZR_LOGI("FMOD master DSP attached to master channel group (rate={} Hz)",
                   static_cast<int>(rate));
 }
 

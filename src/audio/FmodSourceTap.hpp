@@ -49,7 +49,7 @@ public:
     // Same monotonic clock the UI timestamp is taken from, so a delta between the two
     // is meaningful. Exposed rather than duplicated to keep one clock authority.
     static std::uint64_t nowMonotonicNs() noexcept;
-#if defined(SPRZ_HOST_TEST)
+#if defined(SPZR_HOST_TEST)
     // Test seam: records a UI sound without needing a live FMOD playSound. Lets the
     // menu gate be tested directly, which matters because the fake runtime cannot
     // produce a real Channel.

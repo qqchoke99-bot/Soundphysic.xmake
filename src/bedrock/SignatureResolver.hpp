@@ -93,7 +93,7 @@ struct ScanReport {
 
 ScanReport scanDiagnostics(std::string_view pattern, std::string_view moduleName) noexcept;
 
-#if defined(SPRZ_HOST_TEST)
+#if defined(SPZR_HOST_TEST)
 namespace detail {
 // Test seam: scan an explicit list of [begin, begin+size) ranges with the same
 // clamp the real scanner uses. Lets the host suite place a range end immediately

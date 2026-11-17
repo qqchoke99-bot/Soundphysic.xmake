@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace sprz::audio {
+namespace spzr::audio {
 
 // Worker-owned permission envelope. The OpenAL EFX engine stays initialized and
 // warm at all times, but remains completely silent until a fresh, finite world
@@ -52,4 +52,4 @@ struct AcousticPermission {
     }
 };
 
-}  // namespace sprz::audio
+}  // namespace spzr::audio

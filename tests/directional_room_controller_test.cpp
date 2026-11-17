@@ -1,5 +1,5 @@
 // Comprehensive geometry, transition, material, block-edit, dimension, invalid-input,
-// cadence, and game-thread ray-budget regression suite for SPRZ's additive horizontal +
+// cadence, and game-thread ray-budget regression suite for SPZR's additive horizontal +
 // vertical + SPP + original SPR RoomAcousticController.
 
 #include "spr/RoomAcousticController.hpp"

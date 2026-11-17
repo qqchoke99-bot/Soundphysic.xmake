@@ -1,20 +1,20 @@
 #pragma once
 
-// Environment probe: the input SPRZ needs from whatever can see the world.
+// Environment probe: the input SPZR needs from whatever can see the world.
 //
 // WHY THIS EXISTS
 //
-// SPRZ's own raycast has never executed on device. The measurement is gated on
+// SPZR's own raycast has never executed on device. The measurement is gated on
 // BedrockBlockWorld::available(), which requires a byte-signature match for the
 // engine's solid-block predicate, and on 1.26.52 that signature does not resolve
 // (BlockSolid = 0x0). Because that also returns before the frame hook is installed,
 // the whole acoustic path dies with one missing address. Four releases of tuning were
 // spent on a measurement that could not run.
 //
-// Rather than keep hunting one signature, this header inverts the dependency: SPRZ
+// Rather than keep hunting one signature, this header inverts the dependency: SPZR
 // accepts a small, explicit description of the space it is in, from any source that
 // can produce one - our own raycast once it works, a host-side helper, a hand-written
-// test, or a debug command. SPRZ then turns it into EFX parameters.
+// test, or a debug command. SPZR then turns it into EFX parameters.
 //
 // The measurement is deliberately expressed in physical terms (volume, surface area,
 // absorption, free path) rather than in EFX parameters. That keeps the physics here
@@ -77,7 +77,7 @@ struct EnvironmentProbe {
 
     // Optional: mean reflectivity of the boundary materials relative to stone, in the
     // units SPR's upstream config uses (stone 1.5, wood 0.4, wool 0.1). Zero means
-    // "derive from meanAbsorption". Kept because SPRZ's own raycast already produces
+    // "derive from meanAbsorption". Kept because SPZR's own raycast already produces
     // it in bounceReflectivity[], and mixing the two scales would be worse than
     // accepting both.
     float meanReflectivity = 0.0f;

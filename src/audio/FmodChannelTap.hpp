@@ -8,7 +8,7 @@ namespace sprbedrock::audio {
 // A per-channel FMOD DSP that hands one channel's audio to the OpenAL renderer.
 //
 // This is the piece that makes per-source sends possible at all. The master-bus path
-// only ever sees FMOD's final stereo sum, which is why SPRZ could not give two sounds
+// only ever sees FMOD's final stereo sum, which is why SPZR could not give two sounds
 // different rooms. Attaching a DSP to the *channel* instead captures that one sound
 // before it is summed, and its read callback is the only place the data exists.
 //

@@ -5,7 +5,7 @@
 
 #include <cstdio>
 
-extern "C" void sprzInlineHookFlushCode(void* begin, void* end) noexcept;
+extern "C" void spzrInlineHookFlushCode(void* begin, void* end) noexcept;
 
 namespace {
 
@@ -16,37 +16,37 @@ volatile int g_calls = 0;
 volatile int g_hookedValue = 0;
 void* g_original = nullptr;
 
-#define SPRZ_NOINLINE __attribute__((noinline))
+#define SPZR_NOINLINE __attribute__((noinline))
 
 // The prologue must be position independent and long enough for the 16-byte stub.
-SPRZ_NOINLINE int addImpl(int a, int b) {
+SPZR_NOINLINE int addImpl(int a, int b) {
     volatile int sink = a;
     sink = sink + 7;
     sink = sink - 7;
     return sink + b;
 }
 
-SPRZ_NOINLINE int hookedAdd(int a, int b) {
+SPZR_NOINLINE int hookedAdd(int a, int b) {
     g_calls = g_calls + 1;
     g_hookedValue = a * 100 + b;
     auto original = reinterpret_cast<Binary>(g_original);
     return original != nullptr ? original(a, b) : -1;
 }
 
-SPRZ_NOINLINE int plainImpl() {
+SPZR_NOINLINE int plainImpl() {
     volatile int x = 5;
     x = x * 2;
     x = x + 1;
     return x;
 }
 
-SPRZ_NOINLINE int hookedPlain() {
+SPZR_NOINLINE int hookedPlain() {
     g_calls = g_calls + 1;
     return 99;
 }
 
 void flush(void* target) {
-    sprzInlineHookFlushCode(target, static_cast<char*>(target) + 16);
+    spzrInlineHookFlushCode(target, static_cast<char*>(target) + 16);
 }
 
 bool check(bool condition, const char* what) {

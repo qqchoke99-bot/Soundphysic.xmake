@@ -1,8 +1,8 @@
-# SPRZ-EFX 0.1.8.6 cave-exit work
+# SPZR-EFX 0.1.8.6 cave-exit work
 
 ## Base and provenance
 
-This worktree is based on the recovered 0.1.8.5 beta source archive downloaded from Google Drive, not the earlier 0.1.8.1 seed. The recovered archive is retained separately at `/home/user/google_drive/SPRZ-EFX-0.1.8.5-beta-source.zip`; SHA-256: `9b510a0e44b32aab9b541b5e23857d48b206c5b0e6671d3c2dde6c51f7d4a297`.
+This worktree is based on the recovered 0.1.8.5 beta source archive downloaded from Google Drive, not the earlier 0.1.8.1 seed. The recovered archive is retained separately at `/home/user/google_drive/SPZR-EFX-0.1.8.5-beta-source.zip`; SHA-256: `9b510a0e44b32aab9b541b5e23857d48b206c5b0e6671d3c2dde6c51f7d4a297`.
 
 ## Change intent
 

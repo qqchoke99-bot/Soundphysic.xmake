@@ -1,10 +1,10 @@
-# SPRZ 0.1.8.8 — SPP Stage 1 + Directional Room Controller + EFX Permission Gate
+# SPZR 0.1.8.8 — SPP Stage 1 + Directional Room Controller + EFX Permission Gate
 
 Target: Minecraft Bedrock **1.26.52 / 26.52 Android arm64-v8a** (`preload-native` / LeviLauncher preloader).
-Untouched upstream baselines `SPRZ-EFX-0.1.8.6-beta-source.zip` and `SPRZ-EFX-0.1.8.7-spp-stage1-gated-source.zip` are retained separately in `backups/`.
+Untouched upstream baselines `SPZR-EFX-0.1.8.6-beta-source.zip` and `SPZR-EFX-0.1.8.7-spp-stage1-gated-source.zip` are retained separately in `backups/`.
 
 ## Preserved architecture & licensing
-- Original SPRZ identity, launcher menu toggles, per-source FMOD occlusion (volume + lowpass), Doppler path, and the hybrid **FMOD master DSP -> OpenAL Soft EFX loopback** bridge are preserved.
+- Original SPZR identity, launcher menu toggles, per-source FMOD occlusion (volume + lowpass), Doppler path, and the hybrid **FMOD master DSP -> OpenAL Soft EFX loopback** bridge are preserved.
 - Existing `assets/LICENSE` and `assets/NOTICE` remain intact and unmodified; unrelated code is not relicensed.
 - Sound Physics Perfected (`SoundPhysicsPerfected-Master` 1.17.5) Stage 1 adapter retains `Copyright (c) 2025 RedLifeDev` (MIT) in `assets/SPP-LICENSE.txt` (bundled in `.levipack` alongside `LICENSE` and `NOTICE`).
 
@@ -14,7 +14,7 @@ Untouched upstream baselines `SPRZ-EFX-0.1.8.6-beta-source.zip` and `SPRZ-EFX-0.
    - `applyReverbShape()` preserves SPR's ascending early -> mid -> late -> cavern band decay/density hierarchy (`0.25x / 0.60x / 1.00x / 1.40x`) with epsilon suppression.
    - Echo slot commits only when `echoSendGain > 1e-5` and a parameter changed, leaving decaying tails undisturbed.
    - Late reverb send 3 combines SPR bands 2 and 3 so large caverns (> 48 m) drive the long reverb slot.
-2. **Default-silent permission gate & pure-wet additive master mix (`src/audio/FmodMasterEfxBridge.{hpp,cpp}`, `include/sprz/AcousticPermission.hpp`)**:
+2. **Default-silent permission gate & pure-wet additive master mix (`src/audio/FmodMasterEfxBridge.{hpp,cpp}`, `include/spzr/AcousticPermission.hpp`)**:
    - Loopback engine initializes ready and warm (`ready != audible`) with all send gains at `0.0`, `outputPermission = 0.0`, and `AL_DIRECT_FILTER` muted so `alcRenderSamplesSOFT` emits exclusively wet EFX return while FMOD's live dry stream passes through at zero latency without delayed-block dry duplication or gain inflation.
    - New effect input requires a fresh (`< 2.0 s`), evaluated, finite world acoustic measurement with positive energy on an enabled effect.
    - Withdrawing permission (exiting to open terrain, world unload, null region, or stale `>= 2.0 s` measurement) silences incoming sends immediately, preserves already-generated tails across a bounded `3.0 s` window while outdoor dry sounds inject zero new reverb, and linearly fades wet output over `200 ms` to exact `0.0`.
@@ -51,12 +51,12 @@ Untouched upstream baselines `SPRZ-EFX-0.1.8.6-beta-source.zip` and `SPRZ-EFX-0.
 
 ## Android 14 crash & stability fixes in 0.1.8.9
 
-1. **Seccomp `SIGSYS` fix (`include/sprz/SafeRead.hpp`, `src/bedrock/BedrockRuntime.cpp`):** Removed `syscall(SYS_process_vm_readv, ...)` — blocked by Android 14 `untrusted_app` seccomp-BPF, which killed the process immediately on frame 1 of `onClientUpdate()` right after `ClientInstanceUpdate` attached for the first time in `0.1.8.8`. Replaced with a thread-local nonblocking POSIX `pipe2`/`write`/`read` probe supporting ARM64 TBI / Scudo `0xb4` tagged pointers and rejecting null, misaligned, `PROT_NONE`, and unmapped pages cleanly via `EFAULT` with zero signals.
+1. **Seccomp `SIGSYS` fix (`include/spzr/SafeRead.hpp`, `src/bedrock/BedrockRuntime.cpp`):** Removed `syscall(SYS_process_vm_readv, ...)` — blocked by Android 14 `untrusted_app` seccomp-BPF, which killed the process immediately on frame 1 of `onClientUpdate()` right after `ClientInstanceUpdate` attached for the first time in `0.1.8.8`. Replaced with a thread-local nonblocking POSIX `pipe2`/`write`/`read` probe supporting ARM64 TBI / Scudo `0xb4` tagged pointers and rejecting null, misaligned, `PROT_NONE`, and unmapped pages cleanly via `EFAULT` with zero signals.
 2. **Hook chaining, ARMv9 BTI & zero-window trampoline publication (`src/bedrock/InlineHook.cpp`, `src/bedrock/Arm64Prologue.hpp`, `src/bedrock/Arm64Reloc.hpp`, `src/bedrock/BedrockRuntime.cpp`, `src/audio/FmodSourceTap.cpp`):**
    - Delegate Android detours to LeviLauncher's `pl::memory::hook`/`unhook` when present (chained multi-mod hooks + BTI/PAC-safe GlossHook), with hardened inline fallback scanning 4 MiB steps inside `±124 MiB` for BTI-exempt direct `B` returns, pre-publishing static trampoline pointers before live code patching, atomic reverse-order stub writes, and rejecting intra-window branch targets.
    - Ordered `ClientInstanceUpdate` variants from 7 -> 6 -> 5 store pairs and added `arm64::normalizeFunctionEntry()` to rewind over any leading `SUB SP`, SIMD `STP`, or `PACIASP` (while preserving leading `BTI c` landing pads) so a suffix match can never hook mid-prologue.
 3. **Main-menu, world-exit & DSP hardening (`BedrockRuntime.cpp`, `BedrockBlockWorld.cpp`, `FmodSourceTap.cpp`, `FmodChannelTap.cpp`, `FmodSourceOcclusion.cpp`, `FmodMasterEfxBridge.cpp`, `Log.hpp`):**
    - Added `ClientInstanceGetLocalPlayer` signature with vtable slot 32 fallback; gated `getRegion` (slot 31) strictly on `player != nullptr` and per-channel occlusion/taps strictly on explicit 3D in-world channels; clean `FmodSourceOcclusion::stop()` on world exit.
    - Clamped `BedrockBlockWorld` raycast/solid queries to `Y in [-64, 320)`.
-   - Fixed `FmodChannelTap` full-frame dry passthrough when FMOD block size exceeds 512 frames (e.g. 1024 on Android), guarded non-positive channel counts, made `FmodMasterEfxBridge::tick()` non-blocking on Android's game thread, and routed all `BedrockRuntime` diagnostics into `sprz-log.txt`.
+   - Fixed `FmodChannelTap` full-frame dry passthrough when FMOD block size exceeds 512 frames (e.g. 1024 on Android), guarded non-positive channel counts, made `FmodMasterEfxBridge::tick()` non-blocking on Android's game thread, and routed all `BedrockRuntime` diagnostics into `spzr-log.txt`.
 

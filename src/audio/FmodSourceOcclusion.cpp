@@ -9,7 +9,7 @@
 #include <mutex>
 
 #include "audio/FmodDspAbi.hpp"
-#include "sprz/Log.hpp"
+#include "spzr/Log.hpp"
 
 namespace sprbedrock::audio {
 namespace {
@@ -204,7 +204,7 @@ std::size_t slotFor(void* channel) noexcept {
 DspDescription makeDescription() noexcept {
     DspDescription description{};
     description.pluginSdkVersion = kPluginSdkVersion;
-    std::strncpy(description.name, "SPRZ Source Occlusion", 31);
+    std::strncpy(description.name, "SPZR Source Occlusion", 31);
     description.version = 1;
     description.numInputBuffers = 1;
     description.numOutputBuffers = 1;
@@ -222,7 +222,7 @@ bool FmodSourceOcclusion::attach(void* fmodSystem, void* channel) noexcept {
     if (g_system != fmodSystem) {
         g_system = fmodSystem;
         if (!resolveFmod()) {
-            SPRZ_LOGW("source occlusion: FMOD DSP exports unresolved");
+            SPZR_LOGW("source occlusion: FMOD DSP exports unresolved");
             return false;
         }
     }
@@ -235,7 +235,7 @@ bool FmodSourceOcclusion::attach(void* fmodSystem, void* channel) noexcept {
         }
     }
     if (index == kMaxSources) {
-        SPRZ_LOGW("source occlusion: all {} source slots are in use", kMaxSources);
+        SPZR_LOGW("source occlusion: all {} source slots are in use", kMaxSources);
         return false;
     }
 
@@ -263,10 +263,10 @@ bool FmodSourceOcclusion::attach(void* fmodSystem, void* channel) noexcept {
 
     if (created != 0 || added != 0 || dsp == nullptr) {
         if (dsp != nullptr && g_releaseDsp != nullptr) g_releaseDsp(dsp);
-        SPRZ_LOGW("source occlusion: attach failed (create={}, add={})", created, added);
+        SPZR_LOGW("source occlusion: attach failed (create={}, add={})", created, added);
         return false;
     }
-    SPRZ_LOGI("source occlusion: DSP attached to channel");
+    SPZR_LOGI("source occlusion: DSP attached to channel");
     return true;
 }
 

@@ -1,6 +1,6 @@
 #pragma once
 
-// Single authoritative room-acoustics controller for SPRZ.
+// Single authoritative room-acoustics controller for SPZR.
 //
 // Additively combines three measurements against any IBlockWorld:
 //   1. Original SPR spherical probe + 4-band AcousticEvaluator (preserved intact).
