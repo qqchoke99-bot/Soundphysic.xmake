@@ -211,14 +211,22 @@ jobs:
           retention-days: 30
 
   test-host:
-    name: SPZR Host CTest Suite (OG + Newer Support)
+    name: SPZR Host CTest (${{ matrix.label }})
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: OG 1.26.52 - 43 tests
+            newer_support: "OFF"
+          - label: Newer Support 1.26.60+ - 43 tests
+            newer_support: "ON"
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Configure, build & run host tests (OG + Newer Support)
+      - name: Configure, build & run 43 host tests (SPZR_NEWER_SUPPORT=${{ matrix.newer_support }})
         env:
           ALSOFT_DRIVERS: "null"
         run: |
@@ -231,15 +239,11 @@ jobs:
           print(f"::error title=HostTestFailure::{enc}")
           PY
           }
-          for mode in OFF ON; do
-            bdir="build-host-${mode}"
-            cmake -S . -B "$bdir" -G Ninja \
-              -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-              -DSPZR_BUILD_ANDROID_MOD=OFF \
-              -DSPZR_NEWER_SUPPORT="$mode" \
-              -DSPZR_BUILD_TESTS=ON > "${bdir}.log" 2>&1 || { tail -n 80 "${bdir}.log"; emit_err "${bdir}.log"; exit 1; }
-            cmake --build "$bdir" --parallel >> "${bdir}.log" 2>&1 || { tail -n 80 "${bdir}.log"; emit_err "${bdir}.log"; exit 1; }
-            ctest --test-dir "$bdir" -j1 --output-on-failure > "${bdir}-ctest.log" 2>&1 || { cat "${bdir}-ctest.log"; emit_err "${bdir}-ctest.log"; exit 1; }
-            echo "=== SPZR_NEWER_SUPPORT=${mode} ==="
-            tail -n 10 "${bdir}-ctest.log"
-          done
+          cmake -S . -B build-host -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DSPZR_BUILD_ANDROID_MOD=OFF \
+            -DSPZR_NEWER_SUPPORT="${{ matrix.newer_support }}" \
+            -DSPZR_BUILD_TESTS=ON > host.log 2>&1 || { tail -n 80 host.log; emit_err host.log; exit 1; }
+          cmake --build build-host --parallel >> host.log 2>&1 || { tail -n 80 host.log; emit_err host.log; exit 1; }
+          ctest --test-dir build-host -j1 --output-on-failure > ctest.log 2>&1 || { cat ctest.log; emit_err ctest.log; exit 1; }
+          tail -n 45 ctest.log

@@ -601,8 +601,15 @@ void testStreamingDiscMasterEfxAndStrictMenuNoEfx(const FmodFns& fmod) {
 } // namespace
 
 int main() {
+#if defined(SPZR_NEWER_SUPPORT)
+    expect(spzr::version::Version == "0.1.9.6-mc26.60+",
+           "Newer Support version string is 0.1.9.6-mc26.60+");
+    expect(spzr::version::Name == "SPZR Newer Support",
+           "Newer Support name is SPZR Newer Support");
+#else
     expect(spzr::version::Version == "0.1.9.6-spp-stage1",
            "version string is 0.1.9.6-spp-stage1");
+#endif
 
     void* lib = dlopen("libfmod.so", RTLD_NOW | RTLD_GLOBAL);
     if (!lib) {
