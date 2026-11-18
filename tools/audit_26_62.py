@@ -98,23 +98,16 @@ BLOCK_SOLID_PATTERNS = [
 ]
 
 
-def resolve_mediafire(page_url: str) -> str:
-    req = urllib.request.Request(page_url, headers={"User-Agent": "Mozilla/5.0"})
-    html = urllib.request.urlopen(req, timeout=60).read().decode("utf-8", "replace")
-    m = re.search(r'href="(https?://download[^"]+)"', html)
-    if m:
-        return m.group(1)
-    m = re.search(r'data-scrambled-url="([^"]+)"', html)
-    if m:
-        return base64.b64decode(m.group(1)).decode("utf-8")
-    raise RuntimeError(f"Could not resolve MediaFire URL: {page_url}")
+import sys
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from re_bedrock_arm64 import resolve_mediafire_direct_url, UA
 
 
 def download(url: str, dest: pathlib.Path) -> None:
     if dest.exists() and dest.stat().st_size > 0:
         return
-    direct = resolve_mediafire(url) if "mediafire.com/file/" in url else url
-    req = urllib.request.Request(direct, headers={"User-Agent": "Mozilla/5.0"})
+    direct = resolve_mediafire_direct_url(url) if "mediafire.com/file/" in url else url
+    req = urllib.request.Request(direct, headers={"User-Agent": UA})
     with urllib.request.urlopen(req, timeout=300) as r, open(dest, "wb") as f:
         while True:
             chunk = r.read(1 << 20)
@@ -559,19 +552,24 @@ def main() -> None:
     zip62 = wd / "26_62_lib.zip"
     mc62 = wd / "libminecraftpe_26_62.so"
 
-    download(args.mc2660_url, mc60)
+    report: dict[str, Any] = {}
+    try:
+        download(args.mc2660_url, mc60)
+        report["1.26.60"] = audit_one("1.26.60", mc60)
+    except Exception as exc:
+        print(f"::warning title=MC2660::{type(exc).__name__}: {exc}")
+
     download(args.zip2662_url, zip62)
     with zipfile.ZipFile(zip62) as zf:
-        with zf.open("26_62_lib/libminecraftpe.so") as src, open(mc62, "wb") as dst:
+        member = next(n for n in zf.namelist() if n.endswith("libminecraftpe.so"))
+        with zf.open(member) as src, open(mc62, "wb") as dst:
             while True:
                 c = src.read(1 << 20)
                 if not c:
                     break
                 dst.write(c)
 
-    r60 = audit_one("1.26.60", mc60)
-    r62 = audit_one("1.26.62", mc62)
-    report = {"1.26.60": r60, "1.26.62": r62}
+    report["1.26.62"] = audit_one("1.26.62", mc62)
     pathlib.Path(args.output).write_text(json.dumps(report, indent=2))
 
     lines = ["# Dual-Binary Verification: Bedrock 1.26.60 & 1.26.62\n"]
