@@ -29,7 +29,8 @@ jobs:
         run: |
           set -euo pipefail
           python3 tools/audit_26_62.py \
-            --zip-url "https://www.mediafire.com/file/h0ul6xuaghksgqm/26_62_lib.zip/file" \
+            --mc2660-url "https://www.mediafire.com/file/6u52an5lkwhcp4d/libminecraftpe.so/file" \
+            --zip2662-url "https://www.mediafire.com/file/h0ul6xuaghksgqm/26_62_lib.zip/file" \
             --workdir /tmp/re2662 \
             --output /tmp/re2662/report.json \
             --summary /tmp/re2662/summary.md
