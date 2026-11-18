@@ -76,6 +76,7 @@ private:
     audio::doppler::VelocityTracker listenerVelocity_{};
     spr::OcclusionModeFlags lastOcclusionModes_{};
     bool hadOcclusionModeSnapshot_ = false;
+    bool wasAnyPerSourceActive_ = false;
     bool hadValidAcousticInputs_ = false;
     std::chrono::steady_clock::time_point nextMeasurement_{};
 };

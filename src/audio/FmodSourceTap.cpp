@@ -223,6 +223,10 @@ Result playSoundDetour(void* system, void* sound, void* group, bool paused,
         }
 
         if (ui2D || uiName) {
+            // Defensive guard: if FMOD ever reuses a channel handle from an earlier
+            // finished 3D sound for a 2D UI/menu sound, ensure zero 3D taps remain.
+            FmodChannelTap::detachChannel(channel);
+            FmodSourceOcclusion::detach(channel);
             g_uiSoundCalls.fetch_add(1, std::memory_order_relaxed);
             g_lastUiSoundNs.store(monotonicNs(), std::memory_order_relaxed);
         } else if (explicit3D) {
@@ -473,6 +477,15 @@ std::uint64_t FmodSourceTap::lastWorld3DSoundNs() noexcept {
     return g_lastWorld3DSoundNs.load(std::memory_order_relaxed);
 }
 
+void FmodSourceTap::clearWorldActivity() noexcept {
+    g_lastWorld3DSoundNs.store(0, std::memory_order_relaxed);
+    g_lastChannel.store(0, std::memory_order_relaxed);
+    g_lastDrainedChannelSeq.store(
+        g_pendingChannelSeq.load(std::memory_order_acquire), std::memory_order_release);
+    g_lastDrainedSeq.store(
+        g_sourceUpdates.load(std::memory_order_acquire), std::memory_order_release);
+}
+
 #if defined(SPZR_HOST_TEST)
 void FmodSourceTap::noteUiSoundForTest() noexcept {
     g_uiSoundCalls.fetch_add(1, std::memory_order_relaxed);
@@ -487,6 +500,7 @@ void FmodSourceTap::noteWorld3DSoundForTest() noexcept {
 void FmodSourceTap::resetUiGateForTest() noexcept {
     g_lastUiSoundNs.store(0, std::memory_order_relaxed);
     g_lastWorld3DSoundNs.store(0, std::memory_order_relaxed);
+    FmodChannelTap::resetActiveAudioForTest();
 }
 
 void FmodSourceTap::recordWorld3DChannelForTest(void* channel) noexcept {

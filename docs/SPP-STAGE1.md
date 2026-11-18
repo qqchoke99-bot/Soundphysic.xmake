@@ -111,3 +111,11 @@ Untouched upstream baselines `SPZR-EFX-0.1.8.6-beta-source.zip` and `SPZR-EFX-0.
 3. **Slightly louder, more noticeable discrete Echo (`src/audio/OpenAlSoftEfx.cpp`, `include/spr/RoomAcousticController.hpp`):**
    - Gently boosted loopback `echoSlot_` gain (`0.72 -> 0.85`), geometric/SPR echo send ceilings, cave echo balance, and echo clarity/feedback (~`+3.5..+5.5 dB` overall) so cliff, canyon, underground gallery, and distant cave-wall echoes are easy to notice while remaining cleanly below diffuse cave reverb, decaying without flutter, and keeping zero false outdoor/forest/house echo.
 
+## Persistent Streaming Music-Disc EFX Across Repeated Occlusion Toggles in 0.1.9.6
+
+1. **Zero orphaned streaming 3D channels across unlimited Occlusion/Doppler toggle cycles (`src/bedrock/BedrockRuntime.{hpp,cpp}`, `src/audio/FmodSourceOcclusion.cpp`, `src/audio/FmodChannelTap.{hpp,cpp}`):**
+   - Kept in-world per-source 3D tracking armed across toggle cycles so disabling `Occlusion`, `Occlusion Volume`, `Sound Occlusion`, `Occlusion Lowpass`, and/or `Doppler Effect` glides attached streams (Jukebox music discs, portals, waterfalls, minecarts) to bit-exact unity dry passthrough without detaching or clearing their live FMOD channels or 3D positions; full DSP teardown runs strictly on world exit / menu entry.
+   - Added `FmodChannelTap::forEachActiveChannel` plus live `FMOD::ChannelControl::get3DAttributes` hydration inside `FmodSourceOcclusion::adoptChannel` so already-playing explicit-3D streams re-adopt and evaluate immediately without needing to replay the sound.
+2. **Uninterrupted Reverb & Echo recovery on streaming 3D sources with strict zero menu EFX preserved (`src/audio/FmodChannelTap.{hpp,cpp}`, `src/audio/FmodMasterEfxBridge.cpp`, `src/audio/FmodSourceTap.{hpp,cpp}`):**
+   - Recorded audible output timestamps (`lastActiveAudioNs`) exclusively inside explicit-3D `FmodChannelTap::readCallback` and allowed `isMenuInputGated` to reopen after a full `>= 750 ms` dry post-UI guard when an unpaused 3D world stream continues past a UI toggle click or game resume — restoring full Reverb and Echo to still-playing music discs without replaying `playSound`, while keeping Main Menu, Pause/Settings menus, paused singleplayer discs, UI clicks/sliders, and 2D menu/background music 100% dry with smooth pre-menu tail decay.
+

@@ -23,8 +23,25 @@ public:
     // Returns the tap id, or 0 if this channel cannot be tapped.
     static std::uint32_t attach(void* fmodSystem, void* channel, void* fmodDsp) noexcept;
 
-    // Detaches by tap id. Safe to call from the game thread at any time.
+    // Detaches by tap id or raw channel pointer. Safe to call from game/audio threads.
     static void detach(std::uint32_t tapId) noexcept;
+    static void detachChannel(void* channel) noexcept;
+
+    // Detaches and releases all active channel taps and clears streaming 3D activity
+    // (invoked on world exit / runtime disable so menus never retain world state).
+    static void stop() noexcept;
+
+    // Visits every currently active 3D channel handle (invoked outside the tap lock)
+    // so FmodSourceOcclusion can adopt already-streaming sounds such as music discs.
+    static void forEachActiveChannel(void (*visitor)(void* channel) noexcept) noexcept;
+
+    // Monotonic timestamp (same clock as FmodSourceTap::nowMonotonicNs) of the most
+    // recent mix block where an active explicit-3D channel produced audible audio.
+    // Never updated by 2D UI clicks, 2D menu/background music, or paused channels.
+    static std::uint64_t lastActiveAudioNs() noexcept;
+#if defined(SPZR_HOST_TEST)
+    static void resetActiveAudioForTest() noexcept;
+#endif
 
     struct Status {
         std::uint32_t activeTaps = 0;

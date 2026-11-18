@@ -194,9 +194,12 @@ bool BedrockRuntime::disable() noexcept {
     roomController_.withdraw();
     listenerVelocity_.reset();
     hadOcclusionModeSnapshot_ = false;
+    wasAnyPerSourceActive_ = false;
     hadValidAcousticInputs_ = false;
     audio::FmodMasterEfxBridge::stop();
     audio::FmodSourceOcclusion::stop();
+    audio::FmodChannelTap::stop();
+    audio::FmodSourceTap::clearWorldActivity();
     audio::FmodSourceTap::uninstall();
     removeHook();
     world_.clear();
@@ -595,6 +598,8 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
     } else if (!region && priorRegion) {
         world_.clear();
         audio::FmodSourceOcclusion::stop();
+        audio::FmodChannelTap::stop();
+        audio::FmodSourceTap::clearWorldActivity();
     }
 
     bool listenerFromFmod = false;
@@ -724,28 +729,40 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
     // Drive ALL per-source occlusion modes (Occlusion, Sound Occlusion, Occlusion
     // Lowpass, independent Occlusion Volume) and 3D Doppler Effect strictly on explicit
     // 3D world channels while in a loaded world; 2D/UI/menu sounds are never attached.
+    // Keep 3D slot tracking armed across in-world toggle cycles so long-running streams
+    // (such as Jukebox music discs, waterfalls, portals, and minecarts) stay at unity
+    // dry passthrough when toggled off and re-engage immediately when toggled back on
+    // 2, 10, or 100 times without ever needing to replay the sound. Full DSP teardown
+    // runs strictly on world exit / menu entry.
     const spr::OcclusionModeFlags occModes = inputsValid
         ? features.occlusionModes()
         : spr::OcclusionModeFlags{false, false, false, false};
     const bool wantOcclusion = inputsValid && occModes.anyEnabled();
     const bool wantDoppler = inLoadedWorld && features.doppler;
-    const bool wantPerSource =
-        audio::FmodSourceTap::installed() && (wantOcclusion || wantDoppler);
+    const bool anyPerSourceActive = wantOcclusion || wantDoppler;
+    const bool trackWorldSources = audio::FmodSourceTap::installed() && inLoadedWorld;
 
-    audio::FmodSourceOcclusion::setArmed(wantPerSource);
+    audio::FmodSourceOcclusion::setArmed(trackWorldSources);
 
-    if (!wantPerSource) {
+    if (!trackWorldSources) {
         hadOcclusionModeSnapshot_ = false;
+        wasAnyPerSourceActive_ = false;
         if (audio::FmodSourceOcclusion::status().attachedSources > 0) {
             audio::FmodSourceOcclusion::stop();
         }
+        if (audio::FmodChannelTap::status().activeTaps > 0) {
+            audio::FmodChannelTap::stop();
+        }
     } else {
+        const bool reenabledPerSource = anyPerSourceActive && !wasAnyPerSourceActive_;
+        wasAnyPerSourceActive_ = anyPerSourceActive;
+
         if (fmodSystem != nullptr) {
             audio::FmodSourceOcclusion::setListenerKinematics(
                 position, listenerVel, kinNowSec);
             static std::atomic<void*> s_adoptSystem{nullptr};
             s_adoptSystem.store(fmodSystem, std::memory_order_release);
-            audio::FmodSourceTap::drainPendingChannels([](void* ch) noexcept {
+            const auto adoptOne = +[](void* ch) noexcept {
                 void* sys = s_adoptSystem.load(std::memory_order_acquire);
                 if (sys == nullptr || ch == nullptr) return;
                 if (audio::FmodSourceOcclusion::adoptChannel(sys, ch)) {
@@ -757,7 +774,17 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                             kin.hasVelocity, kin.timeSeconds);
                     }
                 }
-            });
+            };
+            audio::FmodSourceTap::drainPendingChannels(adoptOne);
+            // Also re-adopt any already-playing explicit-3D stream (e.g. a music disc
+            // that began before world inputs stabilized) straight from FmodChannelTap,
+            // pulling its live 3D coordinates from FMOD without replaying the sound.
+            if (reenabledPerSource ||
+                (anyPerSourceActive &&
+                 audio::FmodSourceOcclusion::status().attachedSources <
+                     audio::FmodChannelTap::status().activeTaps)) {
+                audio::FmodChannelTap::forEachActiveChannel(adoptOne);
+            }
             audio::FmodSourceTap::drainChannelKinematics(
                 [](void* ch, const audio::FmodChannelKinematics& kin) noexcept {
                     audio::FmodSourceOcclusion::setSourceKinematics(
@@ -780,7 +807,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
             // Evaluate immediately on first frame for newly positioned 3D sounds and
             // on any live Mod Menu toggle change, plus every 3 frames (~20 Hz) for
             // continuous wall/doorway/moving-entity tracking.
-            if (modesChanged ||
+            if (modesChanged || reenabledPerSource ||
                 audio::FmodSourceOcclusion::hasPendingInitialOcclusion() ||
                 (frame % 3U) == 0U) {
                 const auto config =
@@ -788,13 +815,13 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                 audio::FmodSourceOcclusion::update(world_, config, occModes);
             }
         } else if (modesChanged) {
-            // All occlusion modes toggled off while Doppler stays enabled: restore
-            // flat unity direct gain and open filter immediately.
+            // All occlusion modes toggled off: restore bit-exact unity direct gain and
+            // open filter immediately without detaching live 3D channels.
             audio::FmodSourceOcclusion::clearOcclusionTargets();
         }
 
-        // Frame-rate 3D Doppler update (zero world raycasts; restores original channel
-        // base pitch immediately when Doppler is toggled off).
+        // Frame-rate 3D Doppler update + finished-channel slot reaping (zero world
+        // raycasts; restores original channel base pitch immediately when Doppler is off).
         audio::FmodSourceOcclusion::updateDoppler(kinNowSec, wantDoppler);
     }
 

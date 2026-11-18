@@ -1,5 +1,6 @@
 #include "audio/FmodMasterEfxBridge.hpp"
 
+#include "audio/FmodChannelTap.hpp"
 #include "audio/FmodSourceTap.hpp"
 #include <dlfcn.h>
 
@@ -207,7 +208,22 @@ bool isMenuInputGated(std::uint64_t nowNs, std::uint64_t& outDeltaNs) noexcept {
             constexpr std::uint64_t kPostResumeClickNs = 220'000'000ULL;
             return delta <= std::min(window, kPostResumeClickNs);
         }
-        // Inside pause/settings/menu screen (zero 3D world sounds since UI interaction):
+        // Already-playing continuous 3D world stream (such as a Jukebox music disc,
+        // waterfall, or portal whose single playSound fired before the UI click):
+        // keep input strictly muted for the FULL post-UI guard (>= 750 ms) so every
+        // menu/UI click, slider, and screen transition finishes 100% dry, and only
+        // reopen once an unpaused explicit-3D channel tap proves sustained audible
+        // world audio after that guard. Main menu, silent/2D-only pause or settings
+        // screens, 2D menu/game music, and paused singleplayer channels never update
+        // lastActiveAudioNs(), so all menus remain 100% gated for the full session.
+        constexpr std::uint64_t kMinPostUiStreamGuardNs = 750'000'000ULL;
+        const std::uint64_t streamGuardNs = std::max(window, kMinPostUiStreamGuardNs);
+        const std::uint64_t lastStream3D = FmodChannelTap::lastActiveAudioNs();
+        if (delta > streamGuardNs && lastStream3D > lastUi &&
+            (lastStream3D - lastUi) > streamGuardNs) {
+            return false;
+        }
+        // Inside pause/settings/menu screen (zero 3D world audio since UI interaction):
         // hold EFX input closed across the menu session while prior cave reverb decays.
         constexpr std::uint64_t kMenuSessionHoldNs = 60'000'000'000ULL;
         return delta <= std::max(window, kMenuSessionHoldNs);

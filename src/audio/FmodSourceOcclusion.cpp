@@ -227,12 +227,16 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
         return 0;
     }
 
-    const float targetGain = std::clamp(slot->targetGain.load(std::memory_order_acquire), 0.0f, 1.0f);
+    const float rawGain = slot->targetGain.load(std::memory_order_acquire);
+    const float rawCutoff = slot->targetCutoff.load(std::memory_order_acquire);
+    const float rawDoppler = slot->dspDopplerRatio.load(std::memory_order_acquire);
+    const float targetGain =
+        std::isfinite(rawGain) ? std::clamp(rawGain, 0.0f, 1.0f) : 1.0f;
     const float targetCutoff =
-        std::clamp(slot->targetCutoff.load(std::memory_order_acquire), 0.010f, 1.0f);
-    const float targetDspDoppler = std::clamp(
-        slot->dspDopplerRatio.load(std::memory_order_acquire),
-        doppler::kMinPitchRatio, doppler::kMaxPitchRatio);
+        std::isfinite(rawCutoff) ? std::clamp(rawCutoff, 0.010f, 1.0f) : 1.0f;
+    const float targetDspDoppler = std::isfinite(rawDoppler)
+        ? std::clamp(rawDoppler, doppler::kMinPitchRatio, doppler::kMaxPitchRatio)
+        : 1.0f;
 
     // Snap initial gain/cutoff on the very first rendered mix block so newly spawned
     // sounds behind obstacles start already occluded with zero un-occluded pop.
@@ -707,6 +711,16 @@ bool attachImpl(void* fmodSystem, void* channel, bool allowLog,
         }
         return false;
     }
+
+    // When adopting an already-playing 3D stream on the game thread (such as a live
+    // Jukebox music disc whose initial playSound/set3DAttributes ran earlier), hydrate
+    // its current 3D position immediately from FMOD so occlusion evaluates this frame
+    // without requiring the sound to be replayed.
+    if (!replaceExisting) {
+        refreshSlotFromFmod3DLocked(
+            g_slots[index], g_listenerTimeSec.load(std::memory_order_relaxed));
+    }
+
     if (allowLog && g_attachLogCount < 4) {
         ++g_attachLogCount;
         SPZR_LOGI("source occlusion: DSP attached to channel (rate={} Hz, pitchCtrl={})",
@@ -740,10 +754,25 @@ bool FmodSourceOcclusion::adoptChannel(void* fmodSystem, void* channel) noexcept
 
 void FmodSourceOcclusion::detach(void* channel) noexcept {
     if (channel == nullptr) return;
+    // Fast pre-check avoids taking g_mutex when no active slot exists.
+    bool anyActive = false;
+    for (const Slot& s : g_slots) {
+        if (s.active.load(std::memory_order_relaxed)) {
+            anyActive = true;
+            break;
+        }
+    }
+    if (!anyActive) return;
+
     std::lock_guard<std::mutex> lock(g_mutex);
     const std::size_t index = slotFor(channel);
     if (index == kMaxSources) return;
-    retireSlotLocked(g_slots[index], /*channelStillValid=*/true);
+    bool valid = true;
+    if (g_isPlaying != nullptr) {
+        bool playing = false;
+        valid = (g_isPlaying(channel, &playing) == 0);
+    }
+    retireSlotLocked(g_slots[index], valid);
 }
 
 void FmodSourceOcclusion::stop() noexcept {

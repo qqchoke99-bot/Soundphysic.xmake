@@ -57,6 +57,9 @@ public:
     // Monotonic timestamp of the most recent explicit 3D world sound, used to hold
     // EFX input closed across entire menu/pause sessions while prior world tails fade.
     static std::uint64_t lastWorld3DSoundNs() noexcept;
+    // Clears world-only 3D timestamps and un-drained pending channels on world exit so
+    // returning to the main menu never carries stale world activity (preserves lastUi).
+    static void clearWorldActivity() noexcept;
     // Same monotonic clock the UI timestamp is taken from, so a delta between the two
     // is meaningful. Exposed rather than duplicated to keep one clock authority.
     static std::uint64_t nowMonotonicNs() noexcept;

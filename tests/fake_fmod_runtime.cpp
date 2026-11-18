@@ -129,6 +129,34 @@ extern "C" std::int32_t fakeFmodProcessChannel(void* ch, const float* in, float*
                                                unsigned int frames, int channels) {
     return runDsp(findAttachedDspForChannel(ch), in, out, frames, channels);
 }
+// Runs EVERY attached DSP on `ch` in attachment order (mirroring FMOD's per-channel
+// DSP chain: ChannelTap -> SourceOcclusion), outputting silence when `ch` is paused.
+extern "C" std::int32_t fakeFmodProcessChannelChain(void* ch, const float* in, float* out,
+                                                    unsigned int frames, int channels) {
+    if (!ch || !in || !out || channels <= 0) return -1;
+    const std::size_t samples =
+        static_cast<std::size_t>(frames) * static_cast<std::size_t>(channels);
+    if (const auto* s = findOrCreateChannel(ch, false); s != nullptr && s->paused) {
+        std::memset(out, 0, samples * sizeof(float));
+        return 0;
+    }
+    std::memmove(out, in, samples * sizeof(float));
+    for (auto& d : g_dsps) {
+        if (!d.inUse || !d.attached || d.owner != ch) continue;
+        const auto rc = runDsp(&d, out, out, frames, channels);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+// Runs strictly the master channel-group DSP (never intercepted by later channel DSPs).
+extern "C" std::int32_t fakeFmodProcessMaster(const float* in, float* out,
+                                              unsigned int frames, int channels) {
+    FakeDsp* master = nullptr;
+    for (auto& d : g_dsps) {
+        if (d.inUse && d.attached && d.owner == &g_master) master = &d;
+    }
+    return runDsp(master, in, out, frames, channels);
+}
 extern "C" int fakeFmodLastOutputChannels() { return g_lastOutputChannels; }
 
 extern "C" void fakeFmodSetChannelPitch(void* ch, float pitch) {

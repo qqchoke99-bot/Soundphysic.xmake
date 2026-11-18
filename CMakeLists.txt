@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-set(SPZR_VERSION "0.1.9.5-spp-stage1" CACHE STRING "SPZR EFX version suffix")
+set(SPZR_VERSION "0.1.9.6-spp-stage1" CACHE STRING "SPZR EFX version suffix")
 set(SPZR_OUTPUT_NAME "SPZR-EFX-${SPZR_VERSION}-beta")
 
 option(SPZR_BUILD_ANDROID_MOD "Build the Android mod library" ON)
