@@ -36,6 +36,9 @@ required=(src/audio/OpenAlSoftEfx.cpp src/audio/FmodMasterEfxBridge.cpp
           tests/CMakeLists.txt tests/efx_reverb_audible_test.cpp
           tests/directional_room_controller_test.cpp
           tests/efx_gate_lifecycle_integration_test.cpp
+          tests/newer_support_2660_test.cpp
+          newer-support/VersionNewerSupport.hpp newer-support/BedrockNewerSupport.hpp
+          newer-support/README.md research/BEDROCK_26_60_RE.md
           CMakeLists.txt include/spzr/Version.hpp
           assets/NOTICE assets/LICENSE assets/SPP-LICENSE.txt assets/icon.png
           docs/SPP-STAGE1.md docs/SPZR-VS-RESOUND.md docs/SPZR-VS-SOUNDPHYSICZ.md
@@ -59,8 +62,10 @@ import os, sys, zipfile
 
 out, ver = sys.argv[1], sys.argv[2]
 base = "SPZR-EFX-" + ver
-skip_dirs = {"build", "build-host", "build-android", "backups", "dist",
-             "deliverables", "release", ".git", "__pycache__", ".cache", "out"}
+skip_dirs = {"build", "build-host", "build-host-OFF", "build-host-ON",
+             "build-android", "build-android-og", "build-android-ns",
+             "backups", "dist", "deliverables", "release", ".git",
+             "__pycache__", ".cache", "out"}
 skip_files = {"sources_latest.tgz"}
 
 count = 0

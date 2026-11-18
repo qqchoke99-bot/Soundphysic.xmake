@@ -276,8 +276,10 @@ std::uintptr_t findIn(const std::vector<ReadableRange>& ranges, const Pattern& p
 }
 
 // --- Anchor fallback -------------------------------------------------------
-// Core bytes of ClientInstance::update: MRS x25,TPIDR_EL0 / MOV x19,x0 / MOV w20,w1.
-// See the header comment for why this is a safe relaxation.
+// Core bytes of ClientInstance::update: MRS xN,TPIDR_EL0 / MOV x19,x0 / MOV w20,w1.
+// In OG 1.26.52 xN is fixed to x25 (0x59); in Newer Support (1.26.60+, Clang 19+)
+// xN accepts any callee-saved x16..x31 (`0x50..0x5F`; verified x23 = 0x57 @ 0x09b6ed98
+// with unique accepted.size() == 1 across all 342 MiB of 1.26.60 libminecraftpe.so).
 constexpr std::uint8_t kAnchorCore[] = {
     0x59, 0xD0, 0x3B, 0xD5, 0xF3, 0x03, 0x00, 0xAA, 0xF4, 0x03, 0x01, 0x2A};
 constexpr std::size_t kAnchorCoreSize = sizeof(kAnchorCore);
@@ -294,6 +296,16 @@ SignatureMatch anchorIn(const std::vector<ReadableRange>& ranges, AnchorDiagnost
         const std::size_t limit = size - kAnchorCoreSize;
         std::size_t i = 0;
         while (i <= limit) {
+#if defined(SPZR_NEWER_SUPPORT)
+            const void* hit = std::memchr(data + i + 1, kAnchorCore[1], limit - i + 1);
+            if (hit == nullptr) break;
+            i = static_cast<std::size_t>(static_cast<const uint8_t*>(hit) - data) - 1;
+            if ((data[i] & 0xF0u) != 0x50u ||
+                std::memcmp(data + i + 1, kAnchorCore + 1, kAnchorCoreSize - 1) != 0) {
+                ++i;
+                continue;
+            }
+#else
             const void* hit = std::memchr(data + i, kAnchorCore[0], limit - i + 1);
             if (hit == nullptr) break;
             i = static_cast<std::size_t>(static_cast<const uint8_t*>(hit) - data);
@@ -301,6 +313,7 @@ SignatureMatch anchorIn(const std::vector<ReadableRange>& ranges, AnchorDiagnost
                 ++i;
                 continue;
             }
+#endif
 
             AnchorDiagnostic candidate;
             candidate.tailOk = (i + kAnchorCoreSize + 16 <= size) &&
@@ -492,6 +505,36 @@ std::uintptr_t anchorRanges(const unsigned char* const* begins, const std::size_
         ranges.push_back(ReadableRange{begins[i], begins[i] + sizes[i], true});
     }
     return anchorIn(ranges, diagnostics, maxDiagnostics).address;
+}
+
+SignatureMatch scanVariantsRanges(const unsigned char* const* begins, const std::size_t* sizes,
+                                  std::size_t rangeCount, const char* const* variants,
+                                  std::size_t variantCount) noexcept {
+    SignatureMatch match;
+    if (variants == nullptr || variantCount == 0) return match;
+    std::vector<ReadableRange> ranges;
+    for (std::size_t i = 0; i < rangeCount; ++i) {
+        if (begins[i] == nullptr) continue;
+        ranges.push_back(ReadableRange{begins[i], begins[i] + sizes[i], true});
+    }
+    for (std::size_t i = 0; i < variantCount; ++i) {
+        if (variants[i] == nullptr) continue;
+        const Pattern pattern = compile(variants[i]);
+        if (pattern.bytes.empty()) continue;
+        std::size_t hits = 0;
+        const std::uintptr_t address = findIn(ranges, pattern, &hits);
+        if (address == 0) continue;
+        if (hits > 1) {
+            match.hits = hits;
+            continue;
+        }
+        match.address = address;
+        match.kind = i == 0 ? MatchKind::Primary : MatchKind::Variant;
+        match.variant = static_cast<int>(i);
+        match.hits = 1;
+        return match;
+    }
+    return match;
 }
 } // namespace detail
 #endif

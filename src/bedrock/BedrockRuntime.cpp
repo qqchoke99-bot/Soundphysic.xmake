@@ -14,6 +14,9 @@
 #include "spzr/DiagLog.hpp"
 #include "spzr/Log.hpp"
 #include "spzr/SafeRead.hpp"
+#if defined(SPZR_NEWER_SUPPORT)
+#include "BedrockNewerSupport.hpp"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -30,10 +33,21 @@ using ClientUpdateFn = void* (*)(void* self, bool value);
 using VtableGetterFn = void* (*)(void* self);
 using SolidFn = BedrockBlockWorld::SolidFn;
 
+constexpr double kWorldLimit = 30'000'000.0;
+
+#if defined(SPZR_NEWER_SUPPORT)
+constexpr const char* kRuntimeTargetLabel = "1.26.60+ (Newer Support)";
+constexpr std::size_t kClientInstanceGetRegionSlot = newer2660::kDefaultGetRegionSlot;           // 30
+constexpr std::size_t kClientInstanceGetLocalPlayerSlot = newer2660::kDefaultGetLocalPlayerSlot; // 31
+constexpr std::size_t kActorStateVectorComponentOffset =
+    newer2660::kDefaultActorStateVectorOffset; // 0x228
+constexpr const char* const* kClientUpdatePatterns = newer2660::kClientUpdatePatterns;
+constexpr std::size_t kClientUpdatePatternCount = newer2660::kClientUpdatePatternCount;
+#else
+constexpr const char* kRuntimeTargetLabel = "1.26.52";
 constexpr std::size_t kClientInstanceGetRegionSlot = 31;
 constexpr std::size_t kClientInstanceGetLocalPlayerSlot = 32;
 constexpr std::size_t kActorStateVectorComponentOffset = 0x208;
-constexpr double kWorldLimit = 30'000'000.0;
 
 // Uniquely verified against Bedrock 1.26.52.x AArch64 libminecraftpe.so.
 // Ordered from LONGEST store-pair prefix (7) to SHORTEST (5) so a 6-pair
@@ -66,6 +80,7 @@ constexpr const char* kGetLocalPlayerPattern =
 // BlockSource::isSolidBlockingBlock (unique in 1.26.52.x).
 constexpr const char* kBlockSolidPattern =
     "? ? ? F9 ? ? ? B9 ? ? ? 29 ? ? ? F9 E1 03 08 2A";
+#endif
 
 std::atomic<BedrockRuntime*> g_runtime{nullptr};
 // Static-lifetime raw pointer so both the inline hook and pl::memory::hook can
@@ -73,6 +88,15 @@ std::atomic<BedrockRuntime*> g_runtime{nullptr};
 void* g_originalUpdateRaw = nullptr;
 std::atomic<void*> g_updateTarget{nullptr};
 std::atomic<VtableGetterFn> g_getLocalPlayerFn{nullptr};
+#if defined(SPZR_NEWER_SUPPORT)
+std::atomic<VtableGetterFn> g_getRegionFn{nullptr};
+std::atomic<std::size_t> g_blockSolidVtableSlot{newer2660::kDefaultBlockSolidVtableSlot};
+// Cached read-only vtable inspections (game-thread only, reset on unhook).
+void** g_checkedClientVtable = nullptr;
+newer2660::ClientSlotBinding g_clientSlots{};
+void** g_checkedActorVtable = nullptr;
+std::size_t g_resolvedActorStateVectorOffset = kActorStateVectorComponentOffset;
+#endif
 std::atomic<SolidFn> g_solidFunction{nullptr};
 std::atomic<bool> g_fmodTapFailureLogged{false};
 
@@ -112,11 +136,130 @@ void* queryLocalPlayer(void* client) noexcept {
     if (const VtableGetterFn direct = g_getLocalPlayerFn.load(std::memory_order_acquire)) {
         return direct(client);
     }
+#if defined(SPZR_NEWER_SUPPORT)
+    if (table != g_checkedClientVtable) {
+        g_checkedClientVtable = table;
+        const auto regAddr = reinterpret_cast<std::uintptr_t>(
+            g_getRegionFn.load(std::memory_order_acquire));
+        const auto plrAddr = reinterpret_cast<std::uintptr_t>(
+            g_getLocalPlayerFn.load(std::memory_order_acquire));
+        g_clientSlots = newer2660::resolveClientVtablePair(
+            regAddr, plrAddr,
+            [&](std::size_t slot, std::uintptr_t& out) noexcept {
+                void* p = nullptr;
+                if (!safeValue(table + slot, p)) return false;
+                out = spzr::mem::untagPointer(p);
+                return true;
+            },
+            [](std::uintptr_t addr, std::uint32_t& word) noexcept {
+                return safeValue(reinterpret_cast<const void*>(addr), word);
+            },
+            [](std::uintptr_t addr) noexcept {
+                return spzr::mem::plausibleCodePointer(reinterpret_cast<const void*>(addr));
+            });
+        SPZR_LOGI("Newer Support ClientInstance vtable verified: regionSlot={} (safe={}), "
+                  "playerSlot={} (safe={}), shifted={}",
+                  g_clientSlots.regionSlot, g_clientSlots.regionSlotSafe,
+                  g_clientSlots.playerSlot, g_clientSlots.playerSlotSafe,
+                  g_clientSlots.shiftedFromDefault);
+    }
+    if (!g_clientSlots.playerSlotSafe) return nullptr;
+    void* rawFn = nullptr;
+    if (!safeValue(table + g_clientSlots.playerSlot, rawFn)) return nullptr;
+    if (!spzr::mem::plausibleCodePointer(rawFn)) return nullptr;
+    return reinterpret_cast<VtableGetterFn>(rawFn)(client);
+#else
     void* rawFn = nullptr;
     if (!safeValue(table + kClientInstanceGetLocalPlayerSlot, rawFn)) return nullptr;
     if (!spzr::mem::plausibleCodePointer(rawFn)) return nullptr;
     return reinterpret_cast<VtableGetterFn>(rawFn)(client);
+#endif
 }
+
+#if defined(SPZR_NEWER_SUPPORT)
+void* queryRegion2660(void* client, void* player) noexcept {
+    if (client == nullptr || player == nullptr) return nullptr;
+    void** table = nullptr;
+    if (!validObjectInstance(client, table)) return nullptr;
+
+    void* region = nullptr;
+    if (const VtableGetterFn direct = g_getRegionFn.load(std::memory_order_acquire)) {
+        region = direct(client);
+    } else {
+        if (table != g_checkedClientVtable) {
+            g_checkedClientVtable = table;
+            const auto regAddr = reinterpret_cast<std::uintptr_t>(
+                g_getRegionFn.load(std::memory_order_acquire));
+            const auto plrAddr = reinterpret_cast<std::uintptr_t>(
+                g_getLocalPlayerFn.load(std::memory_order_acquire));
+            g_clientSlots = newer2660::resolveClientVtablePair(
+                regAddr, plrAddr,
+                [&](std::size_t slot, std::uintptr_t& out) noexcept {
+                    void* p = nullptr;
+                    if (!safeValue(table + slot, p)) return false;
+                    out = spzr::mem::untagPointer(p);
+                    return true;
+                },
+                [](std::uintptr_t addr, std::uint32_t& word) noexcept {
+                    return safeValue(reinterpret_cast<const void*>(addr), word);
+                },
+                [](std::uintptr_t addr) noexcept {
+                    return spzr::mem::plausibleCodePointer(reinterpret_cast<const void*>(addr));
+                });
+            SPZR_LOGI("Newer Support ClientInstance vtable verified: regionSlot={} (safe={}), "
+                      "playerSlot={} (safe={}), shifted={}",
+                      g_clientSlots.regionSlot, g_clientSlots.regionSlotSafe,
+                      g_clientSlots.playerSlot, g_clientSlots.playerSlotSafe,
+                      g_clientSlots.shiftedFromDefault);
+        }
+        if (!g_clientSlots.regionSlotSafe) return nullptr;
+        region = virtualCall0(client, g_clientSlots.regionSlot);
+    }
+
+    if (region == nullptr) return nullptr;
+    const std::size_t solidSlot = g_blockSolidVtableSlot.load(std::memory_order_acquire);
+    const bool valid = newer2660::validateRegionForBlockSolid(
+        region, player, client, solidSlot,
+        [](std::uintptr_t addr, std::uintptr_t& out) noexcept {
+            void* p = nullptr;
+            if (!safeValue(reinterpret_cast<const void*>(addr), p)) return false;
+            out = reinterpret_cast<std::uintptr_t>(p);
+            return true;
+        },
+        [](std::uintptr_t addr) noexcept {
+            return spzr::mem::plausibleCodePointer(reinterpret_cast<const void*>(addr));
+        });
+    return valid ? region : nullptr;
+}
+
+std::size_t resolvePlayerStateVectorOffset2660(const void* player) noexcept {
+    void** actorVtable = nullptr;
+    if (!validObjectInstance(player, actorVtable)) {
+        return g_resolvedActorStateVectorOffset;
+    }
+    if (actorVtable != g_checkedActorVtable) {
+        g_checkedActorVtable = actorVtable;
+        const auto probe = newer2660::decodeActorStateVectorOffset(
+            96u,
+            [&](std::size_t slot, std::uintptr_t& fnOut) noexcept {
+                void* p = nullptr;
+                if (!safeValue(actorVtable + slot, p)) return false;
+                if (!spzr::mem::plausibleCodePointer(p)) return false;
+                fnOut = spzr::mem::untagPointer(p);
+                return true;
+            },
+            [](std::uintptr_t addr, std::uint32_t& wordOut) noexcept {
+                return safeValue(reinterpret_cast<const void*>(addr), wordOut);
+            });
+        g_resolvedActorStateVectorOffset = probe.offset;
+        SPZR_LOGI("Newer Support Actor StateVectorComponent offset=0x{:x} "
+                  "(autoDetected={}, crossConfirmed={}, getPosSlot={}, confirmSlot={})",
+                  probe.offset, probe.autoDetected, probe.crossConfirmed,
+                  probe.getPosSlot, probe.confirmSlot);
+    }
+    return g_resolvedActorStateVectorOffset;
+}
+#endif
 
 void formatArm64Words(std::uintptr_t address, std::size_t count,
                       char* buf, std::size_t bufSize) noexcept {
@@ -300,17 +443,34 @@ bool BedrockRuntime::installHook() noexcept {
                       updateMatch.address);
         }
     }
+#if defined(SPZR_NEWER_SUPPORT)
+    const auto playerMatch = sprbedrock::memory::resolveSignatureVariants(
+        newer2660::kGetLocalPlayerPatterns, newer2660::kGetLocalPlayerPatternCount,
+        "libminecraftpe.so");
+    const auto regionMatch = sprbedrock::memory::resolveSignatureVariants(
+        newer2660::kGetRegionPatterns, newer2660::kGetRegionPatternCount,
+        "libminecraftpe.so");
+    const auto solidMatch = sprbedrock::memory::resolveSignatureVariants(
+        newer2660::kBlockSolidPatterns, newer2660::kBlockSolidPatternCount,
+        "libminecraftpe.so");
+    const std::uintptr_t regionAddress = regionMatch.address;
+    constexpr const char* kPrimaryDiagUpdatePat = newer2660::kClientUpdatePatterns[3];
+    constexpr const char* kPrimaryDiagSolidPat = newer2660::kBlockSolidPatterns[0];
+#else
     const auto playerMatch = sprbedrock::memory::resolveSignatureEx(
         kGetLocalPlayerPattern, "libminecraftpe.so");
     const auto solidMatch = sprbedrock::memory::resolveSignatureEx(
         kBlockSolidPattern, "libminecraftpe.so");
+    constexpr const char* kPrimaryDiagUpdatePat = kClientUpdatePatterns[1];
+    constexpr const char* kPrimaryDiagSolidPat = kBlockSolidPattern;
+#endif
     std::uintptr_t updateAddress = updateMatch.address;
     const std::uintptr_t playerAddress = playerMatch.address;
     const std::uintptr_t solidAddress = solidMatch.address;
 
     if (!updateAddress) {
         const auto report = sprbedrock::memory::scanDiagnostics(
-            kClientUpdatePatterns[1], "libminecraftpe.so");
+            kPrimaryDiagUpdatePat, "libminecraftpe.so");
         if (!report.moduleFound) {
             if (!diagnosedMissingModule_) {
                 diagnosedMissingModule_ = true;
@@ -323,11 +483,12 @@ bool BedrockRuntime::installHook() noexcept {
             diagnosedMissingModule_ = false;
             if (!diagnosedMissingSignature_) {
                 diagnosedMissingSignature_ = true;
-                SPZR_LOGW("Bedrock 1.26.52 ClientInstanceUpdate unresolved; no game-thread "
+                SPZR_LOGW("Bedrock {} ClientInstanceUpdate unresolved; no game-thread "
                           "driver means no player position or acoustic updates "
                           "(PT_LOAD={}, readable={}, exec={}, scanned={} KiB, "
                           "execScanned={} KiB, partialExec={}, patternBytes={}, "
                           "ambiguity={}, BlockSolid=0x{:x})",
+                          kRuntimeTargetLabel,
                           report.segments, report.readableSegments,
                           report.executableSegments, report.bytesScanned / 1024,
                           report.bytesExecutable / 1024,
@@ -392,8 +553,37 @@ bool BedrockRuntime::installHook() noexcept {
                   playerMatch.hits, kClientInstanceGetLocalPlayerSlot);
     }
 
+#if defined(SPZR_NEWER_SUPPORT)
+    g_checkedClientVtable = nullptr;
+    g_checkedActorVtable = nullptr;
+    g_resolvedActorStateVectorOffset = kActorStateVectorComponentOffset;
+    if (regionAddress != 0 &&
+        spzr::mem::plausibleCodePointer(reinterpret_cast<const void*>(regionAddress))) {
+        g_getRegionFn.store(reinterpret_cast<VtableGetterFn>(regionAddress),
+                            std::memory_order_release);
+        SPZR_LOGI("ClientInstanceGetRegion resolved at 0x{:x} (slot {} fallback ready)",
+                  regionAddress, kClientInstanceGetRegionSlot);
+    } else {
+        g_getRegionFn.store(nullptr, std::memory_order_release);
+        SPZR_LOGI("ClientInstanceGetRegion signature unresolved (hits={}); using verified vtable slot {}",
+                  regionMatch.hits, kClientInstanceGetRegionSlot);
+    }
+#endif
+
     if (solidAddress != 0 &&
         spzr::mem::plausibleCodePointer(reinterpret_cast<const void*>(solidAddress))) {
+#if defined(SPZR_NEWER_SUPPORT)
+        bool slotDecoded = false;
+        const std::size_t decodedSlot = newer2660::decodeBlockSolidThunkSlot(
+            solidAddress,
+            [](std::uintptr_t addr, std::uint32_t& wordOut) noexcept {
+                return safeValue(reinterpret_cast<const void*>(addr), wordOut);
+            },
+            &slotDecoded);
+        g_blockSolidVtableSlot.store(decodedSlot, std::memory_order_release);
+        SPZR_LOGI("BlockSolid thunk vtable slot={} (0x{:x}, decoded={})",
+                  decodedSlot, decodedSlot * sizeof(void*), slotDecoded);
+#endif
         g_solidFunction.store(reinterpret_cast<SolidFn>(solidAddress),
                               std::memory_order_release);
         SPZR_LOGI("world block query attached at 0x{:x} (ambiguity={}, updateAmbiguity={})",
@@ -404,7 +594,7 @@ bool BedrockRuntime::installHook() noexcept {
         if (!warnedNoWorldQuery) {
             warnedNoWorldQuery = true;
             const auto report = sprbedrock::memory::scanDiagnostics(
-                kBlockSolidPattern, "libminecraftpe.so");
+                kPrimaryDiagSolidPat, "libminecraftpe.so");
             SPZR_LOGW("world block query unresolved (BlockSolid=0x0, ambiguity={}, "
                       "patternBytes={}, execScanned={} KiB). Consequence: occlusion and "
                       "room acoustics stay fail-closed (silent wet return, untouched dry "
@@ -433,7 +623,8 @@ bool BedrockRuntime::installHook() noexcept {
 
     g_updateTarget.store(reinterpret_cast<void*>(updateAddress), std::memory_order_release);
     hookInstalled_.store(true, std::memory_order_release);
-    SPZR_LOGI("Bedrock 1.26.52 frame/world hooks attached (safeRead=pipe, sigsysFree=true)");
+    SPZR_LOGI("Bedrock {} frame/world hooks attached (safeRead=pipe, sigsysFree=true)",
+              kRuntimeTargetLabel);
     if (audio::FmodSourceTap::install()) {
         SPZR_LOGI("FMOD source taps attached; OpenAL Soft EFX master bridge will start after FMOD system initialization");
     } else {
@@ -455,6 +646,15 @@ void BedrockRuntime::removeHook() noexcept {
     }
     __atomic_store_n(&g_originalUpdateRaw, nullptr, __ATOMIC_RELEASE);
     g_getLocalPlayerFn.store(nullptr, std::memory_order_release);
+#if defined(SPZR_NEWER_SUPPORT)
+    g_getRegionFn.store(nullptr, std::memory_order_release);
+    g_blockSolidVtableSlot.store(newer2660::kDefaultBlockSolidVtableSlot,
+                                 std::memory_order_release);
+    g_checkedClientVtable = nullptr;
+    g_clientSlots = {};
+    g_checkedActorVtable = nullptr;
+    g_resolvedActorStateVectorOffset = kActorStateVectorComponentOffset;
+#endif
     g_solidFunction.store(nullptr, std::memory_order_release);
     SPZR_LOGI("Bedrock update hook detached");
 }
@@ -523,8 +723,8 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         }
     }
 
-    // Never query BlockSource (vtable slot 31) on the main menu or while loading
-    // when no local player exists: only an active local player owns a live region.
+    // Never query BlockSource on the main menu or while loading when no local player
+    // exists: only an active local player owns a live region.
     void* player = queryLocalPlayer(client);
     player_.store(player, std::memory_order_release);
 
@@ -533,8 +733,15 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
     bool havePosition = false;
     void* component = nullptr;
     GamePosition raw{};
+#if defined(SPZR_NEWER_SUPPORT)
+    const std::size_t stateVecOffset =
+        (player != nullptr) ? resolvePlayerStateVectorOffset2660(player)
+                            : kActorStateVectorComponentOffset;
+#else
+    constexpr std::size_t stateVecOffset = kActorStateVectorComponentOffset;
+#endif
     const bool readOk = player != nullptr &&
-                        safeField(player, kActorStateVectorComponentOffset, component) &&
+                        safeField(player, stateVecOffset, component) &&
                         component != nullptr &&
                         safeValue(component, raw);
     const bool valuesOk = readOk && std::isfinite(raw.x) && std::isfinite(raw.y) &&
@@ -566,6 +773,9 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         }
     }
 
+#if defined(SPZR_NEWER_SUPPORT)
+    void* region = queryRegion2660(client, player);
+#else
     void* region = (player != nullptr)
         ? virtualCall0(client, kClientInstanceGetRegionSlot)
         : nullptr;
@@ -575,6 +785,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
             region = nullptr;
         }
     }
+#endif
 
     if (!havePosition) {
         static int reportedPositionFailure = -1;
@@ -582,12 +793,12 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         if (reason >= 0 && reason != reportedPositionFailure) {
             reportedPositionFailure = reason;
             const char* what = reason == 0   ? "no local player (main menu or loading screen)"
-                               : reason == 1 ? "state vector component is null (offset 0x208)"
+                               : reason == 1 ? "state vector component is null"
                                : reason == 2 ? "state vector component is not readable"
                                              : "state vector held non-finite or out-of-range values";
             SPZR_LOGI("listener inactive: {}; acoustics stay silent and dry audio passes through "
-                      "(client={}, player={})",
-                      what, client != nullptr, player != nullptr);
+                      "(client={}, player={}, stateVecOff=0x{:x})",
+                      what, client != nullptr, player != nullptr, stateVecOffset);
         }
     }
 

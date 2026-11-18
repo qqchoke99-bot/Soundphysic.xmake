@@ -10,6 +10,10 @@ set(SPZR_TEST_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}/../vendor/openal-soft-full/include
     ${CMAKE_CURRENT_SOURCE_DIR}/../vendor/openal-soft-full/fmt-11.2.0/include
     ${CMAKE_CURRENT_SOURCE_DIR}/host_shim)
+if(SPZR_NEWER_SUPPORT)
+    list(APPEND SPZR_TEST_DEFS SPZR_NEWER_SUPPORT=1)
+    list(APPEND SPZR_TEST_INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/../newer-support)
+endif()
 
 add_library(spzr_test_support STATIC
     ../src/bedrock/InlineHook.cpp
@@ -55,6 +59,28 @@ spzr_add_test(segment_clip_test)
 # The launcher symbol test needs the mangled-name accessors from the launcher TU.
 target_sources(launcher_symbol_test PRIVATE ../src/launcher/LauncherMenu.cpp)
 target_compile_definitions(launcher_symbol_test PRIVATE SPZR_HOST_TEST)
+
+# Isolated Newer Support (1.26.60+) signature, vtable-pair, StateVectorComponent
+# auto-decoder, and package-identity suite: always compiled with SPZR_NEWER_SUPPORT=1
+# so both OG and Newer Support host runs verify 1.26.60+ correctness.
+add_executable(newer_support_2660_test
+    newer_support_2660_test.cpp
+    ../src/bedrock/InlineHook.cpp
+    ../src/bedrock/SignatureResolver.cpp
+    ../src/bedrock/FeatureState.cpp
+    ../src/launcher/LauncherMenu.cpp
+    ../src/diag/DiagLog.cpp)
+target_include_directories(newer_support_2660_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../newer-support
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../vendor/openal-soft-full/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../vendor/openal-soft-full/fmt-11.2.0/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/host_shim)
+target_compile_definitions(newer_support_2660_test PRIVATE
+    SPZR_NEWER_SUPPORT=1 SPZR_HOST_TEST AL_LIBTYPE_STATIC AL_ALEXT_PROTOTYPES FMT_HEADER_ONLY=1)
+target_link_libraries(newer_support_2660_test PRIVATE dl pthread)
+add_test(NAME newer_support_2660_test COMMAND newer_support_2660_test)
 
 # The Bedrock world adapter is portable but pulls in the game-side snapshot code.
 target_sources(bedrock_world_adapter_test PRIVATE ../src/bedrock/BedrockBlockWorld.cpp)

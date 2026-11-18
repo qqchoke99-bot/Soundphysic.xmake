@@ -11,6 +11,9 @@ set(SPZR_OUTPUT_NAME "SPZR-EFX-${SPZR_VERSION}-beta")
 
 option(SPZR_BUILD_ANDROID_MOD "Build the Android mod library" ON)
 option(SPZR_BUILD_TESTS "Build the host test suite" OFF)
+option(SPZR_NEWER_SUPPORT
+       "Build separate SPZR Newer Support (Minecraft Bedrock 1.26.60+) edition without altering OG 1.26.52"
+       OFF)
 
 # ---------------------------------------------------------------------------
 # Preloader link stub (soname only, never shipped)
@@ -92,8 +95,15 @@ if(SPZR_BUILD_ANDROID_MOD)
     if(TARGET alsoft::fmt)
         target_link_libraries(SPZR PRIVATE $<LINK_LIBRARY:WHOLE_ARCHIVE,alsoft::fmt>)
     endif()
+    if(SPZR_NEWER_SUPPORT)
+        set(SPZR_LIB_OUTPUT_NAME SPZR_NewerSupport)
+        target_compile_definitions(SPZR PRIVATE SPZR_NEWER_SUPPORT=1)
+        target_include_directories(SPZR PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/newer-support)
+    else()
+        set(SPZR_LIB_OUTPUT_NAME SPZR)
+    endif()
     set_target_properties(SPZR PROPERTIES
-        OUTPUT_NAME SPZR
+        OUTPUT_NAME ${SPZR_LIB_OUTPUT_NAME}
         C_VISIBILITY_PRESET hidden
         CXX_VISIBILITY_PRESET hidden
         VISIBILITY_INLINES_HIDDEN ON

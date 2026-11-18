@@ -71,7 +71,11 @@ constexpr bool hasPrintfConversion(std::string_view format) {
 #else
 namespace spzr::log {
 inline ::pl::log::Logger& engineLogger() {
+#if defined(SPZR_NEWER_SUPPORT)
+    return ::pl::log::Logger::getOrCreate("SPZR Newer Support");
+#else
     return ::pl::log::Logger::getOrCreate("Sound Physic Zero Remastered");
+#endif
 }
 } // namespace spzr::log
 

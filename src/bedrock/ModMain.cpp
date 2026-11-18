@@ -1,5 +1,8 @@
 #include "bedrock/BedrockRuntime.hpp"
 #include "bedrock/FeatureState.hpp"
+#if defined(SPZR_NEWER_SUPPORT)
+#include "launcher/LauncherMenu.hpp"
+#endif
 #include "spzr/DiagLog.hpp"
 #include "spzr/Log.hpp"
 #include "spzr/Version.hpp"
@@ -17,6 +20,14 @@ public:
         spzr::diag::setDirectory(context.modRootPath().string());
         spzr::diag::openSession(spzr::version::Version.data(),
                                 spzr::version::TargetMinecraftVersion.data());
+#if defined(SPZR_NEWER_SUPPORT)
+        const std::string_view runtimeId = !context.id().empty()
+                                               ? std::string_view(context.id())
+                                               : (!context.name().empty()
+                                                      ? std::string_view(context.name())
+                                                      : spzr::version::Name);
+        spzr::launcher::setRuntimeModId(runtimeId);
+#endif
         context.logger().info("{} {} loading for Bedrock {}",
                               spzr::version::Name, spzr::version::Version,
                               spzr::version::TargetMinecraftVersion);

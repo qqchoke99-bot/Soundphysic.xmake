@@ -16,9 +16,9 @@ concurrency:
 
 jobs:
   build-android:
-    name: SPZR Android arm64-v8a + LeviPack
+    name: SPZR Android arm64-v8a (OG 1.26.52 + Newer Support 1.26.60+)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
@@ -28,11 +28,13 @@ jobs:
         run: |
           set -euo pipefail
           ver="$(grep -oE '"0\.[0-9]+\.[0-9]+\.[0-9]+[^"]*"' include/spzr/Version.hpp | head -1 | tr -d '"')"
+          ns_ver="$(grep -oE '"0\.[0-9]+\.[0-9]+\.[0-9]+[^"]*"' newer-support/VersionNewerSupport.hpp | head -1 | tr -d '"')"
           echo "version=$ver" >> "$GITHUB_OUTPUT"
-          mkdir -p dist
+          echo "ns_version=$ns_ver" >> "$GITHUB_OUTPUT"
+          mkdir -p dist dist/newer-support
           bash scripts/ship_source_zip.sh "$ver" "$PWD/dist/SPZR-EFX-${ver}-source.zip"
 
-      - name: Configure & build libSPZR.so (arm64-v8a)
+      - name: Configure & build OG (1.26.52) and Newer Support (1.26.60+) arm64-v8a
         run: |
           set -uo pipefail
           emit_err() {
@@ -44,41 +46,22 @@ jobs:
           PY
           }
 
-          # Prefer stable LTS NDK r27/r28 when available on the runner; fall back to latest.
-          NDK="$(ls -d "$ANDROID_HOME"/ndk/27.* "$ANDROID_HOME"/ndk/28.* 2>/dev/null | sort -V | tail -n 1 || true)"
-          if [ -z "$NDK" ] || [ ! -f "$NDK/build/cmake/android.toolchain.cmake" ]; then
-            NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
-          fi
-          if [ -z "$NDK" ] || [ ! -f "$NDK/build/cmake/android.toolchain.cmake" ]; then
-            NDK="$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -n 1)"
-          fi
-          echo "Using Android NDK: $NDK" | tee dist/build.log
-
-          cmake -S . -B build-android -G Ninja \
-            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
-            -DANDROID_ABI=arm64-v8a \
-            -DANDROID_PLATFORM=android-28 \
-            -DANDROID_STL=c++_static \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DSPZR_BUILD_ANDROID_MOD=ON \
-            -DSPZR_BUILD_TESTS=OFF >> dist/build.log 2>&1 || { tail -n 80 dist/build.log; emit_err dist/build.log; exit 1; }
-
-          cmake --build build-android --target SPZR --parallel >> dist/build.log 2>&1 || { tail -n 80 dist/build.log; emit_err dist/build.log; exit 1; }
-
-          cp build-android/libSPZR.so dist/libSPZR.so
-          READELF="$(find "$NDK/toolchains/llvm/prebuilt" -name llvm-readelf | head -n 1)"
-          {
-            echo "NDK=$NDK"
-            "$READELF" -h -l -d dist/libSPZR.so
-            echo "=== EXPORTED DYNAMIC SYMBOLS ==="
-            "$READELF" --dyn-syms dist/libSPZR.so | awk 'NR<=3 || $7 != "UND"'
-          } > dist/elf-report.txt 2>&1
-          cat dist/elf-report.txt
-
-          python3 - dist/libSPZR.so dist/elf-report.txt <<'PY' || { emit_err dist/elf-report.txt; exit 1; }
+          verify_elf() {
+            local so_path="$1"
+            local report_path="$2"
+            local expect_soname="$3"
+            {
+              echo "NDK=$NDK"
+              "$READELF" -h -l -d "$so_path"
+              echo "=== EXPORTED DYNAMIC SYMBOLS ==="
+              "$READELF" --dyn-syms "$so_path" | awk 'NR<=3 || $7 != "UND"'
+            } > "$report_path" 2>&1
+            cat "$report_path"
+            python3 - "$so_path" "$report_path" "$expect_soname" <<'PY' || { emit_err "$report_path"; exit 1; }
           import pathlib, re, struct, sys
           data = pathlib.Path(sys.argv[1]).read_bytes()
           report = pathlib.Path(sys.argv[2]).read_text()
+          expect_soname = sys.argv[3]
           assert data[:4] == b"\x7fELF" and data[4] == 2 and data[5] == 1, "not ELF64 LE"
           assert struct.unpack_from("<H", data, 18)[0] == 183, "not EM_AARCH64"
           e_phoff = struct.unpack_from("<Q", data, 32)[0]
@@ -92,23 +75,67 @@ jobs:
                   assert align >= 0x4000, f"PT_LOAD #{loads} align 0x{align:x} < 0x4000"
           assert loads > 0, "no PT_LOAD segments"
           needed = re.findall(r"Shared library: \[([^\]]+)\]", report)
-          print("DT_NEEDED:", needed)
+          sonames = re.findall(r"Library soname: \[([^\]]+)\]", report)
+          print("SONAME:", sonames, "DT_NEEDED:", needed)
+          assert expect_soname in sonames, f"expected SONAME {expect_soname}, got {sonames}"
           assert "libpreloader.so" in needed, f"missing libpreloader.so in {needed}"
           assert "libpreloader_stub.so" not in needed, f"bad stub soname in {needed}"
           assert "libc++_shared.so" not in needed, f"unexpected libc++_shared.so in {needed}"
           assert "libOpenAL.so" not in needed, f"unexpected libOpenAL.so in {needed}"
           assert "RUNPATH" not in report and "RPATH" not in report, "unexpected RPATH/RUNPATH"
           assert "PLGetModRegistration" in report, "missing PLGetModRegistration export"
-          print(f"ELF OK: size={len(data)} loads={loads} needed={needed}")
+          print(f"ELF OK ({expect_soname}): size={len(data)} loads={loads} needed={needed}")
           PY
+          }
 
-      - name: Package .levipack & checksums
+          # Prefer stable LTS NDK r27/r28 when available on the runner; fall back to latest.
+          NDK="$(ls -d "$ANDROID_HOME"/ndk/27.* "$ANDROID_HOME"/ndk/28.* 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$NDK" ] || [ ! -f "$NDK/build/cmake/android.toolchain.cmake" ]; then
+            NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          fi
+          if [ -z "$NDK" ] || [ ! -f "$NDK/build/cmake/android.toolchain.cmake" ]; then
+            NDK="$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -n 1)"
+          fi
+          READELF="$(find "$NDK/toolchains/llvm/prebuilt" -name llvm-readelf | head -n 1)"
+          echo "Using Android NDK: $NDK" | tee dist/build.log
+
+          # 1) OG 1.26.52 edition (SPZR_NEWER_SUPPORT=OFF)
+          cmake -S . -B build-android-og -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-28 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSPZR_BUILD_ANDROID_MOD=ON \
+            -DSPZR_NEWER_SUPPORT=OFF \
+            -DSPZR_BUILD_TESTS=OFF >> dist/build.log 2>&1 || { tail -n 80 dist/build.log; emit_err dist/build.log; exit 1; }
+          cmake --build build-android-og --target SPZR --parallel >> dist/build.log 2>&1 || { tail -n 80 dist/build.log; emit_err dist/build.log; exit 1; }
+          cp build-android-og/libSPZR.so dist/libSPZR.so
+          verify_elf dist/libSPZR.so dist/elf-report.txt libSPZR.so
+
+          # 2) Separate SPZR Newer Support 1.26.60+ edition (SPZR_NEWER_SUPPORT=ON)
+          cmake -S . -B build-android-ns -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-28 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSPZR_BUILD_ANDROID_MOD=ON \
+            -DSPZR_NEWER_SUPPORT=ON \
+            -DSPZR_BUILD_TESTS=OFF > dist/newer-support/build.log 2>&1 || { tail -n 80 dist/newer-support/build.log; emit_err dist/newer-support/build.log; exit 1; }
+          cmake --build build-android-ns --target SPZR --parallel >> dist/newer-support/build.log 2>&1 || { tail -n 80 dist/newer-support/build.log; emit_err dist/newer-support/build.log; exit 1; }
+          cp build-android-ns/libSPZR_NewerSupport.so dist/newer-support/libSPZR_NewerSupport.so
+          verify_elf dist/newer-support/libSPZR_NewerSupport.so dist/newer-support/elf-report.txt libSPZR_NewerSupport.so
+
+      - name: Package OG & Newer Support .levipack + checksums
         id: pkg
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           ver="${{ steps.meta.outputs.version }}"
+          ns_ver="${{ steps.meta.outputs.ns_version }}"
+
           python3 scripts/package_levipack.py \
             --library dist/libSPZR.so \
             --icon assets/icon.png \
@@ -116,15 +143,37 @@ jobs:
             --license assets/LICENSE \
             --notice assets/NOTICE \
             --output "dist/SPZR-EFX-${ver}.levipack"
-          (cd dist && sha256sum libSPZR.so "SPZR-EFX-${ver}.levipack" "SPZR-EFX-${ver}-source.zip" > SHA256SUMS.txt)
+
+          ns_pack="SPZR-Newer-Support-${ns_ver}.levipack"
+          python3 scripts/package_levipack.py \
+            --library dist/newer-support/libSPZR_NewerSupport.so \
+            --entry-name libSPZR_NewerSupport.so \
+            --icon assets/icon.png \
+            --version-header newer-support/VersionNewerSupport.hpp \
+            --license assets/LICENSE \
+            --notice assets/NOTICE \
+            --output "dist/newer-support/${ns_pack}"
+
+          (cd dist && sha256sum \
+            libSPZR.so \
+            "SPZR-EFX-${ver}.levipack" \
+            "SPZR-EFX-${ver}-source.zip" \
+            newer-support/libSPZR_NewerSupport.so \
+            "newer-support/${ns_pack}" > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
-          python3 - "$ver" "${{ github.repository }}" <<'PY'
-          import base64, json, os, pathlib, subprocess, sys
-          ver, repo = sys.argv[1], sys.argv[2]
-          out = {"version": ver, "files": {}}
-          for name in ["libSPZR.so", f"SPZR-EFX-{ver}.levipack", "elf-report.txt", "SHA256SUMS.txt"]:
-              p = pathlib.Path("dist") / name
+          python3 - "$ver" "$ns_ver" "${{ github.repository }}" <<'PY'
+          import base64, json, pathlib, subprocess, sys
+          ver, ns_ver, repo = sys.argv[1], sys.argv[2], sys.argv[3]
+          ns_pack = f"SPZR-Newer-Support-{ns_ver}.levipack"
+          items = [
+              ("libSPZR_NewerSupport.so", pathlib.Path("dist/newer-support/libSPZR_NewerSupport.so")),
+              (ns_pack, pathlib.Path("dist/newer-support") / ns_pack),
+              ("ns-elf-report.txt", pathlib.Path("dist/newer-support/elf-report.txt")),
+              ("SHA256SUMS.txt", pathlib.Path("dist/SHA256SUMS.txt")),
+          ]
+          out = {"og_version": ver, "ns_version": ns_ver, "files": {}}
+          for key, p in items:
               raw = p.read_bytes()
               payload = json.dumps({"content": base64.b64encode(raw).decode(), "encoding": "base64"})
               res = subprocess.run(
@@ -132,12 +181,11 @@ jobs:
                   input=payload.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
               )
               sha = json.loads(res.stdout.decode())["sha"]
-              out["files"][name] = {"blob_sha": sha, "size": len(raw)}
-          msg = json.dumps(out)
-          print(f"::notice title=AndroidArtifacts::{msg}")
+              out["files"][key] = {"blob_sha": sha, "size": len(raw)}
+          print(f"::notice title=AndroidArtifacts::{json.dumps(out)}")
           PY
 
-      - name: Upload Android build & source artifacts
+      - name: Upload OG 1.26.52 artifact
         uses: actions/upload-artifact@v4
         with:
           name: SPZR-EFX-${{ steps.meta.outputs.version }}-android-arm64
@@ -150,15 +198,27 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Upload SPZR Newer Support 1.26.60+ artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SPZR-Newer-Support-${{ steps.meta.outputs.ns_version }}-android-arm64
+          path: |
+            dist/newer-support/libSPZR_NewerSupport.so
+            dist/newer-support/SPZR-Newer-Support-${{ steps.meta.outputs.ns_version }}.levipack
+            dist/newer-support/elf-report.txt
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
   test-host:
-    name: SPZR Host CTest Suite (38 tests)
+    name: SPZR Host CTest Suite (OG + Newer Support)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Configure, build & run 38 host tests
+      - name: Configure, build & run host tests (OG + Newer Support)
         env:
           ALSOFT_DRIVERS: "null"
         run: |
@@ -171,10 +231,15 @@ jobs:
           print(f"::error title=HostTestFailure::{enc}")
           PY
           }
-          cmake -S . -B build-host -G Ninja \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DSPZR_BUILD_ANDROID_MOD=OFF \
-            -DSPZR_BUILD_TESTS=ON > host.log 2>&1 || { tail -n 80 host.log; emit_err host.log; exit 1; }
-          cmake --build build-host --parallel >> host.log 2>&1 || { tail -n 80 host.log; emit_err host.log; exit 1; }
-          ctest --test-dir build-host -j1 --output-on-failure > ctest.log 2>&1 || { cat ctest.log; emit_err ctest.log; exit 1; }
-          tail -n 45 ctest.log
+          for mode in OFF ON; do
+            bdir="build-host-${mode}"
+            cmake -S . -B "$bdir" -G Ninja \
+              -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+              -DSPZR_BUILD_ANDROID_MOD=OFF \
+              -DSPZR_NEWER_SUPPORT="$mode" \
+              -DSPZR_BUILD_TESTS=ON > "${bdir}.log" 2>&1 || { tail -n 80 "${bdir}.log"; emit_err "${bdir}.log"; exit 1; }
+            cmake --build "$bdir" --parallel >> "${bdir}.log" 2>&1 || { tail -n 80 "${bdir}.log"; emit_err "${bdir}.log"; exit 1; }
+            ctest --test-dir "$bdir" -j1 --output-on-failure > "${bdir}-ctest.log" 2>&1 || { cat "${bdir}-ctest.log"; emit_err "${bdir}-ctest.log"; exit 1; }
+            echo "=== SPZR_NEWER_SUPPORT=${mode} ==="
+            tail -n 10 "${bdir}-ctest.log"
+          done

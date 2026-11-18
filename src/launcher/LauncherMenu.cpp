@@ -14,6 +14,9 @@
 
 #include "bedrock/FeatureState.hpp"
 #include "spzr/Log.hpp"
+#if defined(SPZR_NEWER_SUPPORT)
+#include "spzr/Version.hpp"
+#endif
 
 namespace spzr::launcher {
 namespace {
@@ -157,64 +160,90 @@ struct CardSpec {
     void (*applyKey)(std::string_view key, bool on); // config sink (may be null)
 };
 
+#if defined(SPZR_NEWER_SUPPORT)
+constexpr const char* kReverbId = "spzr_ns.reverb";
+constexpr const char* kEchoId = "spzr_ns.echo";
+constexpr const char* kOcclusionId = "spzr_ns.occlusion";
+constexpr const char* kOcclusionVolumeId = "spzr_ns.occlusion_volume";
+constexpr const char* kDopplerId = "spzr_ns.doppler";
+#else
+constexpr const char* kReverbId = "spzr.reverb";
+constexpr const char* kEchoId = "spzr.echo";
+constexpr const char* kOcclusionId = "spzr.occlusion";
+constexpr const char* kOcclusionVolumeId = "spzr.occlusion_volume";
+constexpr const char* kDopplerId = "spzr.doppler";
+#endif
+
 void applyReverb(bool on) {
     sprbedrock::bedrock::FeatureState::instance().setReverb(on);
-    SPZR_LOGI("feature toggle: spzr.reverb = {}", on);
+    SPZR_LOGI("feature toggle: {} = {}", kReverbId, on);
 }
 void applyEcho(bool on) {
     sprbedrock::bedrock::FeatureState::instance().setEcho(on);
-    SPZR_LOGI("feature toggle: spzr.echo = {}", on);
+    SPZR_LOGI("feature toggle: {} = {}", kEchoId, on);
 }
 void applyOcclusion(bool on) {
     sprbedrock::bedrock::FeatureState::instance().setOcclusion(on);
-    SPZR_LOGI("feature toggle: spzr.occlusion = {}", on);
+    SPZR_LOGI("feature toggle: {} = {}", kOcclusionId, on);
 }
 void applyOcclusionVolume(bool on) {
     sprbedrock::bedrock::FeatureState::instance().setOcclusionVolume(on);
-    SPZR_LOGI("feature toggle: spzr.occlusion_volume = {}", on);
+    SPZR_LOGI("feature toggle: {} = {}", kOcclusionVolumeId, on);
 }
 void applyDoppler(bool on) {
     sprbedrock::bedrock::FeatureState::instance().setDoppler(on);
-    SPZR_LOGI("feature toggle: spzr.doppler = {}", on);
+    SPZR_LOGI("feature toggle: {} = {}", kDopplerId, on);
 }
 
 void applyOcclusionConfig(std::string_view key, bool on) {
     auto& state = sprbedrock::bedrock::FeatureState::instance();
     if (key == "soundOcclusion") {
         state.setSoundOcclusion(on);
-        SPZR_LOGI("feature toggle: spzr.occlusion.soundOcclusion = {}", on);
+        SPZR_LOGI("feature toggle: {}.soundOcclusion = {}", kOcclusionId, on);
     } else if (key == "occlusionLowpass") {
         state.setOcclusionLowpass(on);
-        SPZR_LOGI("feature toggle: spzr.occlusion.occlusionLowpass = {}", on);
+        SPZR_LOGI("feature toggle: {}.occlusionLowpass = {}", kOcclusionId, on);
     }
 }
 
 constexpr std::array<CardSpec, 5> kCards{{
-    {"spzr.reverb", "Reverb", "SPR room reverb feature toggle.", true, false,
+    {kReverbId, "Reverb", "SPR room reverb feature toggle.", true, false,
      &applyReverb, nullptr},
-    {"spzr.echo", "Echo", "SPR reflected-echo feature toggle.", true, false,
+    {kEchoId, "Echo", "SPR reflected-echo feature toggle.", true, false,
      &applyEcho, nullptr},
-    {"spzr.occlusion", "Occlusion",
+    {kOcclusionId, "Occlusion",
      "Controls obstruction attenuation and low-pass wall muffling. "
      "Occlusion Volume is a separate effect module.",
      true, true, &applyOcclusion, &applyOcclusionConfig},
-    {"spzr.occlusion_volume", "Occlusion Volume",
+    {kOcclusionVolumeId, "Occlusion Volume",
      "EFX: scales down direct loudness for 3D sounds behind walls and obstacles. "
      "Clear-path and UI sounds stay untouched.",
      true, false, &applyOcclusionVolume, nullptr},
-    {"spzr.doppler", "Doppler Effect",
+    {kDopplerId, "Doppler Effect",
      "Physical 3D Doppler pitch shift for moving sounds and player movement.", true,
      false, &applyDoppler, nullptr},
 }};
 
+#if defined(SPZR_NEWER_SUPPORT)
+std::string& runtimeModIdStorage() {
+    static std::string id(spzr::version::Name);
+    return id;
+}
+const char* activeModId() noexcept {
+    const std::string& id = runtimeModIdStorage();
+    return id.empty() ? "SPZR Newer Support" : id.c_str();
+}
+#else
 constexpr const char* kModId = "Sound Physic Zero Remastered";
+constexpr const char* activeModId() noexcept { return kModId; }
+#endif
 
 abi::ModuleInfo buildCard(const CardSpec& spec) {
     abi::ModuleInfo info;
     info.moduleId = spec.id;
     info.displayName = spec.title;
     info.description = spec.description;
-    info.modId = kModId;
+    info.modId = activeModId();
     info.defaultEnabled = spec.defaultEnabled;
     info.hideInHudEditor = false;
 
@@ -262,7 +291,7 @@ bool registerLauncherMenu() noexcept {
             // type, duplicate id) but at its log level, which the device may not show.
             // Repeat the essentials here so the SPZR log line alone is actionable.
             SPZR_LOGW("launcher menu card '{}' rejected by preloader: modId='{}' "
-                      "configs={} defaultEnabled={} descriptionLen={}", spec.id, kModId,
+                      "configs={} defaultEnabled={} descriptionLen={}", spec.id, activeModId(),
                       static_cast<int>(buildCard(spec).configs.size()),
                       spec.defaultEnabled, static_cast<int>(std::strlen(spec.description)));
         }
@@ -297,21 +326,37 @@ void unregisterLauncherMenu() noexcept {
     g_cardsDone = false;
 }
 
+#if defined(SPZR_NEWER_SUPPORT)
+void setRuntimeModId(std::string_view modId) noexcept {
+    try {
+        if (!modId.empty()) {
+            runtimeModIdStorage().assign(modId.data(), modId.size());
+        } else {
+            runtimeModIdStorage().assign(spzr::version::Name.data(),
+                                         spzr::version::Name.size());
+        }
+    } catch (...) {
+    }
+}
+#endif
+
 bool configValue(std::string_view moduleId, std::string_view key, bool fallback) noexcept {
     // Config state is mirrored locally: the launcher exposes no stable getter, so
     // the FeatureState snapshot filled by our own onConfigChanged sinks is the
     // authority. FeatureSnapshot is the only public read path.
     const sprbedrock::bedrock::FeatureSnapshot snap =
         sprbedrock::bedrock::FeatureState::instance().get();
-    if (moduleId == "spzr.occlusion") {
+    if (moduleId == kOcclusionId || moduleId == "spzr.occlusion") {
         if (key.empty()) return snap.occlusion;
         if (key == "soundOcclusion") return snap.soundOcclusion;
         if (key == "occlusionLowpass") return snap.occlusionLowpass;
     }
-    if (moduleId == "spzr.occlusion_volume" && key.empty()) return snap.occlusionVolume;
-    if (moduleId == "spzr.doppler" && key.empty()) return snap.doppler;
-    if (moduleId == "spzr.echo" && key.empty()) return snap.echo;
-    if (moduleId == "spzr.reverb" && key.empty()) return snap.reverb;
+    if ((moduleId == kOcclusionVolumeId || moduleId == "spzr.occlusion_volume") && key.empty()) {
+        return snap.occlusionVolume;
+    }
+    if ((moduleId == kDopplerId || moduleId == "spzr.doppler") && key.empty()) return snap.doppler;
+    if ((moduleId == kEchoId || moduleId == "spzr.echo") && key.empty()) return snap.echo;
+    if ((moduleId == kReverbId || moduleId == "spzr.reverb") && key.empty()) return snap.reverb;
     return fallback;
 }
 

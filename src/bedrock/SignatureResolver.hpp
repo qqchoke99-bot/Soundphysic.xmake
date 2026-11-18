@@ -119,6 +119,11 @@ std::size_t clipAllMappedTest(uintptr_t begin, uintptr_t end,
 std::uintptr_t anchorRanges(const unsigned char* const* begins, const std::size_t* sizes,
                             std::size_t count, AnchorDiagnostic* diagnostics,
                             std::size_t maxDiagnostics) noexcept;
+
+// Same as resolveSignatureVariants, against explicit test buffers.
+SignatureMatch scanVariantsRanges(const unsigned char* const* begins, const std::size_t* sizes,
+                                  std::size_t rangeCount, const char* const* variants,
+                                  std::size_t variantCount) noexcept;
 } // namespace detail
 #endif
 
