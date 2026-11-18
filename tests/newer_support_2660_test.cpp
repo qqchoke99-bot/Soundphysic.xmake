@@ -54,7 +54,7 @@ constexpr std::uint8_t kPrevBl[] = {
 //   add x29, sp, #0x10 ; sub sp, sp, #0x4c0
 //   mrs x25, tpidr_el0 ; movz w26, #0xc0de ; mov w21, w2 ; ldr x8, [x25, #0x28]
 //   mov w20, w1 ; mov x19, x0 ; movk w26, #0xdead, lsl #16
-//   stur x8, [x29, #-8] ; ldr x8, [x0]
+//   stur x8, [x29, #-0x20] ; ldr x8, [x0]   (canary below the 0x10 frame)
 constexpr std::uint8_t kClientUpdate2660[] = {
     0xE8, 0x0F, 0x19, 0xFC, // str d8, [sp, #-0x70]!
     0xFD, 0x7B, 0x01, 0xA9, // stp x29, x30, [sp, #0x10]
@@ -72,7 +72,7 @@ constexpr std::uint8_t kClientUpdate2660[] = {
     0xF4, 0x03, 0x01, 0x2A, // mov w20, w1   (isInitFinished)
     0xF3, 0x03, 0x00, 0xAA, // mov x19, x0   (this)
     0xBA, 0xD5, 0xBB, 0x72, // movk w26, #0xdead, lsl #16
-    0xA8, 0x03, 0x1E, 0xF8, // stur x8, [x29, #-8]
+    0xA8, 0x03, 0x1E, 0xF8, // stur x8, [x29, #-0x20]
     0x08, 0x00, 0x40, 0xF9, // ldr x8, [x0]
 };
 

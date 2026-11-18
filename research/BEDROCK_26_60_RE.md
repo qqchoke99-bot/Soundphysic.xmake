@@ -70,7 +70,7 @@ Static ELF64 / `R_AARCH64_RELATIVE` / AArch64 disassembly audit of the Minecraft
   0x09b6edb8: F3 03 00 AA  mov x19, x0
   0x09b6edbc: F4 03 01 2A  mov w20, w1
   0x09b6edc0: E8 16 40 F9  ldr x8, [x23, #0x28]
-  0x09b6edc4: A8 83 1F F8  stur x8, [x29, #-8]
+  0x09b6edc4: A8 83 1F F8  stur x8, [x29, #-8]   (dead-callback body, see retraction)
   0x09b6edc8: 08 00 40 F9  ldr x8, [x0]
   0x09b6edcc: 08 B5 42 F9  ldr x8, [x8, #0x568]   ; vtable[173]
   0x09b6edd0: 00 01 3F D6  blr x8

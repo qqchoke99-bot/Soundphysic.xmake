@@ -71,9 +71,9 @@ inline constexpr std::size_t kDefaultBlockSolidVtableSlot = 55; // +0x1B8
 // executable segment of BOTH 1.26.60 (@ 0x09b7b278) and 1.26.62 (@ 0x09b7b338).
 inline constexpr const char* kClientUpdatePatterns[] = {
     // [0] Exact 1.26.60 & 1.26.62 primary (@ 0x09b7b278 / 0x09b7b338, +0x00):
-    //     STR Dd,[SP,#-0x70]! + 6 GPR STPs + ADD X29,SP,#0x10 + SUB SP,SP,#imm +
-    //     MRS Xn,TPIDR_EL0 + MOV Wn,#0xc0de + MOV Wa,W2 + LDR canary +
-    //     MOV Wb,W1 + MOV Xc,X0 + MOVK Wn,#0xdead,LSL #16
+    //     STR D8,[SP,#-0x70]! + 6 GPR STPs + ADD X29,SP,#0x10 + SUB SP,SP,#0x4c0 +
+    //     MRS X25,TPIDR_EL0 + MOVZ W26,#0xc0de + MOV W21,W2 + LDR X8,[X25,#0x28] +
+    //     MOV W20,W1 + MOV X19,X0 + MOVK W26,#0xdead,LSL #16
     "E? 0F 1? FC FD 7B 01 A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 "
     "FD 43 00 91 FF ? ? D1 5? D0 3B D5 ? 1B 98 52 F? 03 02 2A ? 1? 40 F9 "
     "F? 03 01 2A F? 03 00 AA ? D5 BB 72",

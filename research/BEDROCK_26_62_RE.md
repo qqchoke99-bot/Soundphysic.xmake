@@ -81,7 +81,7 @@ F5 03 02 2A   mov  w21, w2               ; allowGameUpdate
 F4 03 01 2A   mov  w20, w1               ; isInitFinished
 F3 03 00 AA   mov  x19, x0               ; this
 BA D5 BB 72   movk w26, #0xdead, lsl #16
-A8 03 1E F8   stur x8, [x29, #-8]       ; stack canary
+A8 03 1E F8   stur x8, [x29, #-0x20]    ; stack canary (frame is 0x10, so canary sits below it)
 08 00 40 F9   ldr  x8, [x0]              ; first virtual call
 ```
 
