@@ -1,4 +1,4 @@
-// Regression & end-to-end verification for 0.1.9.6-spp-stage1:
+// Regression & end-to-end verification for 0.1.9.8-spp-stage1:
 //  1. Repeated Occlusion OFF/ON toggling (2..10x in a row, both all-off and mixed
 //     modes) on a continuously streaming 3D Jukebox music disc without replaying it.
 //  2. Mid-song live 3D channel re-adoption via FmodChannelTap::forEachActiveChannel +
@@ -602,8 +602,8 @@ void testStreamingDiscMasterEfxAndStrictMenuNoEfx(const FmodFns& fmod) {
 
 int main() {
 #if defined(SPZR_NEWER_SUPPORT)
-    expect(spzr::version::Version == "0.1.9.6-mc26.60+",
-           "Newer Support version string is 0.1.9.6-mc26.60+");
+    expect(spzr::version::Version == "0.1.9.8-mc26.60+",
+           "Newer Support version string is 0.1.9.8-mc26.60+");
     expect(spzr::version::Name == "SPZR Newer Support",
            "Newer Support name is SPZR Newer Support");
 #else
