@@ -280,6 +280,43 @@ int main() {
               stripSnap.acoustics.sendGain[0] > stripSnap.acoustics.sendGain[3],
           "tunnel favors tight early reflections over cavern band 3");
 
+    // 7b. A long bore must produce an actual tail, not just a wet smear.
+    //
+    // Reported as "1 wide x 2 high x very long tunnel: it feels only wet but there is no
+    // reverb return". Two independent defects produced exactly that:
+    //   * the EFX modal density was derived from the tunnel's CROSS-SECTION (minLat * 1.6
+    //     = 2.5 m), so a 150-block bore was rendered with a 2.5 m closet's echo spacing and
+    //     density collapsed to OpenAL's 0.00 floor - all taps in one short cluster;
+    //   * the Sabine box was capped at a 24 m stub and plain Sabine saturates over a tube,
+    //     so T60 stayed ~0.1 s no matter how far the tunnel ran.
+    // Both are asserted here, in the ordering and in the length dependence.
+    auto boreWorld = [](float mat, int halfLen) {
+        return SyntheticWorld([=](BlockPos p) {
+            if (std::abs(p.z) > halfLen) return mat; // capped ends
+            if (p.y <= 0 || p.y >= 3) return mat;    // 2-block-tall air: y = 1, 2
+            if (p.x != 0) return mat;                // 1-block-wide air: x = 0
+            return 0.0f;
+        });
+    };
+    const auto longStoneBore = evalFresh(boreWorld(kStone, 80), {0.5, 2.62, 0.5});
+    const auto shortStoneBore = evalFresh(boreWorld(kStone, 4), {0.5, 2.62, 0.5});
+    const auto longDirtBore = evalFresh(boreWorld(kGrass, 80), {0.5, 2.62, 0.5});
+    std::fprintf(stderr,
+                 "[room-ctrl] bore 1x2 stone 160m: t60=%.2fs density=%.3f | stone 8m: t60=%.2fs "
+                 "density=%.3f | dirt 160m: t60=%.2fs\n",
+                 longStoneBore.decaySeconds, longStoneBore.density, shortStoneBore.decaySeconds,
+                 shortStoneBore.density, longDirtBore.decaySeconds);
+    check(longStoneBore.directional.spaceKind == AcousticSpaceKind::Tunnel,
+          "long 1x2 bore still classified as Tunnel");
+    check(longStoneBore.density >= 0.35f,
+          "long bore has real modal density (not the 0.00 closet floor)");
+    check(longStoneBore.decaySeconds >= 0.70f,
+          "long bore sustains an audible reverb tail (>= 0.70 s)");
+    check(longStoneBore.decaySeconds > 1.6f * shortStoneBore.decaySeconds,
+          "bore tail grows with axial length instead of saturating at a 24 m stub");
+    check(longStoneBore.decaySeconds > longDirtBore.decaySeconds,
+          "hard-rock bore rings longer than a dirt bore (perimeter loss)");
+
     // 8. Indoor 6x6x4 rooms: material differentiation (stone > wood > wool) & no echo.
     auto makeBox = [](int halfW, int ceilY, float mat) {
         return SyntheticWorld([=](BlockPos p) {

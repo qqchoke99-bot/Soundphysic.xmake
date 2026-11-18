@@ -300,8 +300,25 @@ private:
                 sizeMetres = 0.75f * sizeMetres + 0.25f * spp.meanVisibleDistance;
             }
             if (effectiveKind == AcousticSpaceKind::Tunnel && dir.minLateralSpan > 0.0f) {
-                // Tunnels keep compact cross-sectional modal spacing with moderate axial body.
-                sizeMetres = std::clamp(dir.minLateralSpan * 1.6f, 2.5f, 18.0f);
+                // A tunnel's acoustic size is NOT its cross-section. Modal density sets the
+                // echo spacing of the tail, and what you actually hear in a bore is a
+                // train of axial returns arriving every round-trip length, not the 1 m
+                // width of the corridor.
+                //
+                // This used to be `minLat * 1.6` clamped to [2.5, 18] m regardless of
+                // length, i.e. a 121-block tunnel was rendered as a 2.5 m closet. That is
+                // where "wet but no reverb" came from: density collapsed to 0.00 (OpenAL's
+                // minimum modal density, so all taps pile into one short cluster) while
+                // environmentWet still read 0.69. The wet was there; the tail behind it was
+                // one diffuse blob ~0.2 s long.
+                //
+                // Weighting the axial extent by 0.45 keeps a bore recognisably tighter than
+                // a room of the same length - a 1x2 straight tube is a flatter, more
+                // specular space than a 121 m hall - while letting it open up with depth.
+                const float crossSection = std::clamp(dir.minLateralSpan * 1.6f, 2.5f, 18.0f);
+                const float axialBody =
+                    std::clamp(0.45f * dir.corridorLength, crossSection, 55.0f);
+                sizeMetres = std::max(crossSection, axialBody);
             }
             targetDensity = densityForSize(sizeMetres);
             // Medium and large enclosed rooms/caves benefit from fuller FDN delay-line

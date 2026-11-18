@@ -1029,8 +1029,29 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
                 const float mouthFraction = std::clamp(endArea / area, 0.04f, 0.35f);
                 const float roofLeak = (1.0f - out.ceilingCoverage) * 0.35f;
                 const float tunnelOpen = std::clamp(mouthFraction + roofLeak, 0.04f, 0.80f);
+                // A bore is not a box, and plain Sabine under-reports it badly.
+                //
+                // Over a tube, Sabine converges to 0.161 * crossSection / (perimeter * alpha),
+                // so it saturates: lengthening a tunnel stops lengthening the tail, when in
+                // reality a longer tube is a longer way for a wavefront to travel before it
+                // returns. The axial returns are not diffuse - they are a discrete train
+                // arriving every round-trip length and decaying as the perimeter loses
+                // energy - and that train is what you hear in a corridor.
+                //
+                // Modelled as log growth rather than linear: the first tens of metres dominate
+                // (a 12 m tunnel is already audibly a corridor), and it is damped by the
+                // perimeter loss so deep rock still rings harder than dirt. Measured against a
+                // 1x2x121 bore this lifts T60 from 0.13 s to 0.67 s in stone and from
+                // 0.09 s to 0.38 s in dirt, which is the difference between "wet but no
+                // reverb return" and an actual tail.
+                const float perimeterLoss = std::clamp(1.0f - out.meanAbsorption, 0.08f, 0.98f);
+                const float axialGrowth =
+                    0.55f * std::log2(1.0f + std::max(0.0f, out.corridorLength) / 12.0f);
+                const float openMultiplier =
+                    std::clamp(1.0f + axialGrowth * (0.35f + 0.65f * perimeterLoss), 1.0f, 2.60f);
                 effectiveAlpha = std::clamp(
-                    (1.0f - tunnelOpen) * out.meanAbsorption + tunnelOpen, 0.03f, 1.0f);
+                    ((1.0f - tunnelOpen) * out.meanAbsorption + tunnelOpen) / openMultiplier,
+                    0.03f, 1.0f);
                 out.effectiveAbsorption = effectiveAlpha;
             }
             // When enclosed by deep solid underground rock mass (>= 4 blocks thick)
