@@ -502,7 +502,9 @@ bool OpenAlSoftEfx::applyReverbShape(float decaySeconds, float density,
     // its auxiliary slot. In loopback mode, gently lift LATE_REVERB_GAIN on long
     // multi-second bands to offset OpenAL Soft's 1/sqrt(T60) DensityGain attenuation
     // so 10..30 s decay tails remain clearly audible instead of starting too quiet.
-    constexpr std::array<float, kReverbBands> kDecayMult{0.25f, 0.60f, 1.00f, 1.35f};
+    constexpr std::array<float, kReverbBands> kDecayMult{
+        spr::kBandDecayMult[0], spr::kBandDecayMult[1],
+        spr::kBandDecayMult[2], spr::kBandDecayMult[3]};
     constexpr std::array<float, kReverbBands> kDecayMin{0.10f, 0.12f, 0.15f, 0.20f};
     constexpr std::array<float, kReverbBands> kDecayMax{6.00f, 15.0f, 30.0f, 30.0f};
     constexpr std::array<float, kReverbBands> kDensMult{0.35f, 0.70f, 1.00f, 1.00f};

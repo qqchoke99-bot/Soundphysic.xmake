@@ -440,7 +440,7 @@ void workerLoop() noexcept {
         // little headroom before the 200 ms fade, so the fade now happens in silence and
         // is never heard as an ending.
         constexpr double kTailReleaseMult =
-            static_cast<double>(sprbedrock::audio::OpenAlSoftEfx::kLongestBandDecayMult) + 0.10;
+            static_cast<double>(spr::kLongestBandDecayMult) + 0.10;
         const double tailHoldSeconds = (valid && !uiGated)
             ? std::clamp(static_cast<double>(efx.roomDecay()) * kTailReleaseMult,
                          spzr::audio::AcousticPermission::kTailSeconds,

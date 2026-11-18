@@ -15,15 +15,6 @@ class OpenAlSoftEfx final {
 public:
     static constexpr std::size_t kReverbBands = 4;
 
-    // Longest band decay relative to the measured room T60.
-    //
-    // The four bands ring at 0.25x, 0.60x, 1.00x and 1.35x the room T60 (see the
-    // kDecayMult table in applyReverbShape). T60 is by definition the time to fall 60 dB,
-    // i.e. to inaudibility, so the SLOWEST band - not the room T60 - defines when a tail is
-    // actually finished. Anything that schedules a release must wait for this multiple, or
-    // it truncates a tail that still has audible energy in it (at 1.15x the cavern band is
-    // still at -51 dB).
-    static constexpr float kLongestBandDecayMult = 1.35f;
     // Auxiliary send layout: 0 = reverb band 0, 1 = dedicated Echo, 2 = reverb
     // band 1, 3 = reverb band 2, 4 = reverb band 3 (falls back to combined 2/3 on
     // send 3 if a device grants only 4 sends). OpenAL Soft supports up to 6 sends.

@@ -1,5 +1,5 @@
 #include "spzr/AcousticPermission.hpp"
-#include "audio/OpenAlSoftEfx.hpp"
+#include "spr/ReverbBands.hpp"
 #include <cstdio>
 #include <cassert>
 int main() {
@@ -22,7 +22,7 @@ int main() {
     // timer rather than faded out. Anything scheduling a release has to clear the slowest
     // band, so assert the multiplier used by the bridge does.
     {
-        const double slowestBand = static_cast<double>(sprbedrock::audio::OpenAlSoftEfx::kLongestBandDecayMult);
+        const double slowestBand = static_cast<double>(sprbedrock::spr::kLongestBandDecayMult);
         // What the bridge now uses: longest band + a 0.10 release margin.
         const double hold = slowestBand + 0.10;
         // Level remaining in the slowest band when the fade begins, in dB below its peak.
