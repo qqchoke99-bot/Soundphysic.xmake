@@ -1387,6 +1387,372 @@ def audit_libminecraftpe(path: Path) -> Dict[str, object]:
                     }
                 )
 
+        # 7) Deep byte-exact verification of every SPZR 26.60 target!
+        print("[mc] running deep verification of ClientInstance, BlockSource & Actor...", flush=True)
+        deep: Dict[str, object] = {}
+
+        # 7a) Inspect ClientInstance typeinfo @ 0x13890f40 to see exact RTTI layout, then resolve
+        # BlockSource, Actor, Player, LocalPlayer vtables using the EXACT same RTTI layout!
+        zti_ci = 0x13890F40
+        zti_ptrs = [elf.read_ptr(zti_ci + k * 8) for k in range(8)]
+        zti_name_str = ""
+        if zti_ptrs[1]:
+            nb = elf.read_bytes(zti_ptrs[1], 64)
+            if nb:
+                zti_name_str = nb.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+        deep["ci_typeinfo_at_0x13890f40"] = {
+            "ptrs": [f"0x{x:x}" if x is not None else None for x in zti_ptrs],
+            "name_str": zti_name_str,
+        }
+
+        # Fix RTTI lookup: scan ALL PT_LOADs (including PT_LOAD[5] rodata at 0x14320000!) for \x00<mangled>\x00
+        exact_rtti: Dict[str, object] = {}
+        target_names = ["14ClientInstance", "11BlockSource", "5Actor", "3Mob", "6Player", "11LocalPlayer"]
+        all_name_vas: Dict[str, List[int]] = {t: [] for t in target_names}
+        name_va_set: set[int] = set()
+        for ld in elf.loads:
+            if ld["flags"] & elf.PF_W:
+                continue
+            s_off, s_end, s_va = ld["offset"], ld["offset"] + ld["filesz"], ld["vaddr"]
+            for t in target_names:
+                ndl = b"\x00" + t.encode("ascii") + b"\x00"
+                p = s_off
+                while p < s_end:
+                    f = elf.mm.find(ndl, p, s_end)
+                    if f < 0:
+                        break
+                    va = s_va + (f + 1 - s_off)
+                    all_name_vas[t].append(va)
+                    name_va_set.add(va)
+                    p = f + 1
+        # Map name_va -> zti_va (check both exact and high-bit-set 0x8000000000000000!)
+        nrefs = elf.build_ptr_index(name_va_set)
+        all_ztis: Dict[str, List[int]] = {t: [] for t in target_names}
+        zti_set: set[int] = set()
+        for t in target_names:
+            for nva in all_name_vas[t]:
+                for rva in nrefs.get(nva, []):
+                    all_ztis[t].append(rva - 8)
+                    zti_set.add(rva - 8)
+        zrefs = elf.build_ptr_index(zti_set)
+        primary_vtables: Dict[str, int] = {}
+        for t in target_names:
+            vts = []
+            for zva in all_ztis[t]:
+                for rva in zrefs.get(zva, []):
+                    ot = elf.read_s64(rva - 8)
+                    vbase = rva + 8
+                    f0 = elf.read_ptr(vbase)
+                    f1 = elf.read_ptr(vbase + 8)
+                    if ot is not None and -0x10000 <= ot <= 0 and (
+                        (f0 and elf.is_exec_va(f0)) or (f1 and elf.is_exec_va(f1))
+                    ):
+                        cnt = 0
+                        for si in range(400):
+                            fp = elf.read_ptr(vbase + si * 8)
+                            if fp is None or (fp != 0 and not elf.is_exec_va(fp)):
+                                break
+                            if fp == 0:
+                                nx = elf.read_ptr(vbase + (si + 1) * 8)
+                                if nx is not None and nx != 0 and not elf.is_exec_va(nx):
+                                    break
+                            cnt += 1
+                        vts.append({"vtable_va": f"0x{vbase:x}", "offset_to_top": ot, "slot_count": cnt, "_va": vbase})
+            vts.sort(key=lambda x: (x["offset_to_top"] != 0, -int(x["slot_count"])))  # type: ignore
+            if vts and vts[0]["offset_to_top"] == 0:
+                primary_vtables[t] = int(vts[0]["_va"])  # type: ignore
+            exact_rtti[t] = {
+                "zts": [f"0x{x:x}" for x in all_name_vas[t]],
+                "zti": [f"0x{x:x}" for x in all_ztis[t]],
+                "vtables": [{k: v for k, v in vt.items() if k != "_va"} for vt in vts[:8]],
+            }
+        deep["exact_rtti"] = exact_rtti
+
+        # 7b) Full disassembly of ClientInstance::update (0x9b6ed98) + 8 insns before it,
+        # plus check BL/vtable xrefs to 0x9b6ed98 and scan ClientInstance vtable (all slots) for update/getRegion/getLocalPlayer!
+        deep["client_update_prev8"] = elf.disasm(0x9B6ED98 - 32, 8)
+        deep["client_update_body"] = elf.disasm(0x9B6ED98, 45)
+        # Disassemble full bodies of ClientInstance slot 29, 30, 31, 32, 33, 38, 39, 41, 42, 43
+        ci_vt = primary_vtables.get("14ClientInstance", 0x1388FE70)
+        ci_detail: Dict[str, object] = {}
+        for si in (27, 28, 29, 30, 31, 32, 33, 34, 38, 39, 40, 41, 42, 43):
+            fp = elf.read_ptr(ci_vt + si * 8)
+            if fp and elf.is_exec_va(fp):
+                ci_detail[f"slot_{si}_0x{si*8:x}_at_0x{fp:x}"] = elf.disasm(fp, 38)
+        # Also search ALL slots (0..350) of ClientInstance primary vtable for:
+        #   - 0x9b6ed98 (ClientInstance::update)
+        #   - any function touching [x0, #0x240] (mLocalPlayer) or calling slot 30/31 (#0xf0/#0xf8)
+        ci_all_interesting = []
+        for si in range(350):
+            fp = elf.read_ptr(ci_vt + si * 8)
+            if fp is None or (fp != 0 and not elf.is_exec_va(fp)):
+                break
+            if not fp:
+                continue
+            raw = elf.read_bytes(fp, 24 * 4) or b""
+            ws = struct.unpack_from(f"<{len(raw)//4}I", raw, 0)
+            tags = []
+            if fp == 0x9B6ED98:
+                tags.append("EXACT_UPDATE")
+            for w in ws:
+                # ADD Xd, Xn, #0x240 -> imm12 = 0x240 -> (w >> 10) & 0xfff == 0x240, op 0x91
+                if (w & 0xFFC00000) == 0x91000000 and ((w >> 10) & 0xFFF) == 0x240:
+                    tags.append("add_0x240_mLocalPlayer")
+                # LDR Xd, [Xn, #0xf0 or #0xf8]
+                if (w & 0xFFC00000) == 0xF9400000 and ((w >> 10) & 0xFFF) * 8 in (0xF0, 0xF8):
+                    tags.append(f"calls_vt_0x{((w >> 10) & 0xFFF) * 8:x}")
+                # Check direct B or BL to 0x9b6ed98
+            if tags or (0x9B6E000 <= fp <= 0x9B70000):
+                ci_all_interesting.append({
+                    "slot": si,
+                    "vtable_off": f"0x{si*8:x}",
+                    "va": f"0x{fp:x}",
+                    "tags": sorted(set(tags)),
+                    "disasm": elf.disasm(fp, 28),
+                })
+        # Also scan ALL sub-vtables of ClientInstance for 0x9b6ed98!
+        update_in_ci = []
+        for si in range(-20, 450):
+            fp = elf.read_ptr(ci_vt + si * 8)
+            if fp == 0x9B6ED98:
+                update_in_ci.append({"rel_slot": si, "addr": f"0x{ci_vt + si*8:x}"})
+        # Check direct BL/B callers to 0x9b6ed98 in ClientInstance region (0x9b50000..0x9bc0000)
+        update_callers = []
+        target_va = 0x9B6ED98
+        c_start, c_end = 0x9B00000, 0x9C50000
+        raw_c = elf.read_bytes(c_start, c_end - c_start)
+        if raw_c:
+            for off in range(0, len(raw_c), 4):
+                w = struct.unpack_from("<I", raw_c, off)[0]
+                if (w & 0x7C000000) == 0x14000000:
+                    imm26 = w & 0x03FFFFFF
+                    if imm26 & (1 << 25):
+                        imm26 -= 1 << 26
+                    cur_va = c_start + off
+                    if cur_va + imm26 * 4 == target_va:
+                        update_callers.append({
+                            "at": f"0x{cur_va:x}",
+                            "op": "bl" if (w & 0x80000000) else "b",
+                            "context": elf.disasm(max(0, cur_va - 24), 14),
+                        })
+        # Also check ClientInstance::update's own vtable calls (#0x568 = slot 173, #0x4e8 = slot 157) on ClientInstance primary vtable!
+        for check_slot in (157, 173):
+            fp = elf.read_ptr(ci_vt + check_slot * 8)
+            if fp and elf.is_exec_va(fp):
+                ci_detail[f"update_callee_slot_{check_slot}_0x{check_slot*8:x}_at_0x{fp:x}"] = elf.disasm(fp, 12)
+        deep["ci_slots_detail"] = ci_detail
+        deep["ci_interesting_slots"] = ci_all_interesting[:25]
+        deep["update_in_ci_vtables"] = update_in_ci
+        deep["update_callers"] = update_callers[:10]
+
+        # 7c) BlockSource primary vtable & slot 55 (0x1b8) full disassembly + callees!
+        bs_vt = primary_vtables.get("11BlockSource", 0)
+        bs_detail: Dict[str, object] = {"vtable_va": f"0x{bs_vt:x}"}
+        if bs_vt:
+            for si in range(50, 62):
+                fp = elf.read_ptr(bs_vt + si * 8)
+                if fp and elf.is_exec_va(fp):
+                    entry = {"va": f"0x{fp:x}", "disasm": elf.disasm(fp, 24)}
+                    if si == 55:
+                        # Follow all BL/B targets inside slot 55!
+                        callees = []
+                        rb = elf.read_bytes(fp, 24 * 4) or b""
+                        for off in range(0, len(rb), 4):
+                            w = struct.unpack_from("<I", rb, off)[0]
+                            if (w & 0x7C000000) == 0x14000000:
+                                imm26 = w & 0x03FFFFFF
+                                if imm26 & (1 << 25):
+                                    imm26 -= 1 << 26
+                                cva = fp + off + imm26 * 4
+                                if elf.is_exec_va(cva):
+                                    callees.append({"at": f"0x{fp+off:x}", "callee": f"0x{cva:x}", "disasm": elf.disasm(cva, 18)})
+                        entry["callees"] = callees
+                    bs_detail[f"slot_{si}_0x{si*8:x}"] = entry
+        deep["blocksource_detail"] = bs_detail
+
+        # 7d) Actor, Player, LocalPlayer primary vtable full scan for getPosition(), getPosPrev(),
+        # getStateVectorComponent(), and ALL short field/component reads!
+        actor_detail: Dict[str, object] = {}
+        for cls in ("5Actor", "6Player", "11LocalPlayer"):
+            avt = primary_vtables.get(cls, 0)
+            if not avt:
+                continue
+            slots_list: List[int] = []
+            for si in range(280):
+                fp = elf.read_ptr(avt + si * 8)
+                if fp is None or (fp != 0 and not elf.is_exec_va(fp)):
+                    break
+                slots_list.append(fp)
+            # Dump EVERY short leaf method (<= 6 insns before RET/B) in the entire vtable!
+            leaves = []
+            for si, fp in enumerate(slots_list):
+                if not fp:
+                    continue
+                rb = elf.read_bytes(fp, 28)
+                if not rb:
+                    continue
+                ws = struct.unpack_from("<7I", rb, 0)
+                ret_at = None
+                for k in range(7):
+                    if ws[k] == 0xD65F03C0 or (ws[k] & 0xFC000000) == 0x14000000:
+                        ret_at = k
+                        break
+                    if (ws[k] & 0xFC000000) == 0x94000000:  # BL -> not leaf
+                        break
+                if ret_at is not None and 1 <= ret_at <= 6:
+                    # Check if first insn loads from [x0, #imm]
+                    w0 = ws[0]
+                    if (w0 & 0xFFC003E0) == 0xF9400000:  # LDR Xd, [X0, #imm]
+                        imm = ((w0 >> 10) & 0xFFF) * 8
+                        leaves.append({
+                            "slot": si,
+                            "vtable_off": f"0x{si*8:x}",
+                            "va": f"0x{fp:x}",
+                            "x0_ldr_off": f"0x{imm:x}",
+                            "disasm": elf.disasm(fp, ret_at + 1),
+                        })
+            actor_detail[cls] = {
+                "vtable_va": f"0x{avt:x}",
+                "slot_count": len(slots_list),
+                "x0_ptr_leaf_methods": leaves,
+            }
+        # Also disassemble Actor::tryGetFromEntity (0xaf67fb0) and check Actor methods near it for mStateVectorComponent!
+        deep["actor_detail"] = actor_detail
+        # Also check all functions in Actor TU reading [x0, #0x1d0..0x260] followed by RET (without strict prev-insn filter)!
+        sv_pairs = []
+        if primary_vtables.get("11LocalPlayer") or primary_vtables.get("5Actor"):
+            avt = primary_vtables.get("11LocalPlayer") or primary_vtables["5Actor"]
+            for si in range(280):
+                fp = elf.read_ptr(avt + si * 8)
+                if not fp or not elf.is_exec_va(fp):
+                    break
+                if si < 45:
+                    sv_pairs.append({"slot": si, "off": f"0x{si*8:x}", "va": f"0x{fp:x}", "d": elf.disasm(fp, 6)})
+        deep["localplayer_first_45_slots"] = sv_pairs
+
+        # 7e) RTTI-independent BlockSource vtable finder: find every vtable whose functions live in
+        # the BlockSource TU around 0x1037352c (0x10360000..0x10390000)!
+        bs_vt_cands: Dict[int, int] = {}
+        for sva, tva in elf.rela_relative.items():
+            if 0x10368000 <= tva <= 0x10385000:
+                # Walk back to vtable start
+                vb = sva
+                for st in range(1, 150):
+                    pv = elf.read_ptr(sva - st * 8)
+                    if pv is None or not elf.is_exec_va(pv):
+                        vb = sva - (st - 1) * 8
+                        break
+                bs_vt_cands[vb] = bs_vt_cands.get(vb, 0) + 1
+        top_bs_vts = sorted(bs_vt_cands.items(), key=lambda kv: -kv[1])[:4]
+        bs_direct = []
+        for vb, hits_n in top_bs_vts:
+            fp55 = elf.read_ptr(vb + 0x1B8)
+            zti_b = elf.read_ptr(vb - 8)
+            item: Dict[str, object] = {
+                "vtable_va": f"0x{vb:x}",
+                "tu_slot_hits": hits_n,
+                "zti": f"0x{zti_b:x}" if zti_b else None,
+                "slot55_0x1b8_va": f"0x{fp55:x}" if fp55 else None,
+                "slot55_disasm": elf.disasm(fp55, 26) if (fp55 and elf.is_exec_va(fp55)) else [],
+            }
+            if fp55 and elf.is_exec_va(fp55):
+                rb = elf.read_bytes(fp55, 26 * 4) or b""
+                cals = []
+                for off in range(0, len(rb), 4):
+                    w = struct.unpack_from("<I", rb, off)[0]
+                    if (w & 0x7C000000) == 0x14000000:
+                        imm26 = w & 0x03FFFFFF
+                        if imm26 & (1 << 25):
+                            imm26 -= 1 << 26
+                        cva = fp55 + off + imm26 * 4
+                        if elf.is_exec_va(cva):
+                            cals.append({"callee": f"0x{cva:x}", "disasm": elf.disasm(cva, 16)})
+                item["slot55_callees"] = cals
+            bs_direct.append(item)
+        deep["blocksource_direct_vtables"] = bs_direct
+
+        # 7f) RTTI-independent LocalPlayer StateVectorComponent::mPos reader scan!
+        # Find call sites in ClientInstance/Sound area (0x9000000..0xc000000) that call
+        # client->vtable[31] (ldr xN, [xM, #0xf8]; blr xN -> imm12 = 0x1f -> 0xF9407C00)
+        # followed within 10 insns by reading [x0, #off] and loading float/vec3 (s/d regs or +0xc)!
+        lp_field_hist: Dict[str, int] = {}
+        lp_pos_samples: List[Dict[str, object]] = []
+        scan_s, scan_e = 0x9500000, 0xB800000
+        sraw = elf.read_bytes(scan_s, scan_e - scan_s) or b""
+        # Fast search for byte sequence `40 f9` where word is `ldr xN, [xM, #0xf8]` ((w & 0xFFFFFC00) == 0xF9407C00)
+        for off in range(0, len(sraw) - 64, 4):
+            w = struct.unpack_from("<I", sraw, off)[0]
+            if (w & 0xFFFFFC00) != 0xF9407C00:
+                continue
+            rn_fn = w & 0x1F
+            w_blr = struct.unpack_from("<I", sraw, off + 4)[0]
+            w_blr2 = struct.unpack_from("<I", sraw, off + 8)[0]
+            call_off = None
+            if w_blr == (0xD63F0000 | (rn_fn << 5)):
+                call_off = off + 4
+            elif w_blr2 == (0xD63F0000 | (rn_fn << 5)):
+                call_off = off + 8
+            if call_off is None:
+                continue
+            # Inspect next 10 instructions after BLR (returning LocalPlayer* in X0)
+            after = struct.unpack_from("<10I", sraw, call_off + 4)
+            # Usually CBZ X0, ... first
+            if (after[0] & 0xFF00001F) != 0xB4000000:
+                continue
+            for k in range(1, 8):
+                wk = after[k]
+                # LDR Xd, [X0, #uimm12*8]
+                if (wk & 0xFFC003E0) == 0xF9400000:
+                    rd = wk & 0x1F
+                    f_off = ((wk >> 10) & 0xFFF) * 8
+                    if 0x80 <= f_off <= 0x600:
+                        fkey = f"0x{f_off:x}"
+                        lp_field_hist[fkey] = lp_field_hist.get(fkey, 0) + 1
+                        # Check if subsequent insns read float/double/vec3 from [Xrd, #0/#4/#8/#0xc]!
+                        vec_read = False
+                        for j in range(k + 1, min(k + 6, 10)):
+                            wj = after[j]
+                            jrn = (wj >> 5) & 0x1F
+                            if jrn != rd:
+                                continue
+                            top = wj >> 24
+                            # BD=ldr s, FD=ldr d, 2D=ldp s, 6D=ldp d, 3D=ldr q, B9=ldr w, 29=ldp w
+                            if top in (0xBD, 0xFD, 0x2D, 0x6D, 0x3D):
+                                vec_read = True
+                                break
+                        if vec_read and len(lp_pos_samples) < 20:
+                            cva = scan_s + off
+                            lp_pos_samples.append({
+                                "at": f"0x{cva:x}",
+                                "player_field_offset": fkey,
+                                "disasm": elf.disasm(cva, 14),
+                            })
+                    break
+        deep["localplayer_field_histogram"] = dict(
+            sorted(lp_field_hist.items(), key=lambda kv: -kv[1])[:25]
+        )
+        deep["localplayer_vec3_read_samples"] = lp_pos_samples
+        # Also disassemble Actor::getPosition via any vtable calls on LocalPlayer (`ldr x8, [x0]; ldr x8, [x8, #voff]; blr x8`)!
+        lp_vcall_hist: Dict[str, int] = {}
+        for off in range(0, len(sraw) - 64, 4):
+            w = struct.unpack_from("<I", sraw, off)[0]
+            if (w & 0xFFFFFC00) != 0xF9407C00:
+                continue
+            rn_fn = w & 0x1F
+            w1 = struct.unpack_from("<I", sraw, off + 4)[0]
+            if w1 != (0xD63F0000 | (rn_fn << 5)):
+                continue
+            after = struct.unpack_from("<6I", sraw, off + 8)
+            if (after[0] & 0xFF00001F) == 0xB4000000 and (after[1] & 0xFFFFFFE0) == 0xF9400000:
+                vr = after[1] & 0x1F
+                if (after[2] & 0xFFC003E0) == (0xF9400000 | (vr << 5)):
+                    voff = ((after[2] >> 10) & 0xFFF) * 8
+                    kstr = f"slot_{voff//8}_0x{voff:x}"
+                    lp_vcall_hist[kstr] = lp_vcall_hist.get(kstr, 0) + 1
+        deep["localplayer_vcall_histogram"] = dict(
+            sorted(lp_vcall_hist.items(), key=lambda kv: -kv[1])[:20]
+        )
+
         # Clean internal _raw_vtables before JSON serialization
         rtti_clean = {
             k: {kk: vv for kk, vv in v.items() if kk != "_raw_vtables"} for k, v in rtti.items()
@@ -1423,6 +1789,7 @@ def audit_libminecraftpe(path: Path) -> Dict[str, object]:
             "blocksource_vtable_slots_45_70": bs_slots_around_55,
             "actor_state_vector_getters": actor_getters,
             "actor_vtable_slots_12_55": actor_slots_12_55,
+            "deep": deep,
         }
     finally:
         elf.close()
