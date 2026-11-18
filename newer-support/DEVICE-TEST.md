@@ -157,3 +157,34 @@ because it is a structural change to the EFX graph rather than a tuning constant
 Echo remains strictly zero by design in houses, forests, villages, porches and open fields.
 That rule is what stops every tree and every wall from echoing, and your log shows it
 working: 39 of 416 room reports had echo authorised, all in caverns and tunnels.
+
+## 0.1.9.9 follow-up: the long tunnel that was "wet but had no reverb"
+
+Reported as: 1 wide, 2 high, very long tunnel — feels only wet, no reverb return.
+That description was accurate, and it was two independent defects.
+
+**1. Density was derived from the corridor's width, not its length.** Every tunnel had its
+acoustic size forced to `minLateralSpan * 1.6` clamped to 2.5..18 m, so a 121-block bore was
+rendered as a 2.5 m closet. That gives OpenAL modal density 0.001, and EAX reverb at density 0
+packs all its echoes into one short cluster: you hear a diffuse wash with no discrete tail.
+Measured density was **0.00** while `environmentWet` read 0.69 — which is exactly "wet but no
+reverb return". Axial length now contributes (0.45 x length, capped) and density reaches 1.00.
+
+**2. Sabine over a tube saturates, so a longer tunnel never rang longer.** The decay box was
+capped at a 24 m stub, and widening that cap alone provably changes nothing: over a tube, volume
+and surface area grow together and T60 converges to a constant. The physics it was missing is
+the discrete train of axial returns arriving every round-trip length, decaying by perimeter
+loss — which is what a corridor actually sounds like. Added as a log-growth term damped by
+perimeter hardness.
+
+Measured on a 1x2x121 bore:
+
+| bore | before | after | density before -> after |
+|---|---|---|---|
+| stone | 0.13 s | **1.54 s** | 0.00 -> 1.00 |
+| dirt | 0.09 s | **0.38 s** | 0.00 -> 1.00 |
+
+Nothing outside tunnels moved: forest, rolling hills, village street, house interior, 1x1 dig
+shaft, 3x3 strip mine, cavern reverb/echo budgets and sustained-cavern loudness are identical to
+the previous build for build. Absorptive ground still gives a dead tunnel, which is correct —
+a dirt tunnel should not ring like a mineshaft in stone.
