@@ -432,8 +432,17 @@ void workerLoop() noexcept {
         // up to its full measured T60 (up to 30.0 s) while blocking all new outdoor
         // input. When measurements expire or the world unloads (!valid), enforce the
         // strict 3.0 s bounded fail-close tail + 200 ms fade to exact zero.
+        //
+        // The hold must outlast the SLOWEST band, not the room T60. The bands decay at
+        // 0.25/0.60/1.00/1.35 x T60, and T60 is only the -60 dB point, so releasing at
+        // 1.15 x T60 started the fade while the cavern band still sat at -51 dB - an
+        // audible tail cut off by a timer. 1.45x puts every band under the floor with a
+        // little headroom before the 200 ms fade, so the fade now happens in silence and
+        // is never heard as an ending.
+        constexpr double kTailReleaseMult =
+            static_cast<double>(sprbedrock::audio::OpenAlSoftEfx::kLongestBandDecayMult) + 0.10;
         const double tailHoldSeconds = (valid && !uiGated)
-            ? std::clamp(static_cast<double>(efx.roomDecay()) * 1.15,
+            ? std::clamp(static_cast<double>(efx.roomDecay()) * kTailReleaseMult,
                          spzr::audio::AcousticPermission::kTailSeconds,
                          spzr::audio::AcousticPermission::kMaxTailSeconds)
             : spzr::audio::AcousticPermission::kTailSeconds;
