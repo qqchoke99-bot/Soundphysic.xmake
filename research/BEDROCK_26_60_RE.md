@@ -1,6 +1,6 @@
 # Minecraft Bedrock 1.26.60 (`26.60`) Android `arm64-v8a` Reverse-Engineering Report
 
-Static ELF64 / `R_AARCH64_RELATIVE` / AArch64 disassembly audit of the Minecraft Bedrock `1.26.60` Android `arm64-v8a` runtime binaries (performed via `tools/re_bedrock_arm64.py`) for the standalone **SPZR Newer Support (`0.1.9.8-mc26.60+`)** edition.
+Static ELF64 / `R_AARCH64_RELATIVE` / AArch64 disassembly audit of the Minecraft Bedrock `1.26.60` Android `arm64-v8a` runtime binaries (performed via `tools/re_bedrock_arm64.py`) for the standalone **SPZR Newer Support (`0.1.9.9-mc26.60+`)** edition.
 
 ## 1. Audited Binaries
 

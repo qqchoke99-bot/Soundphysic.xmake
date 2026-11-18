@@ -432,6 +432,55 @@ int main() {
               insideHouse.decaySeconds < deepCave.decaySeconds,
           "entering wooden house smoothly re-authorizes shorter warm indoor reverb");
 
+    // 12b. Doorway entry latency, measured in metres walked at Bedrock's 4.317 m/s.
+    //
+    // Walking into a house used to take several steps before any reverb was audible: the
+    // envelope faded in from exact zero with a 0.42 s rise on wet and 0.30 s on each send
+    // band even though the geometry authorises the room one step inside the door. Measured
+    // before the fix, a 15x15 house needed 0.95 s / 4.1 m (~6.8 steps) to reach 90% of the
+    // indoor level. A real room's diffuse field is established within a mean free path once
+    // you are past the door jamb, so the requirement below is one step.
+    {
+        SyntheticWorld entry([](BlockPos p) {
+            if (p.y <= 0) return kGrass;
+            // 15 x 15 interior, 5 high, 3-wide 2-high doorway at x == 41.
+            if (p.y >= 1 && p.y <= 6 && p.x >= 41 && p.x <= 55 && std::abs(p.z) <= 7) {
+                if (p.x == 41 && std::abs(p.z) <= 1 && p.y <= 2) return 0.0f;
+                if (p.x == 41 || p.x == 55 || std::abs(p.z) == 7 || p.y == 6) return kWood;
+            }
+            return 0.0f;
+        });
+        RoomAcousticController ctrl;
+        constexpr double kWalkSpeed = 4.317;   // Bedrock players walk 4.317 m/s
+        constexpr double kTickSec = 0.05;
+        constexpr double kCadenceSec = 0.50;   // BedrockRuntime measures every 500 ms
+        double t = 500.0;
+        double x = 35.0;                       // 6 m outside the doorway plane
+        for (double wx = x - 6.0; wx < x; wx += 0.25) { ctrl.step(entry, {wx, 2.62, 0.0}, 1u, t); t += 0.5; }
+        double nextMeasure = t;
+        double crossedAt = -1.0;
+        double ninetyAt = -1.0;
+        float settled = 0.0f;
+        RoomAcousticSnapshot snap{};
+        for (int i = 0; i < 200; ++i) {
+            x += kWalkSpeed * kTickSec;
+            t += kTickSec;
+            if (x >= 41.0 && crossedAt < 0.0) crossedAt = t;
+            if (t >= nextMeasure) { snap = ctrl.step(entry, {x, 2.62, 0.0}, 1u, t); nextMeasure = t + kCadenceSec; }
+            const float level = maxBand(snap.acoustics) * snap.environmentWet;
+            settled = std::max(settled, level);
+            if (settled > 0.05f && ninetyAt < 0.0 && level >= 0.9f * settled) ninetyAt = t;
+        }
+        const double latencySec = (crossedAt > 0.0 && ninetyAt > 0.0) ? (ninetyAt - crossedAt) : 1.0e9;
+        const double latencyMetres = latencySec * kWalkSpeed;
+        std::printf("[room-ctrl] house entry: 90%% of indoor wet after %.2f s = %.2f m = %.1f steps\n",
+                    latencySec, latencyMetres, latencyMetres / 0.6);
+        check(crossedAt > 0.0 && ninetyAt > 0.0,
+              "walking through a doorway reaches the indoor wet level at all");
+        check(latencyMetres <= 1.8,
+              "doorway entry reaches 90% of indoor reverb within one step (<= 1.8 m)");
+    }
+
     // 13. Cadence, dimension change, teleport, withdrawal, and invalid/NaN input checks.
     {
         SyntheticWorld cave = makeBox(12, 12, kStone);
@@ -472,8 +521,14 @@ int main() {
     //     overworld stone, stair-stepped cave arches, alcoves, and 1x1 stalagmites/pillars).
     static_assert(DirectionalRoomAnalysis::kHorizontalRays >= 20,
                   "horizontal ring must cast >= 20 rays");
-    static_assert(DirectionalRoomAnalysis::kHorizonRays >= 20,
-                  "upper-horizon ring must cast >= 20 rays");
+    // The upper-horizon ring must be at least as dense as the level wall ring it is
+    // cross-referenced against (both 24 now, 15 deg spacing), and still an even count so
+    // opposing sectors can be paired into kHorizonAxes.
+    static_assert(DirectionalRoomAnalysis::kHorizonRays ==
+                      DirectionalRoomAnalysis::kHorizontalRays,
+                  "upper-horizon ring must match the level ring's angular density");
+    static_assert(DirectionalRoomAnalysis::kHorizonRays % 2 == 0,
+                  "upper-horizon ring must have an even sector count for axis pairing");
     static_assert(DirectionalRoomAnalysis::kCeilingRays >= 20,
                   "ceiling dome must cast >= 20 rays");
     static_assert(DirectionalRoomAnalysis::kFloorRays >= 20,

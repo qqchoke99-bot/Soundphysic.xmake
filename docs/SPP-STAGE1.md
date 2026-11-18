@@ -127,7 +127,7 @@ Untouched upstream baselines `SPZR-EFX-0.1.8.6-beta-source.zip` and `SPZR-EFX-0.
 screen callback**, not the frame driver, so on device the FMOD tap attached
 (`playSoundCalls = 79`) while `gameUpdateFrames` stayed `0` and no acoustics ever ran.
 
-`0.1.9.8-mc26.60+` retargets the hook to **slot 24 (`+0xC0`) of the RTTI primary
+`0.1.9.9-mc26.60+` retargets the hook to **slot 24 (`+0xC0`) of the RTTI primary
 `_ZTV14ClientInstance`**, `virtual bool ClientInstance::update(bool isInitFinished,
 bool allowGameUpdate)` — `0x09b7b278` on 1.26.60, `0x09b7b338` on 1.26.62, dual-verified
 byte-identical in both. Concretely:
@@ -160,3 +160,49 @@ byte-identical in both. Concretely:
    `spzr-log.txt` (previously a complete file could exist with nothing in logcat), and
    the tap teardown note no longer claims "(no attempt recorded)" when the tap simply
    succeeded earlier and was detached by teardown.
+
+## 0.1.9.9: acoustic smoothness, entry latency, rim density, echo audibility
+
+Four changes, each with a measurement behind it and a regression test that fails on the
+previous behaviour.
+
+### 1. Occlusion smoothing is now on the mixer, not the game thread
+
+`FmodSourceOcclusion` ramped between two unsmoothed targets over a single DSP block
+(~10.7 ms). The 20 Hz publish feeds it a raycast that is binary per wall, so one door
+frame, slab, stair, or leaf edge entering the sightline produced a full-depth step inside
+one block. Worst block-to-block envelope movement went from **98.7% of the full swing to
+29.5%** (asymmetric slew: 75 ms close, 115 ms open, 95 ms shelf; a fully clear line of
+sight converges in 30 ms, teleports still snap). `fmod_source_occlusion_test` now drives
+the 20 Hz publish rate and asserts the bound, and fails if the slew is removed.
+
+### 2. Entering a room no longer fades in from zero
+
+The wet envelope faded in from exact zero with a 0.42 s rise (0.30 s per send band) even
+when the geometry had already authorised the room one step inside the door. Measured on a
+15x15 house at 4.317 m/s: **6.1 steps to 90% of the indoor level before, 2.2 steps after**.
+Two causes, both fixed: the crossfade ran from silence regardless of state, and a
+whisper-level pre-authorisation in the door jamb (wet ~0.012) put the real rise back on the
+slow path. Falls keep their long constants - a real tail does take its T60 to decay.
+`directional_room_controller_test` asserts <= 1.8 m and fails at 3.67 m without the fix.
+
+### 3. Upper-horizon rim ring 20 -> 24 rays
+
+Now 15 deg spacing, the same angular density as the level wall ring it is cross-referenced
+against (it was coarser, so a 2-block cave arch could fall between two rim rays while both
+neighbouring level rays saw wall). Purely a robustness/consistency change: measured T60
+moved by <= 0.02 s in every hut, house, hall, cavern, canyon, tunnel and forest case.
+
+### 4. Echo: unmasked where it can be perceived, not just made louder
+
+Reported as "sometimes echo=true but I could not hear any echo". Two distinct facts:
+
+* `echo=false` is correct most of the time. Echo authorises only for large enclosed
+  caverns, opposing sheer cliffs, wide galleries and tall cliff faces; houses, forests,
+  villages and open fields are strictly zero by design (that rule is what stops every tree
+  echoing).
+* `echo=true` and inaudible was real. OpenAL's Echo effect caps its tap at
+  `AL_ECHO_MAX_DELAY = 0.207 s`, so a cavern with a 0.7-1.6 s tail masks a 0.2 s repeat no
+  matter what the send gain is. The cavern trim therefore now raises echo only in spaces
+  whose T60 <= 0.6 s, where the tap does land outside the tail; long-tail spaces keep the
+  original conservative trim instead of being made louder and muddier.

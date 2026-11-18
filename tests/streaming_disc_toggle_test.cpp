@@ -226,8 +226,13 @@ void testRepeatedOcclusionTogglesAndLateAdoption(const FmodFns& fmod) {
         audio::FmodSourceOcclusion::clearOcclusionTargets();
         audio::FmodSourceOcclusion::updateDoppler(1.0 + cycle * 0.2, false);
 
-        // Block 1 ramps smoothly to unity; Block 2+ must be bit-exact dry passthrough!
-        for (int b = 0; b < 3; ++b) {
+        // Occlusion is now slewed on the mixer thread (75-115 ms) instead of snapped to
+        // the published target, so clearing the targets no longer lands on bit-exact
+        // unity within one 512-frame block. kFrames is 512 at kRate, so 24 blocks is
+        // 24 * 512/rate ~= 0.51 s at 24 kHz - comfortably past the 95% point of the
+        // 115 ms open tau. Block 1 is the ramping block; unity is required after that.
+        constexpr int kSettleBlocks = 24;
+        for (int b = 0; b < kSettleBlocks; ++b) {
             fillDiscChord(in.data(), kFrames, kRate, streamCursor);
             streamCursor += kFrames;
             expect(fmod.procChain(discCh, in.data(), out.data(), kFrames, 2) == 0,
@@ -602,8 +607,8 @@ void testStreamingDiscMasterEfxAndStrictMenuNoEfx(const FmodFns& fmod) {
 
 int main() {
 #if defined(SPZR_NEWER_SUPPORT)
-    expect(spzr::version::Version == "0.1.9.8-mc26.60+",
-           "Newer Support version string is 0.1.9.8-mc26.60+");
+    expect(spzr::version::Version == "0.1.9.9-mc26.60+",
+           "Newer Support version string is 0.1.9.9-mc26.60+");
     expect(spzr::version::Name == "SPZR Newer Support",
            "Newer Support name is SPZR Newer Support");
 #else

@@ -196,7 +196,13 @@ DualToneResponse measureChannelResponse(FakeFmodApi& fmod, void* ch,
     constexpr double kLowHz = 220.0;
     constexpr double kHighHz = 5200.0;
     constexpr float kToneAmp = 0.35f;
-    constexpr int kBlocks = 4;
+    // Occlusion targets are slewed on the mixer thread (75-115 ms) rather than snapped,
+    // so the measurement must run past the settle point or it captures the ramp itself.
+    // Each case here re-targets an already-attached channel from its previous value, so
+    // the settle distance differs per mode (a volume-only change is a small gain step, a
+    // full open transition starts at the deepest state). 48 blocks of 512 frames at
+    // 24 kHz = 1.02 s, ~9x the slowest tau, so every case measures steady state.
+    constexpr int kBlocks = 48;
 
     std::vector<float> in(kMixBlock * 2u);
     std::vector<float> out(kMixBlock * 2u);

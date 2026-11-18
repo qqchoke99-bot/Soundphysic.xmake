@@ -1,4 +1,4 @@
-# SPZR Newer Support (`0.1.9.8-mc26.60+`)
+# SPZR Newer Support (`0.1.9.9-mc26.60+`)
 
 **SPZR Newer Support** is a separate, standalone edition of **Sound Physic Zero Remastered** built specifically for **Minecraft Bedrock `1.26.60+` (`26.60+`)** on Android `arm64-v8a` (LeviLauncher / PreLoader).
 
@@ -9,10 +9,10 @@ It does **not** replace or modify the original **OG 1.26.52** package (`Sound Ph
 | Property | OG Edition (1.26.52) | Newer Support Edition (1.26.60+) |
 | --- | --- | --- |
 | Manifest Name | `Sound Physic Zero Remastered` | `SPZR Newer Support` |
-| Version | `0.1.9.8-spp-stage1` | `0.1.9.8-mc26.60+` |
+| Version | `0.1.9.8-spp-stage1` | `0.1.9.9-mc26.60+` |
 | Target Minecraft | `1.26.52` | `1.26.60+` (`26.60+`) |
 | Entry Library | `libSPZR.so` | `libSPZR_NewerSupport.so` |
-| LeviPack File | `release/SPZR-EFX-0_1_9_8.levipack` | `release/newer-support/SPZR-Newer-Support-0_1_9_8-mc26_60.levipack` |
+| LeviPack File | `release/SPZR-EFX-0_1_9_8.levipack` | `release/newer-support/SPZR-Newer-Support-0_1_9_9-mc26_60.levipack` |
 | ModMenu Module IDs | `spzr.*` | `spzr_ns.*` |
 | CMake Flag | `-DSPZR_NEWER_SUPPORT=OFF` (default) | `-DSPZR_NEWER_SUPPORT=ON` |
 
@@ -49,5 +49,5 @@ python3 scripts/package_levipack.py \
   --version-header newer-support/VersionNewerSupport.hpp \
   --license assets/LICENSE \
   --notice assets/NOTICE \
-  --output release/newer-support/SPZR-Newer-Support-0_1_9_8-mc26_60.levipack
+  --output release/newer-support/SPZR-Newer-Support-0_1_9_9-mc26_60.levipack
 ```

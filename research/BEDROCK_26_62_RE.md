@@ -1,7 +1,7 @@
 # Minecraft Bedrock 1.26.62 (`26.62`) Android `arm64-v8a` Reverse-Engineering Report
 
 Dual-binary (1.26.60 **and** 1.26.62) static audit of the Minecraft Bedrock Android
-`arm64-v8a` runtime, performed for **SPZR Newer Support `0.1.9.8-mc26.60+`**. Every
+`arm64-v8a` runtime, performed for **SPZR Newer Support `0.1.9.9-mc26.60+`**. Every
 claim below was checked on **both** binaries rather than extrapolated from one, because
 `0.1.9.6` shipped a wrong frame-hook target that a single-binary audit could not catch
 (see `research/BEDROCK_26_60_RE.md` → RETRACTION).

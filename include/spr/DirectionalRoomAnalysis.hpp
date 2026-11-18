@@ -52,7 +52,7 @@ inline const char* spaceKindName(AcousticSpaceKind kind) noexcept {
 
 struct DirectionalRoomSettings {
     float horizontalRange = 96.0f;  // 24 azimuthal sectors (every 15 deg) at level elevation
-    float horizonRange = 96.0f;     // 20 interleaved sectors (every 18 deg) at +24 deg elevation
+    float horizonRange = 96.0f;     // 24 interleaved sectors (every 15 deg) at +24 deg elevation
     float ceilingRange = 128.0f;    // 21 upward dome rays (zenith + 8 inner + 12 outer)
     float floorRange = 64.0f;       // 21 downward dome rays (nadir + 8 inner + 12 outer)
     // Ignore listenerBlock handles self-hit; 0.15 m captures 2-block-tall mine
@@ -63,7 +63,13 @@ struct DirectionalRoomSettings {
 struct DirectionalRoomAnalysis {
     static constexpr std::size_t kHorizontalRays = 24;
     static constexpr std::size_t kHorizontalAxes = kHorizontalRays / 2;
-    static constexpr std::size_t kHorizonRays = 20;
+    // 24 sectors = 15 deg spacing, deliberately the same angular density as the level
+    // wall ring. At 20 sectors (18 deg) the upper-horizon ring was coarser than the ring
+    // it is cross-referenced against: a 2-block-wide cave arch or a house's ridge could
+    // fall between two rim rays while both neighbouring level rays saw solid wall, which
+    // is what made rim-derived closure noisy on doorways and cave mouths. Even count is
+    // required because opposing sectors are paired (kHorizonAxes = 12).
+    static constexpr std::size_t kHorizonRays = 24;
     static constexpr std::size_t kHorizonAxes = kHorizonRays / 2;
     static constexpr std::size_t kCeilingInnerRays = 8;
     static constexpr std::size_t kCeilingOuterRays = 12;
@@ -72,7 +78,7 @@ struct DirectionalRoomAnalysis {
     static constexpr std::size_t kFloorOuterRays = 12;
     static constexpr std::size_t kFloorRays = 1 + kFloorInnerRays + kFloorOuterRays;       // 21
     static constexpr std::size_t kTotalRays =
-        kHorizontalRays + kHorizonRays + kCeilingRays + kFloorRays; // 86
+        kHorizontalRays + kHorizonRays + kCeilingRays + kFloorRays; // 90
 
     bool valid = false;
     std::uint32_t raysCast = 0;
@@ -515,7 +521,7 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
         out.meanCliffSpan = cliffPairSum / static_cast<float>(out.opposingCliffPairs);
     }
 
-    // 2. Upper-horizon ring: 20 interleaved sectors (every 18 deg) at +24 deg elevation.
+    // 2. Upper-horizon ring: 24 interleaved sectors (every 15 deg) at +24 deg elevation.
     // Filters out floating forest leaf canopies and isolated tree trunks so open-sky
     // woods never masquerade as rocky canyons or cliff rims, while stepping past thin
     // stalactites so cave arches stay continuously resolved.

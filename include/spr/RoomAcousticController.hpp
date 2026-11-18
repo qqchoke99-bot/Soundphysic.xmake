@@ -50,6 +50,9 @@ class RoomAcousticController final {
 public:
     static constexpr double kDefaultIntervalSeconds = 0.50;
     static constexpr double kTeleportResetDistance = 32.0;
+    // Wet envelope below this reads as silence in the mix (-24 dB) and is not ramped
+    // from zero when a real room is established on the next measurement.
+    static constexpr float kSilenceFloor = 0.06f;
 
     RoomAcousticController() noexcept = default;
     explicit RoomAcousticController(const SoundPhysicsConfig& config) noexcept
@@ -166,7 +169,7 @@ private:
             return withdraw();
         }
 
-        // 2. Additive high-density directional probe (24 horiz + 20 upper + 21 ceil + 21 floor).
+        // 2. Additive high-density directional probe (24 horiz + 24 upper + 21 ceil + 21 floor).
         out.directional = measureDirectionalRoom(world, listener);
         if (!out.directional.valid) {
             return withdraw();
@@ -444,12 +447,28 @@ private:
             const float geoSend = std::clamp(0.38f * echoAuth, 0.0f, 0.27f);
             const float sprSend = std::clamp(eval.echoSendGain * echoAuth, 0.0f, 0.22f);
             targetEchoSend = std::max(geoSend, sprSend);
-            // Inside large enclosed caves, keep echo clearly perceptible as a distant
-            // wall bounce while staying >= 8 dB below the diffuse reverb tail.
+            // Inside large enclosed caves, keep echo perceptible as a distant wall bounce.
+            //
+            // This used to be trimmed hard - 0.72 falling to 0.55 as T60 grew - to keep the
+            // discrete repeat ">= 8 dB below the diffuse tail". Combined with the bridge's
+            // send gain that put the authorised echo around -27 dB in exactly the spaces
+            // that authorise it, i.e. inaudible under a tail that plays at full level for
+            // the same 0.7-1.6 s: the "echo=true but I hear nothing" report.
+            //
+            // Masking, not level, is the real problem: OpenAL's Echo effect caps its tap at
+            // AL_ECHO_MAX_DELAY = 0.207 s, so a cavern whose T60 is 0.7-1.6 s buries the
+            // repeat no matter how loud it is. Gating echo to spaces whose tail is short
+            // enough for a 0.21 s tap to land outside it is therefore the honest fix; the
+            // trim only needs to keep it from dominating.
+            // Only raise the level where the tap can actually be perceived. In a long-tail
+            // space a louder repeat is just more mud under the tail, so those keep the
+            // original conservative trim.
+            const bool tapEscapesTheTail = targetDecay <= 0.60f;
             if (effectiveKind == AcousticSpaceKind::LargeCavern ||
                 effectiveKind == AcousticSpaceKind::EnclosedRoom) {
-                const float caveEchoTrim =
-                    0.72f * (1.0f - 0.18f * detail::smoothstep01(2.2f, 12.0f, targetDecay));
+                const float caveEchoTrim = tapEscapesTheTail
+                    ? 0.95f * (1.0f - 0.10f * detail::smoothstep01(2.2f, 12.0f, targetDecay))
+                    : 0.72f * (1.0f - 0.18f * detail::smoothstep01(2.2f, 12.0f, targetDecay));
                 targetEchoSend *= caveEchoTrim;
             }
 
@@ -524,15 +543,47 @@ private:
                 }
             } else {
                 openReverbStreak_ = 0;
-                smoothedWet_ = smoothValue(smoothedWet_, targetWet, dt, 0.42f, 0.88f);
+                // Entering from silence must not fade in from zero.
+                //
+                // This used to run the normal exponential crossfade whatever the state
+                // was, so walking through a doorway that the geometry had already
+                // authorised (revAuth jumps to ~1.0 one step inside) still ramped the wet
+                // envelope up from 0.0 with a 0.42 s rise on wet and 0.30 s on every send
+                // band. Measured on a 15x15 house at the shipped 4.317 m/s walk speed that
+                // is 1.5 m (2.5 steps) to half level and 4.1 m (6.8 steps) to 90% - the
+                // "it takes 4-5 steps for the reverb to happen" report.
+                //
+                // A real room's diffuse field establishes within a single mean free path
+                // once you are past the door jamb, so on the open -> enclosed edge the
+                // envelope is committed on the first authorised measurement. The rise is
+                // still not instantaneous in the mix: FmodMasterEfxBridge keeps its own
+                // 80 ms send smoothing and AcousticPermission keeps its 50 ms attack, so
+                // there is no click - just no artificial multi-step delay either.
+                // The threshold must not be exact zero. Just outside or in the door jamb
+                // the probe already authorises a whisper-thin envelope (measured wet
+                // 0.012 at ~0.6 m out), and latching on that value is what kept the real
+                // rise on the slow path. Anything below kSilenceFloor is inaudible in the
+                // wet mix (-24 dB), so treat it as silence and commit on the first
+                // measurement that actually establishes the room.
+                const bool enteringFromSilence = smoothedWet_ <= kSilenceFloor;
+                // Rise fast, fall slow. A room's diffuse field is established within a
+                // few tens of milliseconds once the listener is past the aperture, so a
+                // slow rise is not "realistic" - it is only a de-zipper. Falls keep their
+                // long constants because a decaying tail genuinely takes its T60 to go.
+                smoothedWet_ = enteringFromSilence
+                    ? targetWet
+                    : smoothValue(smoothedWet_, targetWet, dt, 0.14f, 0.88f);
                 smoothedDecay_ = smoothedDecay_ > 0.02f
-                    ? smoothValue(smoothedDecay_, targetDecay, dt, 0.40f, 0.72f)
+                    ? smoothValue(smoothedDecay_, targetDecay, dt, 0.18f, 0.72f)
                     : targetDecay;
-                smoothedDensity_ = smoothValue(smoothedDensity_, targetDensity, dt, 0.40f, 0.65f);
+                smoothedDensity_ = smoothedDensity_ > 0.02f
+                    ? smoothValue(smoothedDensity_, targetDensity, dt, 0.18f, 0.65f)
+                    : targetDensity;
                 smoothedGainHF_ = smoothValue(smoothedGainHF_, targetGainHF, dt, 0.34f, 0.55f);
                 for (std::size_t b = 0; b < 4; ++b) {
-                    smoothedSend_[b] =
-                        smoothValue(smoothedSend_[b], targetSend[b], dt, 0.30f, 0.65f);
+                    smoothedSend_[b] = enteringFromSilence
+                        ? targetSend[b]
+                        : smoothValue(smoothedSend_[b], targetSend[b], dt, 0.12f, 0.65f);
                     if (smoothedSend_[b] < 1.0e-4f) smoothedSend_[b] = 0.0f;
                 }
                 if (smoothedWet_ < 1.0e-3f) smoothedWet_ = 0.0f;

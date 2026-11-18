@@ -42,6 +42,41 @@ constexpr std::size_t kDopplerRingFrames = 2048;
 constexpr std::size_t kDopplerRingMask = kDopplerRingFrames - 1u;
 constexpr float kDopplerGrainFrames = 512.0f;
 
+// Occlusion target smoothing (mixer thread, per DSP block).
+//
+// The game thread publishes a new target every 3 frames (~20 Hz on a 60 Hz client),
+// but those targets come from a raycast that is deliberately *binary per wall*: one
+// 1-block-thick door frame, stair, slab, fence post, or leaf edge entering the
+// sightline flips a whole traversal from "clear" to "+1 wall", and the perceptual
+// lowpass curve below turns that single step into a ~19 dB HF drop plus a gain step.
+// Ramping that over one 512-frame block (~10.7 ms) is a click, which is exactly the
+// "sometimes it is not smooth and weird" artifact when a sound comes around a corner.
+//
+// The previous code also ramped between two *unsmoothed* block targets, so the ramp
+// direction reversed at every publish and the filter saw the raw 20 Hz staircase.
+//
+// Both are fixed here: an exponential slew on the targets themselves (asymmetric -
+// occlusion that deepens is allowed to arrive a touch faster than it opens, which
+// reads as a wall being stepped behind rather than a filter sweeping), and a per-block
+// linear ramp to the slewed value so the mixer never sees a discontinuity.
+constexpr float kOcclusionCloseTauSec = 0.075f;  // blocked: ~95% inside 220 ms
+constexpr float kOcclusionOpenTauSec = 0.115f;   // unblocked: ~95% inside 340 ms
+constexpr float kOcclusionCutoffTauSec = 0.095f; // shelf, slightly slower than gain
+// Opening all the way to a clear line of sight is the one case that should feel
+// immediate: the listener has walked out from behind the wall and the sound should just
+// be clear. A slow release here is also what kept the slot from returning to bit-exact
+// dry passthrough (the 2-pole filter stays engaged until cutoff > 0.9995, and at low
+// sample rates a merely-near-unity cutoff is still audibly filtered), so a fully open
+// target converges fast instead of asymptotically.
+constexpr float kOcclusionSnapOpenTauSec = 0.030f; // clear line of sight: ~95% in 90 ms
+// Snap threshold: anything larger than this between blocks is a teleport/respawn/portal,
+// not a walk, and is snapped instead of slewed so re-entry never sweeps a stale filter.
+// It has to stay far above any per-block rate a player can reach: 0.55 was reachable by
+// sprinting through water with depth strider (~18 m/s => ~0.4 per 512-frame block at
+// 24 kHz) and stuttered, so 0.70 leaves that - and ordinary creative flight - as walks.
+constexpr float kOcclusionSnapGain = 0.70f;
+constexpr float kOcclusionSnapCutoff = 0.70f;
+
 using CreateDspFn = Result (*)(void* system, const DspDescription*, void** out);
 using AddDspFn = Result (*)(void* channelControl, int index, void* dsp);
 using RemoveDspFn = Result (*)(void* channelControl, void* dsp);
@@ -97,6 +132,8 @@ struct Slot {
         pitchModified = false;
         currentGain = 1.0f;
         currentCutoff = 1.0f;
+        slewedGain = 1.0f;
+        slewedCutoff = 1.0f;
         sampleRate.store(48000, std::memory_order_relaxed);
         hasRendered = false;
         filterPrimed = false;
@@ -136,6 +173,11 @@ struct Slot {
     // Mixer-thread-only DSP state (initialized before addDSP, never touched concurrently).
     float currentGain{1.0f};
     float currentCutoff{1.0f};
+    // Slewed targets: the value the per-block linear ramp is heading for. Distinct from
+    // currentGain/currentCutoff (where the ramp actually is) so a new 20 Hz publish
+    // redirects an in-flight ramp instead of restarting it from an unsmoothed step.
+    float slewedGain{1.0f};
+    float slewedCutoff{1.0f};
     std::atomic<int> sampleRate{48000};
     bool hasRendered{false};
     bool filterPrimed{false};
@@ -256,7 +298,42 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
         slot->currentGain = targetGain;
         slot->currentCutoff = targetCutoff;
         slot->currentDspDoppler = targetDspDoppler;
+        slot->slewedGain = targetGain;
+        slot->slewedCutoff = targetCutoff;
     }
+
+    // Advance the slewed occlusion targets one mix block. This is where the 20 Hz
+    // game-thread staircase becomes a continuous curve: see kOcclusionCloseTauSec.
+    {
+        const int storedRate = slot->sampleRate.load(std::memory_order_relaxed);
+        const float sr = static_cast<float>(storedRate > 0 ? storedRate : 48000);
+        const float blockDt = static_cast<float>(frames) / sr;
+        const float dt = (std::isfinite(blockDt) && blockDt > 0.0f) ? blockDt : 0.01f;
+        const auto slew = [dt](float current, float target, float tau) noexcept {
+            if (!std::isfinite(current)) return target;
+            if (std::abs(target - current) >= 0.70f) return target; // teleport, not a walk
+            const float alpha = 1.0f - std::exp(-dt / tau);
+            const float next = current + (target - current) * std::clamp(alpha, 0.0f, 1.0f);
+            return std::isfinite(next) ? next : target;
+        };
+        const bool targetFullyOpen = targetGain >= 1.0f && targetCutoff >= 0.9995f;
+        const float openTau = targetFullyOpen ? kOcclusionSnapOpenTauSec
+                                              : kOcclusionOpenTauSec;
+        const float gainTau = targetGain < slot->slewedGain ? kOcclusionCloseTauSec : openTau;
+        const float cutoffTau = targetFullyOpen ? kOcclusionSnapOpenTauSec
+                                                : kOcclusionCutoffTauSec;
+        slot->slewedGain = slew(slot->slewedGain, targetGain, gainTau);
+        slot->slewedCutoff = slew(slot->slewedCutoff, targetCutoff, cutoffTau);
+        // Once the ramp has fully settled on unity, resume the bit-exact dry passthrough.
+        if (targetGain >= 1.0f && targetCutoff >= 0.9995f &&
+            slot->slewedGain > 0.9995f && slot->slewedCutoff > 0.9995f) {
+            slot->slewedGain = 1.0f;
+            slot->slewedCutoff = 1.0f;
+        }
+    }
+    // Everything below ramps toward the slewed value, never toward the raw publish.
+    const float slewedGain = slot->slewedGain;
+    const float slewedCutoff = slot->slewedCutoff;
 
     // Optional DSP-level dual-grain Doppler pitch shifter (active only when FMOD's
     // native ChannelControl::setPitch symbol is unavailable).
@@ -313,8 +390,8 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
         static_cast<std::size_t>(frames - 1u) * static_cast<std::size_t>(channels);
 
     // Bit-exact dry passthrough when both gain and lowpass are settled at unity.
-    const bool atUnity = std::abs(targetGain - 1.0f) < 1.0e-4f &&
-                         targetCutoff >= 0.9995f &&
+    const bool atUnity = std::abs(slewedGain - 1.0f) < 1.0e-4f &&
+                         slewedCutoff >= 0.9995f &&
                          std::abs(slot->currentGain - 1.0f) < 1.0e-4f &&
                          slot->currentCutoff >= 0.9995f;
     if (atUnity) {
@@ -334,24 +411,24 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
     }
 
     // Fast path for volume-only occlusion (lowpass open, gain settled below unity).
-    const bool openFilter = targetCutoff >= 0.9995f && slot->currentCutoff >= 0.9995f;
-    if (openFilter && std::abs(targetGain - slot->currentGain) < 1.0e-4f) {
+    const bool openFilter = slewedCutoff >= 0.9995f && slot->currentCutoff >= 0.9995f;
+    if (openFilter && std::abs(slewedGain - slot->currentGain) < 1.0e-4f) {
         for (int c = 0; c < filtCh; ++c) {
             slot->lastDry[c] = finiteSample(out[lastFrameBase + static_cast<std::size_t>(c)]);
         }
         for (std::size_t i = 0; i < sampleCount; ++i) {
-            out[i] = finiteSample(out[i]) * targetGain;
+            out[i] = finiteSample(out[i]) * slewedGain;
         }
-        slot->currentGain = targetGain;
+        slot->currentGain = slewedGain;
         slot->currentCutoff = 1.0f;
         slot->filterPrimed = false;
-        g_lastGain.store(targetGain, std::memory_order_relaxed);
+        g_lastGain.store(slewedGain, std::memory_order_relaxed);
         g_lastCutoff.store(1.0f, std::memory_order_relaxed);
         g_processed.fetch_add(1, std::memory_order_relaxed);
         return 0;
     }
 
-    const float gainStart = std::isfinite(slot->currentGain) ? slot->currentGain : targetGain;
+    const float gainStart = std::isfinite(slot->currentGain) ? slot->currentGain : slewedGain;
     const float invFrames = 1.0f / static_cast<float>(frames);
 
     // Smooth per-sample gain-only ramp when lowpass is open.
@@ -361,7 +438,7 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
         }
         for (unsigned int f = 0; f < frames; ++f) {
             const float t = static_cast<float>(f + 1u) * invFrames;
-            const float gain = gainStart + (targetGain - gainStart) * t;
+            const float gain = gainStart + (slewedGain - gainStart) * t;
             const std::size_t base =
                 static_cast<std::size_t>(f) * nchannels;
             for (int c = 0; c < channels; ++c) {
@@ -369,10 +446,10 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
                 out[idx] = finiteSample(out[idx]) * gain;
             }
         }
-        slot->currentGain = targetGain;
+        slot->currentGain = slewedGain;
         slot->currentCutoff = 1.0f;
         slot->filterPrimed = false;
-        g_lastGain.store(targetGain, std::memory_order_relaxed);
+        g_lastGain.store(slewedGain, std::memory_order_relaxed);
         g_lastCutoff.store(1.0f, std::memory_order_relaxed);
         g_processed.fetch_add(1, std::memory_order_relaxed);
         return 0;
@@ -382,9 +459,9 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
     // zero dry high-frequency bleed, exact continuity at cutoff == 1.0, NaN-immune).
     const int storedRate = slot->sampleRate.load(std::memory_order_relaxed);
     const float sr = static_cast<float>(storedRate > 0 ? storedRate : 48000);
-    const float prevCut = std::isfinite(slot->currentCutoff) ? slot->currentCutoff : targetCutoff;
+    const float prevCut = std::isfinite(slot->currentCutoff) ? slot->currentCutoff : slewedCutoff;
     const float aStart = matchedPoleCoeff(prevCut, sr);
-    const float aEnd = matchedPoleCoeff(targetCutoff, sr);
+    const float aEnd = matchedPoleCoeff(slewedCutoff, sr);
 
     if (!slot->filterPrimed) {
         for (int c = 0; c < filtCh; ++c) {
@@ -402,7 +479,7 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
 
     for (unsigned int f = 0; f < frames; ++f) {
         const float t = static_cast<float>(f + 1u) * invFrames;
-        const float gain = gainStart + (targetGain - gainStart) * t;
+        const float gain = gainStart + (slewedGain - gainStart) * t;
         const float a = aStart + (aEnd - aStart) * t;
         const std::size_t base = static_cast<std::size_t>(f) * nchannels;
         for (int c = 0; c < filtCh; ++c) {
@@ -437,10 +514,10 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
             slot->lastDry[c] = 0.0f;
     }
 
-    slot->currentGain = targetGain;
-    slot->currentCutoff = targetCutoff;
-    g_lastGain.store(targetGain, std::memory_order_relaxed);
-    g_lastCutoff.store(targetCutoff, std::memory_order_relaxed);
+    slot->currentGain = slewedGain;
+    slot->currentCutoff = slewedCutoff;
+    g_lastGain.store(slewedGain, std::memory_order_relaxed);
+    g_lastCutoff.store(slewedCutoff, std::memory_order_relaxed);
     g_processed.fetch_add(1, std::memory_order_relaxed);
     return 0;
 }
