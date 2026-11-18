@@ -41,6 +41,11 @@ struct FmodMasterEfxStatus {
     std::uint64_t perSourceRendered = 0;
     std::uint64_t perSourceSuppressed = 0;
     std::uint64_t perSourceDropped = 0;
+#if !defined(SPZR_NEWER_SUPPORT)
+    float appliedPitchRatio = 1.0f;
+    bool underwaterActive = false;
+    float underwaterSubmersion = 0.0f;
+#endif
 };
 
 // Hybrid FMOD -> OpenAL Soft EFX bridge: a verified FMOD master DSP boundary copies
@@ -65,6 +70,12 @@ public:
 
     // Publishes measured room shape (T60 decay, modal density, HF damping).
     static void publishRoomShape(float decaySeconds, float density, float gainHF) noexcept;
+#if !defined(SPZR_NEWER_SUPPORT)
+    // OG 1.26.52 "Water Drowning Effect": game-thread heartbeat update (auto-expires
+    // within 450 ms if ticks ever pause/stall, and never affects UI/menu sounds).
+    static void setUnderwaterSubmersion(bool submerged, bool immediateClear = false) noexcept;
+    static void clearUnderwater() noexcept;
+#endif
     static void stop() noexcept;
     static bool attached() noexcept;
     static FmodMasterEfxStatus status() noexcept;

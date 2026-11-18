@@ -6,8 +6,8 @@
 namespace spzr::version {
 inline constexpr std::string_view Name = "Sound Physic Zero Remastered";
 inline constexpr std::string_view Author = "SPZR contributors";
-inline constexpr std::string_view Description = "SPZR EFX beta: OpenAL Soft reverb and echo plus per-source occlusion volume and lowpass.";
-inline constexpr std::string_view Version = "0.1.9.6-spp-stage1";
+inline constexpr std::string_view Description = "SPZR EFX beta: OpenAL Soft pitch-faithful reverb and echo, per-source occlusion, Doppler, and Water Drowning Effect.";
+inline constexpr std::string_view Version = "0.1.9.7-spp-stage1";
 inline constexpr std::string_view TargetMinecraftVersion = "1.26.52";
 }
 #endif

@@ -172,6 +172,7 @@ constexpr const char* kEchoId = "spzr.echo";
 constexpr const char* kOcclusionId = "spzr.occlusion";
 constexpr const char* kOcclusionVolumeId = "spzr.occlusion_volume";
 constexpr const char* kDopplerId = "spzr.doppler";
+constexpr const char* kWaterDrowningId = "spzr.water_drowning";
 #endif
 
 void applyReverb(bool on) {
@@ -194,6 +195,12 @@ void applyDoppler(bool on) {
     sprbedrock::bedrock::FeatureState::instance().setDoppler(on);
     SPZR_LOGI("feature toggle: {} = {}", kDopplerId, on);
 }
+#if !defined(SPZR_NEWER_SUPPORT)
+void applyWaterDrowning(bool on) {
+    sprbedrock::bedrock::FeatureState::instance().setWaterDrowning(on);
+    SPZR_LOGI("feature toggle: {} = {}", kWaterDrowningId, on);
+}
+#endif
 
 void applyOcclusionConfig(std::string_view key, bool on) {
     auto& state = sprbedrock::bedrock::FeatureState::instance();
@@ -206,6 +213,7 @@ void applyOcclusionConfig(std::string_view key, bool on) {
     }
 }
 
+#if defined(SPZR_NEWER_SUPPORT)
 constexpr std::array<CardSpec, 5> kCards{{
     {kReverbId, "Reverb", "SPR room reverb feature toggle.", true, false,
      &applyReverb, nullptr},
@@ -223,6 +231,29 @@ constexpr std::array<CardSpec, 5> kCards{{
      "Physical 3D Doppler pitch shift for moving sounds and player movement.", true,
      false, &applyDoppler, nullptr},
 }};
+#else
+constexpr std::array<CardSpec, 6> kCards{{
+    {kReverbId, "Reverb", "SPR room reverb feature toggle.", true, false,
+     &applyReverb, nullptr},
+    {kEchoId, "Echo", "SPR reflected-echo feature toggle.", true, false,
+     &applyEcho, nullptr},
+    {kOcclusionId, "Occlusion",
+     "Controls obstruction attenuation and low-pass wall muffling. "
+     "Occlusion Volume is a separate effect module.",
+     true, true, &applyOcclusion, &applyOcclusionConfig},
+    {kOcclusionVolumeId, "Occlusion Volume",
+     "EFX: scales down direct loudness for 3D sounds behind walls and obstacles. "
+     "Clear-path and UI sounds stay untouched.",
+     true, false, &applyOcclusionVolume, nullptr},
+    {kDopplerId, "Doppler Effect",
+     "Physical 3D Doppler pitch shift for moving sounds and player movement.", true,
+     false, &applyDoppler, nullptr},
+    {kWaterDrowningId, "Water Drowning Effect",
+     "Muffles and lowers sound like real life when submerged underwater, with "
+     "near-zero reverb from dense water. Menus and UI sounds stay untouched.",
+     true, false, &applyWaterDrowning, nullptr},
+}};
+#endif
 
 #if defined(SPZR_NEWER_SUPPORT)
 std::string& runtimeModIdStorage() {
@@ -355,6 +386,9 @@ bool configValue(std::string_view moduleId, std::string_view key, bool fallback)
         return snap.occlusionVolume;
     }
     if ((moduleId == kDopplerId || moduleId == "spzr.doppler") && key.empty()) return snap.doppler;
+#if !defined(SPZR_NEWER_SUPPORT)
+    if (moduleId == kWaterDrowningId && key.empty()) return snap.waterDrowning;
+#endif
     if ((moduleId == kEchoId || moduleId == "spzr.echo") && key.empty()) return snap.echo;
     if ((moduleId == kReverbId || moduleId == "spzr.reverb") && key.empty()) return snap.reverb;
     return fallback;

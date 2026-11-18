@@ -13,6 +13,9 @@
 #include <vector>
 
 #include "OpenAlSoftEfx.hpp"
+#if !defined(SPZR_NEWER_SUPPORT)
+#include "ReverbPitchFollower.hpp"
+#endif
 #include "spzr/Log.hpp"
 
 namespace sprbedrock::audio {
@@ -54,6 +57,9 @@ struct SourceSlot {
     spr::AcousticResult acoustics{};
     bool hasAcoustics = false;
     bool retired = false;
+#if !defined(SPZR_NEWER_SUPPORT)
+    FourGrainPitchShifter preShifter{};
+#endif
 };
 
 BatchRing g_batch;
@@ -72,6 +78,9 @@ std::atomic<std::uint64_t> g_blockClock{0};
 std::atomic<int> g_rate{0};
 
 std::vector<short> g_pcm;
+#if !defined(SPZR_NEWER_SUPPORT)
+std::vector<float> g_preShiftBuf;
+#endif
 
 void unqueueFinished(ALuint source) noexcept {
     if (source == 0) return;
@@ -160,6 +169,9 @@ bool birth(SourceSlot& slot) noexcept {
         return false;
     }
     slot.born = true;
+#if !defined(SPZR_NEWER_SUPPORT)
+    slot.preShifter.configure(g_rate.load(std::memory_order_relaxed));
+#endif
     return true;
 }
 
@@ -276,6 +288,9 @@ bool PushSourceRenderer::start(int sampleRate) noexcept {
     g_blockClock.store(0, std::memory_order_relaxed);
     g_rate.store(sampleRate, std::memory_order_relaxed);
     g_pcm.assign(static_cast<std::size_t>(kMaxFrames) * kChannels, 0);
+#if !defined(SPZR_NEWER_SUPPORT)
+    g_preShiftBuf.assign(static_cast<std::size_t>(kMaxFrames) * kChannels, 0.0f);
+#endif
     {
         std::lock_guard<std::mutex> lock(g_mapMutex);
         g_slots.assign(kMaxSources, SourceSlot{});
@@ -369,7 +384,11 @@ void PushSourceRenderer::pump(float* out, int frames) noexcept {
 
 void PushSourceRenderer::pumpGated(float* out, int frames, bool allowInput,
                                    bool reverbEnabled, bool echoEnabled,
-                                   float reverbScale) noexcept {
+                                   float reverbScale
+#if !defined(SPZR_NEWER_SUPPORT)
+                                   , float preShiftRatio
+#endif
+                                   ) noexcept {
     if (!g_running.load(std::memory_order_acquire) || out == nullptr || frames <= 0) return;
     const ALuint reverbSlot = OpenAlSoftEfx::sharedReverbSlot();
     const ALuint echoSlot = OpenAlSoftEfx::sharedEchoSlot();
@@ -427,12 +446,28 @@ void PushSourceRenderer::pumpGated(float* out, int frames, bool allowInput,
 
         const int count = std::min(block->frames, maxFrames);
         if (count > 0) {
+#if !defined(SPZR_NEWER_SUPPORT)
+            for (int f = 0; f < count; ++f) {
+                const float v = std::clamp(
+                    block->mono[static_cast<std::size_t>(f)] * block->gain, -1.0f, 1.0f);
+                const std::size_t base = static_cast<std::size_t>(f) * kChannels;
+                g_preShiftBuf[base] = v;
+                g_preShiftBuf[base + 1u] = v;
+            }
+            slot->preShifter.processStereo(g_preShiftBuf.data(), count, preShiftRatio);
+            for (int i = 0; i < count * kChannels; ++i) {
+                const float v = std::clamp(g_preShiftBuf[static_cast<std::size_t>(i)],
+                                           -1.0f, 1.0f);
+                g_pcm[static_cast<std::size_t>(i)] = static_cast<short>(v * 32767.0f);
+            }
+#else
             for (int i = 0; i < count * kChannels; ++i) {
                 const float v = std::clamp(
                     block->mono[static_cast<std::size_t>(i / kChannels)] * block->gain,
                     -1.0f, 1.0f);
                 g_pcm[static_cast<std::size_t>(i)] = static_cast<short>(v * 32767.0f);
             }
+#endif
             ALuint queued = 0;
             alGenBuffers(1, &queued);
             if (queued != 0) {

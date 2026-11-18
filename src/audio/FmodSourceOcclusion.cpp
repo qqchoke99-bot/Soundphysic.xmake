@@ -434,6 +434,14 @@ bool resolveFmod() noexcept {
     return g_createDsp != nullptr && g_addDsp != nullptr;
 }
 
+#if defined(SPZR_NEWER_SUPPORT)
+constexpr float kGamePitchOverrideEpsilon = 0.008f;
+#else
+// OG 1.26.52: tight float32 comparison so even fine per-tick downward pitch glides
+// issued by the game (e.g. C4 -> C3 sweeps) are adopted immediately and never locked.
+constexpr float kGamePitchOverrideEpsilon = 2.5e-4f;
+#endif
+
 void restoreSlotPitchLocked(Slot& slot, bool channelStillValid) noexcept {
     slot.dspDopplerRatio.store(1.0f, std::memory_order_release);
     if (slot.pitchModified && channelStillValid && slot.channel != nullptr &&
@@ -442,7 +450,7 @@ void restoreSlotPitchLocked(Slot& slot, bool channelStillValid) noexcept {
         if (g_getPitch != nullptr) {
             float cur = 0.0f;
             if (g_getPitch(slot.channel, &cur) == 0 && std::isfinite(cur) &&
-                std::abs(cur - slot.lastAppliedPitch) > 0.008f) {
+                std::abs(cur - slot.lastAppliedPitch) > kGamePitchOverrideEpsilon) {
                 gameOverrode = true;
                 slot.basePitch = cur;
             }
@@ -495,9 +503,9 @@ void applySlotDopplerLocked(Slot& slot, float ratio) noexcept {
                 slot.basePitch = cur;
                 slot.lastAppliedPitch = cur;
                 slot.basePitchCaptured = true;
-            } else if (std::abs(cur - slot.lastAppliedPitch) > 0.008f) {
-                // Game dynamically adjusted this channel's pitch (e.g. accelerating
-                // minecart or elytra wind); adopt the new game pitch as our baseline.
+            } else if (std::abs(cur - slot.lastAppliedPitch) > kGamePitchOverrideEpsilon) {
+                // Game dynamically adjusted this channel's pitch (e.g. downward C4->C3
+                // sweep, minecart, or elytra wind); adopt immediately as new baseline.
                 slot.basePitch = cur;
             }
         }

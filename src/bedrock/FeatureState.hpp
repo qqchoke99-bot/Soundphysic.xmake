@@ -15,6 +15,9 @@ struct FeatureSnapshot {
     bool soundOcclusion = true;
     bool occlusionVolume = true; // independent EFX module; fixed remaining-gain preset
     bool occlusionLowpass = true;
+#if !defined(SPZR_NEWER_SUPPORT)
+    bool waterDrowning = true;   // OG 1.26.52: real-life underwater muffling & dense-water reverb kill
+#endif
 
     constexpr spr::OcclusionModeFlags occlusionModes() const noexcept {
         return {occlusion, soundOcclusion, occlusionLowpass, occlusionVolume};
@@ -35,6 +38,9 @@ public:
     void setSoundOcclusion(bool value) noexcept;
     void setOcclusionVolume(bool value) noexcept;
     void setOcclusionLowpass(bool value) noexcept;
+#if !defined(SPZR_NEWER_SUPPORT)
+    void setWaterDrowning(bool value) noexcept;
+#endif
 
 private:
     std::atomic<bool> reverb_{true};
@@ -44,6 +50,9 @@ private:
     std::atomic<bool> soundOcclusion_{true};
     std::atomic<bool> occlusionVolume_{true};
     std::atomic<bool> occlusionLowpass_{true};
+#if !defined(SPZR_NEWER_SUPPORT)
+    std::atomic<bool> waterDrowning_{true};
+#endif
 };
 
 bool registerFeatureModules() noexcept;

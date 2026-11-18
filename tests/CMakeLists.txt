@@ -103,7 +103,8 @@ foreach(al_test fmod_openal_efx_bridge_test fmod_source_occlusion_test
                 acoustic_balance_and_forest_test
                 occlusion_and_doppler_test
                 reverb_30s_and_echo_tail_test
-                streaming_disc_toggle_test)
+                streaming_disc_toggle_test
+                pitch_follow_and_water_test)
     add_executable(${al_test} ${al_test}.cpp
         ../src/audio/FmodMasterEfxBridge.cpp
         ../src/audio/FmodSourceOcclusion.cpp
@@ -150,3 +151,6 @@ foreach(al_test fmod_openal_efx_bridge_test fmod_source_occlusion_test
 endforeach()
 
 target_sources(android14_safety_test PRIVATE ../src/bedrock/BedrockBlockWorld.cpp)
+target_sources(pitch_follow_and_water_test PRIVATE
+    ../src/bedrock/BedrockBlockWorld.cpp
+    ../src/launcher/LauncherMenu.cpp)

@@ -11,8 +11,13 @@ namespace sprbedrock::bedrock {
 bool registerFeatureModules() noexcept {
     const bool ok = spzr::launcher::registerLauncherMenu();
     if (ok) {
+#if defined(SPZR_NEWER_SUPPORT)
         SPZR_LOGI("feature module registration: reverb, echo, occlusion (+lowpass), "
                   "occlusion_volume, doppler");
+#else
+        SPZR_LOGI("feature module registration: reverb, echo, occlusion (+lowpass), "
+                  "occlusion_volume, doppler, water_drowning");
+#endif
     } else {
         static bool g_warnedUnavailable = false;
         if (!g_warnedUnavailable) {
