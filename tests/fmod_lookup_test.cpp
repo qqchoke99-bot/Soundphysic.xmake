@@ -103,13 +103,30 @@ void testElfDynamicResolution() {
     CHECK(resolveElfDynamicSymbol(0, nullptr, 0, "malloc") == nullptr);
     CHECK(resolveElfDynamicSymbol(libc.base, libc.phdrs, 0, "malloc") == nullptr);
 
-    // An `STT_GNU_IFUNC` export (glibc `cos`) is deliberately refused: its `st_value`
-    // is a resolver routine, not the callable symbol, so returning it would hand FMOD
-    // a corrupt function pointer. A null result here keeps the bridge fail-closed.
+    // `STT_GNU_IFUNC` exports are deliberately refused: their `st_value` is a resolver
+    // routine, not the callable symbol, so returning it would hand FMOD a corrupt
+    // function pointer. Whether a given libc ships `cos` as an IFUNC or a plain
+    // `STT_FUNC` depends on the distro/CPU, so the invariant asserted here is the one
+    // that actually matters: the result is either null or the genuine callable.
     const Found libm = findLoadedModule("libm.so.6");
     if (libm.ok) {
-        void* ifunc = resolveElfDynamicSymbol(libm.base, libm.phdrs, libm.phnum, "cos");
-        CHECK(ifunc == nullptr);
+        void* resolved = resolveElfDynamicSymbol(libm.base, libm.phdrs, libm.phnum, "cos");
+        void* expected = dlsym(RTLD_DEFAULT, "cos");
+        if (resolved != nullptr) {
+            CHECK(reinterpret_cast<std::uintptr_t>(resolved) ==
+                  reinterpret_cast<std::uintptr_t>(expected));
+            // And it must live inside libm's executable segment.
+            bool insideExec = false;
+            for (int i = 0; i < libm.phnum; ++i) {
+                const ElfW(Phdr)& ph = libm.phdrs[i];
+                if (ph.p_type != PT_LOAD || (ph.p_flags & PF_X) == 0) continue;
+                const std::uintptr_t lo = libm.base + static_cast<std::uintptr_t>(ph.p_vaddr);
+                const std::uintptr_t hi = lo + static_cast<std::uintptr_t>(ph.p_filesz);
+                const auto addr = reinterpret_cast<std::uintptr_t>(resolved);
+                if (addr >= lo && addr + 4u <= hi) insideExec = true;
+            }
+            CHECK(insideExec);
+        }
     }
 }
 
