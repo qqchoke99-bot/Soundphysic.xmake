@@ -215,7 +215,7 @@ Result playSoundDetour(void* system, void* sound, void* group, bool paused,
             const auto chBits = reinterpret_cast<std::uintptr_t>(channel);
             g_lastChannel.store(chBits, std::memory_order_relaxed);
             recordPendingChannel(chBits);
-            FmodChannelTap::attach(system, channel, nullptr);
+            FmodChannelTap::attachFresh(system, channel);
             // Attach source occlusion/Doppler DSP immediately while the new 3D channel
             // is still paused so sample zero flows through it and short one-shot sounds
             // never finish before the next game tick.
@@ -282,7 +282,11 @@ Result set3DListenerDetour(void* system, int listener,
     }
     const Result result = original(system, listener, position, velocity, forward, up);
     if (!g_installed.load(std::memory_order_acquire)) return result;
-    if (result == 0 && position && listener == 0) {
+    if (result == 0 && position && listener == 0 &&
+        std::isfinite(position->x) && std::isfinite(position->y) &&
+        std::isfinite(position->z) &&
+        std::abs(position->x) < 3.0e7f && std::abs(position->y) < 3.0e7f &&
+        std::abs(position->z) < 3.0e7f) {
         g_listenerX.store(position->x, std::memory_order_relaxed);
         g_listenerY.store(position->y, std::memory_order_relaxed);
         g_listenerZ.store(position->z, std::memory_order_relaxed);
@@ -291,6 +295,10 @@ Result set3DListenerDetour(void* system, int listener,
             g_listenerVx.store(velocity->x, std::memory_order_relaxed);
             g_listenerVy.store(velocity->y, std::memory_order_relaxed);
             g_listenerVz.store(velocity->z, std::memory_order_relaxed);
+        } else {
+            g_listenerVx.store(0.0f, std::memory_order_relaxed);
+            g_listenerVy.store(0.0f, std::memory_order_relaxed);
+            g_listenerVz.store(0.0f, std::memory_order_relaxed);
         }
         g_listenerUpdates.fetch_add(1, std::memory_order_relaxed);
     }

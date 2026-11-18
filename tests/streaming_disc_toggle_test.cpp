@@ -607,8 +607,8 @@ int main() {
     expect(spzr::version::Name == "SPZR Newer Support",
            "Newer Support name is SPZR Newer Support");
 #else
-    expect(spzr::version::Version == "0.1.9.7-spp-stage1",
-           "version string is 0.1.9.7-spp-stage1");
+    expect(spzr::version::Version == "0.1.9.8-spp-stage1",
+           "version string is 0.1.9.8-spp-stage1");
 #endif
 
     void* lib = dlopen("libfmod.so", RTLD_NOW | RTLD_GLOBAL);

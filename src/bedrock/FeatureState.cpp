@@ -21,12 +21,7 @@ FeatureSnapshot FeatureState::get() const noexcept {
             doppler_.load(std::memory_order_relaxed),
             soundOcclusion_.load(std::memory_order_relaxed),
             occlusionVolume_.load(std::memory_order_relaxed),
-            occlusionLowpass_.load(std::memory_order_relaxed)
-#if !defined(SPZR_NEWER_SUPPORT)
-            ,
-            waterDrowning_.load(std::memory_order_relaxed)
-#endif
-    };
+            occlusionLowpass_.load(std::memory_order_relaxed)};
 }
 
 spr::SoundPhysicsConfig FeatureState::applyTo(spr::SoundPhysicsConfig config) const noexcept {
@@ -46,8 +41,5 @@ void FeatureState::setOcclusionVolume(bool v) noexcept {
     occlusionVolume_.store(v, std::memory_order_relaxed);
 }
 void FeatureState::setOcclusionLowpass(bool v) noexcept { occlusionLowpass_.store(v, std::memory_order_relaxed); }
-#if !defined(SPZR_NEWER_SUPPORT)
-void FeatureState::setWaterDrowning(bool v) noexcept { waterDrowning_.store(v, std::memory_order_relaxed); }
-#endif
 
 } // namespace sprbedrock::bedrock

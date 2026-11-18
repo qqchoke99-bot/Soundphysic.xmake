@@ -56,11 +56,7 @@ public:
     // Worker thread. Queues eligible source blocks into the shared EFX slots.
     static void pump(float* out, int frames) noexcept;
     static void pumpGated(float* out, int frames, bool allowInput, bool reverbEnabled,
-                          bool echoEnabled, float reverbScale = 1.0f
-#if !defined(SPZR_NEWER_SUPPORT)
-                          , float preShiftRatio = 1.0f
-#endif
-                          ) noexcept;
+                          bool echoEnabled, float reverbScale = 1.0f) noexcept;
 
     struct Status {
         std::uint64_t blocksSubmitted = 0;

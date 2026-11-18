@@ -20,10 +20,6 @@
 #include <AL/efx.h>
 #include "audio/OpenAlSoftEfx.hpp"
 #include "audio/PushSourceRenderer.hpp"
-#if !defined(SPZR_NEWER_SUPPORT)
-#include "audio/ReverbPitchFollower.hpp"
-#include "audio/UnderwaterDrowningDsp.hpp"
-#endif
 #include "spr/EnvironmentProbe.hpp"
 #include "spr/SoundPhysicsConfig.hpp"
 #include "spzr/AcousticPermission.hpp"
@@ -82,6 +78,21 @@ public:
         const std::size_t r = read_.load(std::memory_order_relaxed);
         if (r == write_.load(std::memory_order_acquire)) return nullptr;
         return &blocks_[r % kQueueSlots];
+    }
+    // Consumer-only snapshot for zero-copy newest-block selection without releasing
+    // the chosen slot before mixing its samples.
+    std::size_t availableToConsume(std::size_t& outReadIndex) const noexcept {
+        const std::size_t r = read_.load(std::memory_order_relaxed);
+        const std::size_t w = write_.load(std::memory_order_acquire);
+        outReadIndex = r;
+        return w - r;
+    }
+    const Block& peekAt(std::size_t absoluteIndex) const noexcept {
+        return blocks_[absoluteIndex % kQueueSlots];
+    }
+    void releaseCount(std::size_t count) noexcept {
+        if (count == 0) return;
+        read_.store(read_.load(std::memory_order_relaxed) + count, std::memory_order_release);
     }
     void release() noexcept {
         read_.store(read_.load(std::memory_order_relaxed) + 1, std::memory_order_release);
@@ -164,20 +175,10 @@ std::atomic<std::uint64_t> g_callbackSequence{0};
 std::atomic<std::uint64_t> g_dryBlocks{0};
 std::atomic<int> g_sampleRate{0};
 std::atomic<int> g_auxSends{0};
-#if !defined(SPZR_NEWER_SUPPORT)
-std::atomic<float> g_appliedPitchRatio{1.0f};
-std::atomic<bool> g_underwaterTarget{false};
-std::atomic<bool> g_underwaterFastClear{false};
-std::atomic<std::uint64_t> g_underwaterHeartbeatNs{0};
-std::atomic<float> g_underwaterSubmersion{0.0f};
-std::atomic<bool> g_underwaterResetReq{false};
-// Owned exclusively by FMOD's serialized master DSP readCallback (zero locks/allocs).
-UnderwaterDrowningDsp g_underwaterDsp{};
-#endif
 
-void* g_system = nullptr;
+std::atomic<void*> g_system{nullptr};
 void* g_group = nullptr;
-void* g_dsp = nullptr;
+std::atomic<void*> g_dsp{nullptr};
 CreateDspFn g_createDsp = nullptr;
 AddDspFn g_addDsp = nullptr;
 RemoveDspFn g_removeDsp = nullptr;
@@ -345,9 +346,11 @@ void workerLoop() noexcept {
     if (!wired || wiring.reverbSendIndex < 0)
         SPZR_LOGW("EFX bridge: loopback source is not connected to the reverb slot");
 
+    constexpr std::size_t kMaxLoopbackQueuedBuffers = 12;
     const bool useFloat32 = (alIsExtensionPresent("AL_EXT_float32") == AL_TRUE);
-    std::vector<ALuint> queued;
-    queued.reserve(8);
+    std::vector<ALuint> freeBuffers;
+    freeBuffers.reserve(kMaxLoopbackQueuedBuffers);
+    std::size_t liveQueued = 0;
     std::vector<float> rendered(static_cast<std::size_t>(kMaxBlockFrames) * kChannels, 0.0f);
     std::vector<float> floatInput(static_cast<std::size_t>(kMaxBlockFrames) * kChannels, 0.0f);
     std::vector<short> pcm(static_cast<std::size_t>(kMaxBlockFrames) * kChannels, 0);
@@ -364,10 +367,6 @@ void workerLoop() noexcept {
     float deferredDecay = 0.0f;
     float deferredDensity = 0.0f;
     float deferredGainHF = 1.0f;
-#if !defined(SPZR_NEWER_SUPPORT)
-    ReverbPitchFollower pitchFollower{};
-    pitchFollower.configure(efx.outputRate());
-#endif
 
     while (g_workerRun.load(std::memory_order_acquire)) {
         Block* in = g_inRing.consumerSlot();
@@ -420,17 +419,9 @@ void workerLoop() noexcept {
             baseWet > 1.0e-5f ? std::clamp(0.38f + 0.50f * baseWet, 0.0f, 0.88f) : 0.0f;
 
         const bool reverbAllowed =
-            !uiGated && valid && reverbOn && baseWet > 1.0e-5f && reverbEnergy > 1.0e-5f
-#if !defined(SPZR_NEWER_SUPPORT)
-            && g_underwaterSubmersion.load(std::memory_order_relaxed) < 0.85f
-#endif
-            ;
+            !uiGated && valid && reverbOn && baseWet > 1.0e-5f && reverbEnergy > 1.0e-5f;
         const bool echoAllowed =
-            !uiGated && valid && echoOn && acoustics.echoSendGain > 1.0e-5f
-#if !defined(SPZR_NEWER_SUPPORT)
-            && g_underwaterSubmersion.load(std::memory_order_relaxed) < 0.35f
-#endif
-            ;
+            !uiGated && valid && echoOn && acoustics.echoSendGain > 1.0e-5f;
         const bool allowed = reverbAllowed || echoAllowed;
 
         const float dt = rate > 0 ? static_cast<float>(frames) / static_cast<float>(rate) : 0.01f;
@@ -453,15 +444,25 @@ void workerLoop() noexcept {
         g_tailActive.store(permission.tailActive, std::memory_order_relaxed);
         g_outputPermission.store(outputPerm, std::memory_order_relaxed);
 
-        // Unqueue finished streaming buffers every block to keep memory bounded.
+        // Unqueue and recycle finished streaming buffers every block (zero per-block
+        // OpenAL buffer-table allocation churn and strictly bounded memory).
         ALint doneCount = 0;
         alGetSourcei(source, AL_BUFFERS_PROCESSED, &doneCount);
-        while (doneCount-- > 0 && !queued.empty()) {
+        while (doneCount-- > 0) {
             ALuint finished = 0;
             alSourceUnqueueBuffers(source, 1, &finished);
-            if (finished != 0) alDeleteBuffers(1, &finished);
-            queued.erase(queued.begin());
+            if (liveQueued > 0) --liveQueued;
+            if (finished != 0) {
+                if (freeBuffers.size() < kMaxLoopbackQueuedBuffers) {
+                    freeBuffers.push_back(finished);
+                } else {
+                    alDeleteBuffers(1, &finished);
+                }
+            }
         }
+        ALint hwQueued = 0;
+        alGetSourcei(source, AL_BUFFERS_QUEUED, &hwQueued);
+        if (hwQueued >= 0) liveQueued = static_cast<std::size_t>(hwQueued);
 
         // Capture any newly published room shape; commit to OpenAL slots only while
         // reverb input is actively permitted so decaying tails (including when opening
@@ -491,24 +492,26 @@ void workerLoop() noexcept {
             // with gentle input headroom so stacked loud transient sounds never clip
             // on entry to the EAX reverb FDN or Echo delay line.
             const std::size_t sampleCount = static_cast<std::size_t>(frames) * kChannels;
-            for (std::size_t i = 0; i < sampleCount; ++i) {
-                floatInput[i] = softLimit(in->samples[i], 0.80f, 0.97f);
-            }
-#if !defined(SPZR_NEWER_SUPPORT)
-            // OG 1.26.52: track downward dry pitch movement (e.g. C4 -> C3) and apply
-            // reciprocal pre-shift so new lower notes align with the shifted wet tail.
-            pitchFollower.prepareWetInput(floatInput.data(), frames, true);
-#endif
             ALuint queueBuffer = 0;
-            alGenBuffers(1, &queueBuffer);
+            if (liveQueued < kMaxLoopbackQueuedBuffers) {
+                if (!freeBuffers.empty()) {
+                    queueBuffer = freeBuffers.back();
+                    freeBuffers.pop_back();
+                } else {
+                    alGenBuffers(1, &queueBuffer);
+                }
+            }
             if (queueBuffer != 0) {
                 if (useFloat32) {
+                    for (std::size_t i = 0; i < sampleCount; ++i) {
+                        floatInput[i] = softLimit(in->samples[i], 0.80f, 0.97f);
+                    }
                     alBufferData(queueBuffer, AL_FORMAT_STEREO_FLOAT32, floatInput.data(),
                                  static_cast<ALsizei>(sampleCount * sizeof(float)),
                                  efx.outputRate());
                 } else {
                     for (std::size_t i = 0; i < sampleCount; ++i) {
-                        const float v = softLimit(floatInput[i], 0.80f, 0.97f);
+                        const float v = softLimit(in->samples[i], 0.80f, 0.97f);
                         pcm[i] = static_cast<short>(v * 32767.0f);
                     }
                     alBufferData(queueBuffer, AL_FORMAT_STEREO16, pcm.data(),
@@ -525,7 +528,7 @@ void workerLoop() noexcept {
                     }
                     alDeleteBuffers(1, &queueBuffer);
                 } else {
-                    queued.push_back(queueBuffer);
+                    ++liveQueued;
                 }
             }
             ALint state = 0;
@@ -565,10 +568,6 @@ void workerLoop() noexcept {
             g_lastReverbSend.store(maxSend, std::memory_order_relaxed);
             g_lastEchoSend.store(smoothedEchoSend, std::memory_order_relaxed);
         } else {
-#if !defined(SPZR_NEWER_SUPPORT)
-            // Hold the ending OG pitch ratio across the entire continuing tail decay.
-            pitchFollower.prepareWetInput(nullptr, frames, false);
-#endif
             // Permission withheld: mute all incoming sends immediately while leaving
             // EFX effect slots untouched so already-generated tails decay naturally
             // through the bounded 3 s window and 200 ms fade to zero.
@@ -586,16 +585,9 @@ void workerLoop() noexcept {
         // Pump per-source channels BEFORE rendering so permitted channel sends feed
         // this block's EFX render and gated channels are drained silently.
         if (PushSourceRenderer::running()) {
-#if !defined(SPZR_NEWER_SUPPORT)
-            PushSourceRenderer::pumpGated(rendered.data(), frames, allowed,
-                                          reverbAllowed, echoAllowed,
-                                          reverbAllowed ? baseWet : 0.0f,
-                                          pitchFollower.preShiftRatio());
-#else
             PushSourceRenderer::pumpGated(rendered.data(), frames, allowed,
                                           reverbAllowed, echoAllowed,
                                           reverbAllowed ? baseWet : 0.0f);
-#endif
         }
 
         // Advance the loopback mixer every block so accumulated tails drain cleanly,
@@ -603,21 +595,6 @@ void workerLoop() noexcept {
         const std::size_t count = static_cast<std::size_t>(frames) * kChannels;
         std::fill_n(rendered.begin(), count, 0.0f);
         renderSamples(efx.device(), rendered.data(), frames);
-
-#if !defined(SPZR_NEWER_SUPPORT)
-        {
-            double rawWetSq = 0.0;
-            for (std::size_t i = 0; i < count; ++i) {
-                const float w = std::isfinite(rendered[i]) ? rendered[i] : 0.0f;
-                rawWetSq += static_cast<double>(w) * w;
-            }
-            const float rawWetRms = count > 0
-                ? static_cast<float>(std::sqrt(rawWetSq / static_cast<double>(count)))
-                : 0.0f;
-            pitchFollower.processWetOutput(rendered.data(), frames, rawWetRms);
-            g_appliedPitchRatio.store(pitchFollower.appliedRatio(), std::memory_order_relaxed);
-        }
-#endif
 
         // Smooth distortion-free RMS level guard for sustained loud audio in large
         // caves: transparent (gain = 1.0) on normal footsteps and decaying tails, while
@@ -643,7 +620,9 @@ void workerLoop() noexcept {
         const float wetTau = blockWetRms > wetRmsEnv ? 0.025f : 0.20f;
         dryRmsEnv += (blockDryRms - dryRmsEnv) * std::clamp(1.0f - std::exp(-dt / dryTau), 0.0f, 1.0f);
         wetRmsEnv += (blockWetRms - wetRmsEnv) * std::clamp(1.0f - std::exp(-dt / wetTau), 0.0f, 1.0f);
-        // Monotonic steady-state loud-mix guard with elevated free-tail headroom:
+        if (!std::isfinite(dryRmsEnv)) dryRmsEnv = 0.0f;
+        if (!std::isfinite(wetRmsEnv)) wetRmsEnv = 0.0f;
+        if (!std::isfinite(autoLevelGain)) autoLevelGain = 1.0f;
         //   * Free-decaying reverb tails and discrete echo repeats up to 0.060 RMS
         //     (-24.4 dBFS) pass at exact unity gain (1.0) with zero compression, zero
         //     upward swell on note-off, and zero pumping all the way across 30 s decays.
@@ -732,7 +711,10 @@ void workerLoop() noexcept {
         alSourceUnqueueBuffers(source, 1, &buf);
         if (buf != 0) alDeleteBuffers(1, &buf);
     }
-    queued.clear();
+    if (!freeBuffers.empty()) {
+        alDeleteBuffers(static_cast<ALsizei>(freeBuffers.size()), freeBuffers.data());
+        freeBuffers.clear();
+    }
     alDeleteFilters(1, &muteDirect);
     alDeleteSources(1, &source);
     efx.restoreCurrent(previous);
@@ -758,39 +740,6 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
     const std::size_t samples = nframes * nchannels;
     if (out != in) std::memmove(out, in, samples * sizeof(float));
 
-    const std::uint64_t nowNs = FmodSourceTap::nowMonotonicNs();
-    std::uint64_t unusedDeltaNs = 0;
-    const bool uiSilentInput = isMenuInputGated(nowNs, unusedDeltaNs);
-
-#if !defined(SPZR_NEWER_SUPPORT)
-    // OG 1.26.52 "Water Drowning Effect": applies smooth low-pass muffling and reduced
-    // loudness to world audio regardless of channel layout or Reverb/Echo toggle state,
-    // while strictly bypassing all menu/UI audio and self-clearing if the game-thread
-    // heartbeat expires (> 450 ms).
-    float underwaterWetScale = 1.0f;
-    if (frames > 0) {
-        if (g_underwaterResetReq.exchange(false, std::memory_order_acq_rel)) {
-            g_underwaterDsp.reset();
-            g_underwaterSubmersion.store(0.0f, std::memory_order_relaxed);
-        } else {
-            const bool rawSub = g_underwaterTarget.load(std::memory_order_relaxed);
-            const std::uint64_t hb = g_underwaterHeartbeatNs.load(std::memory_order_relaxed);
-            const bool authSub = UnderwaterDrowningDsp::isSubmersionAuthorized(
-                rawSub, uiSilentInput, hb, nowNs);
-            const bool fastClear =
-                uiSilentInput || g_underwaterFastClear.load(std::memory_order_relaxed);
-            const int sr = g_sampleRate.load(std::memory_order_relaxed);
-            const float depth =
-                g_underwaterDsp.processDry(out, frames, channels, sr, authSub, fastClear);
-            if (!authSub && depth <= 1.0e-5f) {
-                g_underwaterFastClear.store(false, std::memory_order_relaxed);
-            }
-            g_underwaterSubmersion.store(depth, std::memory_order_relaxed);
-            underwaterWetScale = UnderwaterDrowningDsp::wetDensityScale(depth);
-        }
-    }
-#endif
-
     if (channels != kChannels || frames == 0 || frames > kMaxBlockFrames ||
         g_dryOnly.load(std::memory_order_acquire)) return 0;
 
@@ -798,6 +747,8 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
     // instead so menu clicks/sliders/music stay 100% dry), while continuing to advance
     // and sum the already-ringing OpenAL wet return so any pre-menu world reverb fades
     // out naturally instead of cutting off abruptly.
+    std::uint64_t unusedDeltaNs = 0;
+    const bool uiSilentInput = isMenuInputGated(FmodSourceTap::nowMonotonicNs(), unusedDeltaNs);
     if (uiSilentInput) {
         g_uiCallbackBypassBlocks.fetch_add(1, std::memory_order_relaxed);
     }
@@ -817,60 +768,48 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
     if (uiSilentInput) {
         std::fill_n(slot->samples.begin(), sampleCount, 0.0f);
     } else {
-#if !defined(SPZR_NEWER_SUPPORT)
-        if (underwaterWetScale <= 1.0e-4f) {
-            // Fully submerged: zero wet input (dense water eliminates room reverb/echo).
-            std::fill_n(slot->samples.begin(), sampleCount, 0.0f);
-        } else if (underwaterWetScale < 0.999f) {
-            for (std::size_t i = 0; i < sampleCount; ++i) {
-                const float s = out[i];
-                slot->samples[i] = std::isfinite(s) ? (s * underwaterWetScale) : 0.0f;
-            }
-        } else {
-            // Important: copy raw `in` when on dry land so dry EFX behavior is bit-exact.
-            std::copy_n(in, sampleCount, slot->samples.begin());
-        }
-#else
         std::copy_n(in, sampleCount, slot->samples.begin());
-#endif
     }
     g_inRing.publish();
 
     // Drain ready wet outputs and select the newest bounded block matching frameCount.
-    // Because `out` already holds untouched dry `in`, adding at most one pure-wet block
-    // never duplicates, delays, or drops dry game audio; during UI/menu open, only the
-    // pre-existing world reverb tail rings out naturally to exact zero.
-    const Block* selected = nullptr;
-    Block* done = g_outRing.consumerSlot();
-    while (done != nullptr) {
-        const bool notFuture = done->sequence <= callbackSequence;
+    // Keep the chosen output slot held (unreleased) until its samples finish mixing so
+    // the worker thread can never overwrite it mid-block on multi-core devices.
+    std::size_t readBase = 0;
+    const std::size_t readyCount =
+        std::min(g_outRing.availableToConsume(readBase), static_cast<std::size_t>(kQueueSlots));
+    bool haveSelected = false;
+    std::size_t selectedOffset = 0;
+    for (std::size_t idx = 0; idx < readyCount; ++idx) {
+        const Block& cand = g_outRing.peekAt(readBase + idx);
+        const bool notFuture = cand.sequence <= callbackSequence;
         const bool bounded = notFuture &&
-            callbackSequence - done->sequence < static_cast<std::uint64_t>(kQueueSlots);
-        if (bounded && done->frames == frameCount) {
-            selected = done;
+            callbackSequence - cand.sequence < static_cast<std::uint64_t>(kQueueSlots);
+        if (bounded && cand.frames == frameCount) {
+            selectedOffset = idx;
+            haveSelected = true;
         }
-        g_outRing.release();
-        done = g_outRing.consumerSlot();
     }
-    if (selected != nullptr) {
-#if !defined(SPZR_NEWER_SUPPORT)
-        if (underwaterWetScale > 1.0e-5f) {
-            for (std::size_t i = 0; i < sampleCount; ++i) {
-                const float wetSample = selected->samples[i] * underwaterWetScale;
-                if (wetSample != 0.0f && std::isfinite(wetSample)) {
-                    out[i] = softLimit(out[i] + wetSample, 0.88f, 0.99f);
-                }
-            }
-        }
-#else
+    if (haveSelected) {
+        // Release superseded older blocks first, hold selectedOffset while reading,
+        // then release selectedOffset (and any discarded trailing blocks) after mixing.
+        g_outRing.releaseCount(selectedOffset);
+        const Block& selected = g_outRing.peekAt(readBase + selectedOffset);
         for (std::size_t i = 0; i < sampleCount; ++i) {
-            const float wetSample = selected->samples[i];
+            const float drySample = std::isfinite(out[i]) ? out[i] : 0.0f;
+            const float wetSample = selected.samples[i];
             if (wetSample != 0.0f && std::isfinite(wetSample)) {
-                out[i] = softLimit(out[i] + wetSample, 0.88f, 0.99f);
+                out[i] = softLimit(drySample + wetSample, 0.88f, 0.99f);
+            } else if (!std::isfinite(out[i])) {
+                out[i] = 0.0f;
             }
         }
-#endif
+        g_outRing.releaseCount(readyCount - selectedOffset);
     } else {
+        g_outRing.releaseCount(readyCount);
+        for (std::size_t i = 0; i < sampleCount; ++i) {
+            if (!std::isfinite(out[i])) out[i] = 0.0f;
+        }
         g_dryBlocks.fetch_add(1, std::memory_order_relaxed);
     }
     (void)state;
@@ -923,15 +862,20 @@ bool attachDsp(void* system, void* group) noexcept {
                   static_cast<int>(created), static_cast<int>(added));
         return false;
     }
-    g_dsp = dsp;
     g_group = group;
+    g_dsp.store(dsp, std::memory_order_release);
     return true;
 }
 
 } // namespace
 
 void FmodMasterEfxBridge::observeSystem(void* fmodSystem) noexcept {
-    if (fmodSystem != nullptr) g_system = fmodSystem;
+    if (fmodSystem != nullptr) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_dsp.load(std::memory_order_relaxed) == nullptr) {
+            g_system.store(fmodSystem, std::memory_order_release);
+        }
+    }
 }
 
 void FmodMasterEfxBridge::tick(void* fmodSystem, bool reverb, bool echo,
@@ -944,10 +888,20 @@ void FmodMasterEfxBridge::tick(void* fmodSystem, bool reverb, bool echo,
                 std::memory_order_relaxed);
 
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_dsp != nullptr) return;
+    void* const curSystem = g_system.load(std::memory_order_relaxed);
+    void* const curDsp = g_dsp.load(std::memory_order_relaxed);
+    if (curDsp != nullptr) {
+        if (curSystem == fmodSystem) return;
+        // FMOD recreated its System instance (e.g. Android audio backend restart):
+        // drop stale handle pointers without calling into the destroyed old System
+        // and re-attach cleanly on the new System.
+        g_dryOnly.store(true, std::memory_order_release);
+        g_dsp.store(nullptr, std::memory_order_release);
+        g_group = nullptr;
+    }
 
-    if (g_system != fmodSystem || g_createDsp == nullptr) {
-        g_system = fmodSystem;
+    if (curSystem != fmodSystem || g_createDsp == nullptr) {
+        g_system.store(fmodSystem, std::memory_order_release);
         if (!resolveFmod()) return;
     }
 
@@ -963,6 +917,15 @@ void FmodMasterEfxBridge::tick(void* fmodSystem, bool reverb, bool echo,
                           group != nullptr;
     dlclose(library);
     if (!formatOk || !masterOk || rate < 8000 || rate > 192000) return;
+
+    if (g_workerRun.load(std::memory_order_acquire) &&
+        g_sampleRate.load(std::memory_order_acquire) != rate) {
+        // Audio device sample rate changed across System re-init: restart loopback at
+        // the new native rate so reverb and echo stay sample-rate-matched.
+        g_workerRun.store(false, std::memory_order_release);
+        if (g_worker.joinable()) g_worker.join();
+        g_workerReady.store(false, std::memory_order_release);
+    }
 
     if (!g_workerRun.load(std::memory_order_acquire)) {
         if (g_worker.joinable()) g_worker.join();
@@ -1036,30 +999,26 @@ void FmodMasterEfxBridge::publishRoomShape(float decaySeconds, float density,
 
 void FmodMasterEfxBridge::stop() noexcept {
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_dsp != nullptr && g_system != nullptr) {
-        if (g_lockDsp != nullptr) g_lockDsp(g_system);
-        if (g_removeDsp != nullptr && g_group != nullptr) g_removeDsp(g_group, g_dsp);
-        if (g_releaseDsp != nullptr) g_releaseDsp(g_dsp);
-        if (g_unlockDsp != nullptr) g_unlockDsp(g_system);
-        g_dsp = nullptr;
+    g_dryOnly.store(true, std::memory_order_release);
+    void* const dsp = g_dsp.load(std::memory_order_relaxed);
+    void* const sys = g_system.load(std::memory_order_relaxed);
+    if (dsp != nullptr && sys != nullptr) {
+        if (g_lockDsp != nullptr) g_lockDsp(sys);
+        g_dsp.store(nullptr, std::memory_order_release);
+        if (g_removeDsp != nullptr && g_group != nullptr) g_removeDsp(g_group, dsp);
+        if (g_releaseDsp != nullptr) g_releaseDsp(dsp);
+        g_group = nullptr;
+        if (g_unlockDsp != nullptr) g_unlockDsp(sys);
+    } else {
+        g_dsp.store(nullptr, std::memory_order_release);
         g_group = nullptr;
     }
-    g_dryOnly.store(true, std::memory_order_release);
     g_workerRun.store(false, std::memory_order_release);
     if (g_worker.joinable()) g_worker.join();
     g_workerReady.store(false, std::memory_order_release);
     g_inRing.reset();
     g_outRing.reset();
     clearAcoustics();
-#if !defined(SPZR_NEWER_SUPPORT)
-    g_underwaterTarget.store(false, std::memory_order_relaxed);
-    g_underwaterFastClear.store(false, std::memory_order_relaxed);
-    g_underwaterHeartbeatNs.store(0, std::memory_order_relaxed);
-    g_underwaterSubmersion.store(0.0f, std::memory_order_relaxed);
-    g_underwaterResetReq.store(true, std::memory_order_release);
-    g_underwaterDsp.reset();
-    g_appliedPitchRatio.store(1.0f, std::memory_order_relaxed);
-#endif
     g_inputPermitted.store(false, std::memory_order_relaxed);
     g_tailActive.store(false, std::memory_order_relaxed);
     g_outputPermission.store(0.0f, std::memory_order_relaxed);
@@ -1083,36 +1042,14 @@ void FmodMasterEfxBridge::stop() noexcept {
     g_wiredReverb.store(false, std::memory_order_relaxed);
 }
 
-#if !defined(SPZR_NEWER_SUPPORT)
-void FmodMasterEfxBridge::setUnderwaterSubmersion(bool submerged,
-                                                  bool immediateClear) noexcept {
-    if (submerged) {
-        const std::uint64_t nowNs = FmodSourceTap::nowMonotonicNs();
-        g_underwaterHeartbeatNs.store(nowNs, std::memory_order_relaxed);
-        g_underwaterFastClear.store(false, std::memory_order_relaxed);
-        g_underwaterTarget.store(true, std::memory_order_release);
-    } else {
-        g_underwaterTarget.store(false, std::memory_order_release);
-        g_underwaterHeartbeatNs.store(0, std::memory_order_relaxed);
-        if (immediateClear) {
-            g_underwaterFastClear.store(true, std::memory_order_relaxed);
-        }
-    }
-}
-
-void FmodMasterEfxBridge::clearUnderwater() noexcept {
-    setUnderwaterSubmersion(false, true);
-}
-#endif
-
 bool FmodMasterEfxBridge::attached() noexcept {
-    return g_dsp != nullptr;
+    return g_dsp.load(std::memory_order_acquire) != nullptr;
 }
 
 FmodMasterEfxStatus FmodMasterEfxBridge::status() noexcept {
     FmodMasterEfxStatus out;
     out.workerReady = g_workerReady.load(std::memory_order_acquire);
-    out.dspAttached = g_dsp != nullptr;
+    out.dspAttached = g_dsp.load(std::memory_order_acquire) != nullptr;
     out.inputPermitted = g_inputPermitted.load(std::memory_order_relaxed);
     out.tailActive = g_tailActive.load(std::memory_order_relaxed);
     out.outputPermission = g_outputPermission.load(std::memory_order_relaxed);
@@ -1154,11 +1091,6 @@ FmodMasterEfxStatus FmodMasterEfxBridge::status() noexcept {
     }
     out.echoWired = g_wiredEcho.load(std::memory_order_relaxed);
     out.reverbWired = g_wiredReverb.load(std::memory_order_relaxed);
-#if !defined(SPZR_NEWER_SUPPORT)
-    out.appliedPitchRatio = g_appliedPitchRatio.load(std::memory_order_relaxed);
-    out.underwaterSubmersion = g_underwaterSubmersion.load(std::memory_order_relaxed);
-    out.underwaterActive = out.underwaterSubmersion > 0.05f;
-#endif
     return out;
 }
 

@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <mutex>
 
 #include "audio/DopplerMath.hpp"
@@ -95,7 +96,7 @@ struct Slot {
         pitchModified = false;
         currentGain = 1.0f;
         currentCutoff = 1.0f;
-        sampleRate = 48000;
+        sampleRate.store(48000, std::memory_order_relaxed);
         hasRendered = false;
         filterPrimed = false;
         for (int c = 0; c < kMaxFilterChannels; ++c) {
@@ -134,7 +135,7 @@ struct Slot {
     // Mixer-thread-only DSP state (initialized before addDSP, never touched concurrently).
     float currentGain{1.0f};
     float currentCutoff{1.0f};
-    int sampleRate{48000};
+    std::atomic<int> sampleRate{48000};
     bool hasRendered{false};
     bool filterPrimed{false};
     float filterS1[kMaxFilterChannels]{};
@@ -206,15 +207,24 @@ float readDopplerHermiteLinear(const Slot& slot, float delaySamples, int ch) noe
 }
 
 // DSP read callback: runs on FMOD's mixer thread. Zero allocation, zero locks,
-// zero world access, zero logging.
+// zero world access, zero logging. Strictly immune to NaN/Inf/subnormal poisoning.
+inline float finiteSample(float x) noexcept {
+    return std::isfinite(x) ? x : 0.0f;
+}
+
 Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
                     int channels, int* outChannels) noexcept {
     if (out == nullptr || channels <= 0) return 1;
     if (outChannels != nullptr) *outChannels = channels;
     if (frames == 0) return 0;
 
-    const std::size_t sampleCount =
-        static_cast<std::size_t>(frames) * static_cast<std::size_t>(channels);
+    const std::size_t nframes = static_cast<std::size_t>(frames);
+    const std::size_t nchannels = static_cast<std::size_t>(channels);
+    if (nframes > std::numeric_limits<std::size_t>::max() / nchannels ||
+        nframes * nchannels > std::numeric_limits<std::size_t>::max() / sizeof(float)) {
+        return 1;
+    }
+    const std::size_t sampleCount = nframes * nchannels;
     if (in != nullptr && in != out) {
         std::memmove(out, in, sampleCount * sizeof(float));
     }
@@ -267,9 +277,10 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
                                              (static_cast<float>(f + 1u) * invFrames);
             const std::size_t base = static_cast<std::size_t>(f) * static_cast<std::size_t>(channels);
             for (int c = 0; c < pitchCh; ++c) {
-                slot->dopplerRing[slot->dopplerWrite][c] = out[base + static_cast<std::size_t>(c)];
+                slot->dopplerRing[slot->dopplerWrite][c] =
+                    finiteSample(out[base + static_cast<std::size_t>(c)]);
             }
-            const float phA = slot->dopplerPhase;
+            const float phA = std::isfinite(slot->dopplerPhase) ? slot->dopplerPhase : 0.0f;
             const float phB = phA >= 0.5f ? (phA - 0.5f) : (phA + 0.5f);
             // Raised-cosine complementary crossfade: winA + winB == 1 identically.
             const float winA = 0.5f - 0.5f * std::cos(kTwoPi * phA);
@@ -279,11 +290,15 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
             for (int c = 0; c < pitchCh; ++c) {
                 const float yA = readDopplerHermiteLinear(*slot, delayA, c);
                 const float yB = readDopplerHermiteLinear(*slot, delayB, c);
-                out[base + static_cast<std::size_t>(c)] = winA * yA + winB * yB;
+                out[base + static_cast<std::size_t>(c)] = finiteSample(winA * yA + winB * yB);
             }
             slot->dopplerWrite = (slot->dopplerWrite + 1u) & kDopplerRingMask;
             float nextPhase = phA + (1.0f - ratio) / kDopplerGrainFrames;
-            nextPhase -= std::floor(nextPhase);
+            if (!std::isfinite(nextPhase)) {
+                nextPhase = 0.0f;
+            } else {
+                nextPhase -= std::floor(nextPhase);
+            }
             slot->dopplerPhase = nextPhase;
         }
         slot->currentDspDoppler = targetDspDoppler;
@@ -306,7 +321,10 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
         slot->currentCutoff = 1.0f;
         slot->filterPrimed = false;
         for (int c = 0; c < filtCh; ++c) {
-            slot->lastDry[c] = out[lastFrameBase + static_cast<std::size_t>(c)];
+            slot->lastDry[c] = finiteSample(out[lastFrameBase + static_cast<std::size_t>(c)]);
+        }
+        for (std::size_t i = 0; i < sampleCount; ++i) {
+            if (!std::isfinite(out[i])) out[i] = 0.0f;
         }
         g_lastGain.store(1.0f, std::memory_order_relaxed);
         g_lastCutoff.store(1.0f, std::memory_order_relaxed);
@@ -318,10 +336,10 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
     const bool openFilter = targetCutoff >= 0.9995f && slot->currentCutoff >= 0.9995f;
     if (openFilter && std::abs(targetGain - slot->currentGain) < 1.0e-4f) {
         for (int c = 0; c < filtCh; ++c) {
-            slot->lastDry[c] = out[lastFrameBase + static_cast<std::size_t>(c)];
+            slot->lastDry[c] = finiteSample(out[lastFrameBase + static_cast<std::size_t>(c)]);
         }
         for (std::size_t i = 0; i < sampleCount; ++i) {
-            out[i] *= targetGain;
+            out[i] = finiteSample(out[i]) * targetGain;
         }
         slot->currentGain = targetGain;
         slot->currentCutoff = 1.0f;
@@ -332,21 +350,22 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
         return 0;
     }
 
-    const float gainStart = slot->currentGain;
+    const float gainStart = std::isfinite(slot->currentGain) ? slot->currentGain : targetGain;
     const float invFrames = 1.0f / static_cast<float>(frames);
 
     // Smooth per-sample gain-only ramp when lowpass is open.
     if (openFilter) {
         for (int c = 0; c < filtCh; ++c) {
-            slot->lastDry[c] = out[lastFrameBase + static_cast<std::size_t>(c)];
+            slot->lastDry[c] = finiteSample(out[lastFrameBase + static_cast<std::size_t>(c)]);
         }
         for (unsigned int f = 0; f < frames; ++f) {
             const float t = static_cast<float>(f + 1u) * invFrames;
             const float gain = gainStart + (targetGain - gainStart) * t;
             const std::size_t base =
-                static_cast<std::size_t>(f) * static_cast<std::size_t>(channels);
+                static_cast<std::size_t>(f) * nchannels;
             for (int c = 0; c < channels; ++c) {
-                out[base + static_cast<std::size_t>(c)] *= gain;
+                const std::size_t idx = base + static_cast<std::size_t>(c);
+                out[idx] = finiteSample(out[idx]) * gain;
             }
         }
         slot->currentGain = targetGain;
@@ -359,45 +378,62 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
     }
 
     // True cascaded 2-pole matched low-pass filter (-12 dB/oct, critically damped,
-    // zero dry high-frequency bleed, exact continuity at cutoff == 1.0).
-    const float sr = static_cast<float>(slot->sampleRate > 0 ? slot->sampleRate : 48000);
-    const float aStart = matchedPoleCoeff(slot->currentCutoff, sr);
+    // zero dry high-frequency bleed, exact continuity at cutoff == 1.0, NaN-immune).
+    const int storedRate = slot->sampleRate.load(std::memory_order_relaxed);
+    const float sr = static_cast<float>(storedRate > 0 ? storedRate : 48000);
+    const float prevCut = std::isfinite(slot->currentCutoff) ? slot->currentCutoff : targetCutoff;
+    const float aStart = matchedPoleCoeff(prevCut, sr);
     const float aEnd = matchedPoleCoeff(targetCutoff, sr);
 
     if (!slot->filterPrimed) {
         for (int c = 0; c < filtCh; ++c) {
-            slot->filterS1[c] = slot->lastDry[c];
-            slot->filterS2[c] = slot->lastDry[c];
+            const float seed = finiteSample(slot->lastDry[c]);
+            slot->filterS1[c] = seed;
+            slot->filterS2[c] = seed;
         }
         slot->filterPrimed = true;
+    } else {
+        for (int c = 0; c < filtCh; ++c) {
+            if (!std::isfinite(slot->filterS1[c])) slot->filterS1[c] = 0.0f;
+            if (!std::isfinite(slot->filterS2[c])) slot->filterS2[c] = 0.0f;
+        }
     }
 
     for (unsigned int f = 0; f < frames; ++f) {
         const float t = static_cast<float>(f + 1u) * invFrames;
         const float gain = gainStart + (targetGain - gainStart) * t;
         const float a = aStart + (aEnd - aStart) * t;
-        const std::size_t base =
-            static_cast<std::size_t>(f) * static_cast<std::size_t>(channels);
+        const std::size_t base = static_cast<std::size_t>(f) * nchannels;
         for (int c = 0; c < filtCh; ++c) {
-            const float dry = out[base + static_cast<std::size_t>(c)];
+            const std::size_t idx = base + static_cast<std::size_t>(c);
+            const float dry = finiteSample(out[idx]);
             slot->lastDry[c] = dry;
             float s1 = slot->filterS1[c];
             float s2 = slot->filterS2[c];
             s1 += a * (dry - s1);
             s2 += a * (s1 - s2);
+            if (!std::isfinite(s1) || !std::isfinite(s2)) {
+                s1 = 0.0f;
+                s2 = 0.0f;
+            }
             slot->filterS1[c] = s1;
             slot->filterS2[c] = s2;
-            out[base + static_cast<std::size_t>(c)] = s2 * gain;
+            out[idx] = s2 * gain;
         }
         for (int c = filtCh; c < channels; ++c) {
-            out[base + static_cast<std::size_t>(c)] *= gain;
+            const std::size_t idx = base + static_cast<std::size_t>(c);
+            out[idx] = finiteSample(out[idx]) * gain;
         }
     }
 
     // Flush subnormal filter state tails to zero to avoid denormal stalls.
     for (int c = 0; c < filtCh; ++c) {
-        if (std::abs(slot->filterS1[c]) < 1.0e-20f) slot->filterS1[c] = 0.0f;
-        if (std::abs(slot->filterS2[c]) < 1.0e-20f) slot->filterS2[c] = 0.0f;
+        if (!std::isfinite(slot->filterS1[c]) || std::abs(slot->filterS1[c]) < 1.0e-20f)
+            slot->filterS1[c] = 0.0f;
+        if (!std::isfinite(slot->filterS2[c]) || std::abs(slot->filterS2[c]) < 1.0e-20f)
+            slot->filterS2[c] = 0.0f;
+        if (!std::isfinite(slot->lastDry[c]) || std::abs(slot->lastDry[c]) < 1.0e-20f)
+            slot->lastDry[c] = 0.0f;
     }
 
     slot->currentGain = targetGain;
@@ -434,14 +470,6 @@ bool resolveFmod() noexcept {
     return g_createDsp != nullptr && g_addDsp != nullptr;
 }
 
-#if defined(SPZR_NEWER_SUPPORT)
-constexpr float kGamePitchOverrideEpsilon = 0.008f;
-#else
-// OG 1.26.52: tight float32 comparison so even fine per-tick downward pitch glides
-// issued by the game (e.g. C4 -> C3 sweeps) are adopted immediately and never locked.
-constexpr float kGamePitchOverrideEpsilon = 2.5e-4f;
-#endif
-
 void restoreSlotPitchLocked(Slot& slot, bool channelStillValid) noexcept {
     slot.dspDopplerRatio.store(1.0f, std::memory_order_release);
     if (slot.pitchModified && channelStillValid && slot.channel != nullptr &&
@@ -450,13 +478,18 @@ void restoreSlotPitchLocked(Slot& slot, bool channelStillValid) noexcept {
         if (g_getPitch != nullptr) {
             float cur = 0.0f;
             if (g_getPitch(slot.channel, &cur) == 0 && std::isfinite(cur) &&
-                std::abs(cur - slot.lastAppliedPitch) > kGamePitchOverrideEpsilon) {
+                std::abs(cur - slot.lastAppliedPitch) > 0.008f) {
                 gameOverrode = true;
                 slot.basePitch = cur;
             }
         }
         if (!gameOverrode) {
-            g_setPitch(slot.channel, slot.basePitch);
+            const float safePitch = (std::isfinite(slot.basePitch) && slot.basePitch > 0.05f &&
+                                     slot.basePitch <= 8.0f)
+                ? slot.basePitch
+                : 1.0f;
+            slot.basePitch = safePitch;
+            g_setPitch(slot.channel, safePitch);
         }
     }
     slot.pitchModified = false;
@@ -503,9 +536,9 @@ void applySlotDopplerLocked(Slot& slot, float ratio) noexcept {
                 slot.basePitch = cur;
                 slot.lastAppliedPitch = cur;
                 slot.basePitchCaptured = true;
-            } else if (std::abs(cur - slot.lastAppliedPitch) > kGamePitchOverrideEpsilon) {
-                // Game dynamically adjusted this channel's pitch (e.g. downward C4->C3
-                // sweep, minecart, or elytra wind); adopt immediately as new baseline.
+            } else if (std::abs(cur - slot.lastAppliedPitch) > 0.008f) {
+                // Game dynamically adjusted this channel's pitch (e.g. accelerating
+                // minecart or elytra wind); adopt the new game pitch as our baseline.
                 slot.basePitch = cur;
             }
         }
@@ -647,6 +680,10 @@ bool attachImpl(void* fmodSystem, void* channel, bool allowLog,
     if (fmodSystem == nullptr || channel == nullptr) return false;
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_system != fmodSystem || g_createDsp == nullptr) {
+        if (g_system != nullptr && g_system != fmodSystem) {
+            // Prior FMOD::System was replaced: drop stale slots without calling into it.
+            for (Slot& s : g_slots) s.reset();
+        }
         g_system = fmodSystem;
         if (!resolveFmod()) {
             if (allowLog) SPZR_LOGW("source occlusion: FMOD DSP exports unresolved");
@@ -698,17 +735,20 @@ bool attachImpl(void* fmodSystem, void* channel, bool allowLog,
     if (created == 0 && dsp != nullptr) {
         Slot& slot = g_slots[index];
         slot.reset();
-        slot.sampleRate = g_systemSampleRate;
+        slot.sampleRate.store(g_systemSampleRate, std::memory_order_relaxed);
         slot.channel = channel;
         slot.dsp = dsp;
-        slot.active.store(true, std::memory_order_release);
         added = g_addDsp(channel, -1, dsp);
+        if (added == 0) {
+            slot.active.store(true, std::memory_order_release);
+        } else {
+            slot.reset();
+        }
     }
     g_pendingSlot = nullptr;
     if (g_unlockDsp != nullptr) g_unlockDsp(fmodSystem);
 
     if (created != 0 || added != 0 || dsp == nullptr) {
-        g_slots[index].reset();
         if (dsp != nullptr && g_releaseDsp != nullptr) g_releaseDsp(dsp);
         constexpr Result kFmodErrChannelStolen = 11;
         constexpr Result kFmodErrInvalidHandle = 30;
@@ -898,6 +938,7 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
             if (slot.channel == nullptr) continue;
             refreshSlotFromFmod3DLocked(slot, nowSec);
             if (!slot.hasPosition.load(std::memory_order_acquire)) continue;
+            if (!modes.anyEnabled()) continue;
             slot.needsInitialEval.store(false, std::memory_order_release);
             work[workCount++] = PendingEval{
                 i,
@@ -910,6 +951,12 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
 
     if (!modes.anyEnabled()) {
         clearOcclusionTargets();
+        return;
+    }
+    if (!std::isfinite(listener.x) || !std::isfinite(listener.y) ||
+        !std::isfinite(listener.z) ||
+        std::abs(listener.x) > 3.0e7 || std::abs(listener.y) > 3.0e7 ||
+        std::abs(listener.z) > 3.0e7) {
         return;
     }
 

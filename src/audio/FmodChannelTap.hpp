@@ -18,10 +18,13 @@ namespace sprbedrock::audio {
 // keeps playing dry with no wet contribution.
 class FmodChannelTap final {
 public:
-    // Attaches a tap to `channel`. Called from the game thread; the DSP itself is
-    // created through FMOD's own API, which serialises internally.
+    // Attaches a tap to `channel` (idempotent if `channel` already has an active tap).
     // Returns the tap id, or 0 if this channel cannot be tapped.
     static std::uint32_t attach(void* fmodSystem, void* channel, void* fmodDsp) noexcept;
+
+    // Attaches a tap for a brand-new `playSound` 3D channel, retiring any stale tap
+    // that previously occupied the same recycled FMOD channel pointer.
+    static std::uint32_t attachFresh(void* fmodSystem, void* channel) noexcept;
 
     // Detaches by tap id or raw channel pointer. Safe to call from game/audio threads.
     static void detach(std::uint32_t tapId) noexcept;

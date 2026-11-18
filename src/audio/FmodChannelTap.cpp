@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 #include <dlfcn.h>
+#include <limits>
 #include <mutex>
 
 #include "FmodDspAbi.hpp"
@@ -50,10 +51,10 @@ IsPlayingFn g_isPlaying = nullptr;
 GetPausedFn g_getPaused = nullptr;
 void* g_system = nullptr;
 
-// A tap is identified by the channel it belongs to. The mixer callback reads only
-// `channelId` and `active`, both set before addDSP makes the callback reachable.
+// A tap is identified by a unique non-zero channelId assigned before addDSP.
+// The mixer callback reads only atomic `channelId` and `active`.
 struct Tap {
-    std::uint32_t channelId = 0;
+    std::atomic<std::uint32_t> channelId{0};
     std::atomic<void*> channel{nullptr};
     void* dsp = nullptr;
     std::atomic<bool> active{false};
@@ -62,6 +63,24 @@ struct Tap {
 std::array<Tap, kMaxTaps> g_taps{};
 std::mutex g_mutex;
 Tap* g_pendingTap = nullptr;
+std::uint32_t g_nextTapId = 0;
+
+std::uint32_t allocateUniqueTapIdLocked() noexcept {
+    for (std::size_t attempt = 0; attempt <= kMaxTaps + 1; ++attempt) {
+        ++g_nextTapId;
+        if (g_nextTapId == 0) g_nextTapId = 1;
+        const std::uint32_t candidate = g_nextTapId;
+        bool collision = false;
+        for (const auto& tap : g_taps) {
+            if (tap.channelId.load(std::memory_order_relaxed) == candidate) {
+                collision = true;
+                break;
+            }
+        }
+        if (!collision) return candidate;
+    }
+    return 1;
+}
 
 std::atomic<std::uint32_t> g_activeTaps{0};
 std::atomic<std::uint64_t> g_callbacks{0};
@@ -82,6 +101,10 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
     // (e.g. 1024 frames on Android), so trailing dry frames are never left stale.
     const std::size_t nframes = static_cast<std::size_t>(frames);
     const std::size_t nchannels = static_cast<std::size_t>(channels);
+    if (nframes > std::numeric_limits<std::size_t>::max() / nchannels ||
+        nframes * nchannels > std::numeric_limits<std::size_t>::max() / sizeof(float)) {
+        return 1;
+    }
     const std::size_t totalSamples = nframes * nchannels;
     if (nframes > 0 && out != in) {
         std::memmove(out, in, totalSamples * sizeof(float));
@@ -91,6 +114,8 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
     auto* tap = static_cast<Tap*>(state->pluginData);
     if (tap < g_taps.data() || tap >= g_taps.data() + kMaxTaps) return 0;
     if (!tap->active.load(std::memory_order_acquire)) return 0;
+    const std::uint32_t tapId = tap->channelId.load(std::memory_order_acquire);
+    if (tapId == 0) return 0;
 
     // Detect genuine audible 3D stream output (e.g. an unpaused in-world music disc
     // or waterfall) with zero locks and zero allocation. 2D UI clicks, 2D menu/game
@@ -112,7 +137,7 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
     // copies into the renderer's pre-sized ring and returns immediately.
     const int cappedFrames = static_cast<int>(std::min<std::size_t>(
         nframes, static_cast<std::size_t>(sprbedrock::audio::PushSourceRenderer::kMaxFrames)));
-    if (PushSourceRenderer::submit(tap->channelId, in, cappedFrames, channels, 1.0f)) {
+    if (PushSourceRenderer::submit(tapId, in, cappedFrames, channels, 1.0f)) {
         g_callbacks.fetch_add(1, std::memory_order_relaxed);
     } else {
         g_ringFull.fetch_add(1, std::memory_order_relaxed);
@@ -138,34 +163,29 @@ DspDescription makeDescription() noexcept {
     return description;
 }
 
-// dlsym against the already-loaded FMOD. RTLD_NOLOAD means this never loads a second
-// copy: if the game has not loaded FMOD yet, resolution fails and the tap is skipped.
-void* FmodChannelTapResolve(const char* symbol) noexcept {
-    void* library = dlopen("libfmod.so", RTLD_NOW | RTLD_NOLOAD);
-    if (library == nullptr) return nullptr;
-    void* address = dlsym(library, symbol);
-    dlclose(library);
-    return address;
-}
-
+// Single RTLD_NOLOAD lookup against the already-mapped libfmod.so.
 bool resolveFmod() noexcept {
-    g_createDsp = reinterpret_cast<CreateDspFn>(FmodChannelTapResolve(kCreateDspSym));
-    g_addDsp = reinterpret_cast<AddDspFn>(FmodChannelTapResolve(kAddDspSym));
-    g_removeDsp = reinterpret_cast<RemoveDspFn>(FmodChannelTapResolve(kRemoveDspSym));
-    g_releaseDsp = reinterpret_cast<ReleaseDspFn>(FmodChannelTapResolve(kReleaseDspSym));
-    g_lockDsp = reinterpret_cast<LockDspFn>(FmodChannelTapResolve(kLockSym));
-    g_unlockDsp = reinterpret_cast<UnlockDspFn>(FmodChannelTapResolve(kUnlockSym));
-    g_isPlaying = reinterpret_cast<IsPlayingFn>(FmodChannelTapResolve(kIsPlayingSym));
-    g_getPaused = reinterpret_cast<GetPausedFn>(FmodChannelTapResolve(kGetPausedSym));
+    void* library = dlopen("libfmod.so", RTLD_NOW | RTLD_NOLOAD);
+    if (library == nullptr) return false;
+    g_createDsp = reinterpret_cast<CreateDspFn>(dlsym(library, kCreateDspSym));
+    g_addDsp = reinterpret_cast<AddDspFn>(dlsym(library, kAddDspSym));
+    g_removeDsp = reinterpret_cast<RemoveDspFn>(dlsym(library, kRemoveDspSym));
+    g_releaseDsp = reinterpret_cast<ReleaseDspFn>(dlsym(library, kReleaseDspSym));
+    g_lockDsp = reinterpret_cast<LockDspFn>(dlsym(library, kLockSym));
+    g_unlockDsp = reinterpret_cast<UnlockDspFn>(dlsym(library, kUnlockSym));
+    g_isPlaying = reinterpret_cast<IsPlayingFn>(dlsym(library, kIsPlayingSym));
+    g_getPaused = reinterpret_cast<GetPausedFn>(dlsym(library, kGetPausedSym));
+    dlclose(library);
     return g_createDsp != nullptr && g_addDsp != nullptr;
 }
 
 void retireTapLocked(Tap& tap, bool channelStillValid) noexcept {
     void* const ch = tap.channel.load(std::memory_order_relaxed);
-    const std::uint32_t retiredId = tap.channelId;
+    const std::uint32_t retiredId = tap.channelId.load(std::memory_order_relaxed);
     const bool wasActive = tap.active.load(std::memory_order_relaxed);
     if (g_lockDsp != nullptr && g_system != nullptr) g_lockDsp(g_system);
     tap.active.store(false, std::memory_order_release);
+    tap.channelId.store(0, std::memory_order_release);
     if (channelStillValid && ch != nullptr && tap.dsp != nullptr && g_removeDsp != nullptr) {
         g_removeDsp(ch, tap.dsp);
     }
@@ -174,7 +194,6 @@ void retireTapLocked(Tap& tap, bool channelStillValid) noexcept {
     }
     tap.channel.store(nullptr, std::memory_order_release);
     tap.dsp = nullptr;
-    tap.channelId = 0;
     if (g_unlockDsp != nullptr && g_system != nullptr) g_unlockDsp(g_system);
     if (wasActive && g_activeTaps.load(std::memory_order_relaxed) > 0) {
         g_activeTaps.fetch_sub(1, std::memory_order_relaxed);
@@ -198,13 +217,22 @@ void reapFinishedTapsLocked() noexcept {
     }
 }
 
-}  // namespace
-
-std::uint32_t FmodChannelTap::attach(void* fmodSystem, void* channel,
-                                     void* /*fmodDsp*/) noexcept {
+std::uint32_t attachTapImpl(void* fmodSystem, void* channel,
+                            bool replaceExisting) noexcept {
     if (fmodSystem == nullptr || channel == nullptr) return 0;
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_system != fmodSystem || g_createDsp == nullptr) {
+        if (g_system != nullptr && g_system != fmodSystem) {
+            // Prior FMOD::System was replaced: drop stale handles without calling into it.
+            for (auto& tap : g_taps) {
+                const std::uint32_t oldId = tap.channelId.exchange(0, std::memory_order_acq_rel);
+                tap.active.store(false, std::memory_order_release);
+                tap.channel.store(nullptr, std::memory_order_release);
+                tap.dsp = nullptr;
+                if (oldId != 0) PushSourceRenderer::retire(oldId);
+            }
+            g_activeTaps.store(0, std::memory_order_relaxed);
+        }
         g_system = fmodSystem;
         if (!resolveFmod()) {
             g_attachFailures.fetch_add(1, std::memory_order_relaxed);
@@ -212,18 +240,22 @@ std::uint32_t FmodChannelTap::attach(void* fmodSystem, void* channel,
         }
     }
     reapFinishedTapsLocked();
-    // The channel pointer is the identity: FMOD reuses Channel objects, so a stale
-    // tap on the same pointer must be retired before a new one is attached.
+
     for (auto& tap : g_taps) {
         if (tap.channel.load(std::memory_order_relaxed) == channel &&
             tap.active.load(std::memory_order_relaxed)) {
-            return tap.channelId;
+            if (!replaceExisting) {
+                return tap.channelId.load(std::memory_order_relaxed);
+            }
+            // Brand-new playSound reused a stolen channel handle: release stale tap.
+            retireTapLocked(tap, /*channelStillValid=*/false);
         }
     }
 
     Tap* target = nullptr;
     for (auto& tap : g_taps) {
-        if (!tap.active.load(std::memory_order_relaxed)) {
+        if (!tap.active.load(std::memory_order_relaxed) &&
+            tap.channel.load(std::memory_order_relaxed) == nullptr) {
             target = &tap;
             break;
         }
@@ -233,17 +265,13 @@ std::uint32_t FmodChannelTap::attach(void* fmodSystem, void* channel,
         return 0;
     }
 
-    const std::uint32_t channelId = static_cast<std::uint32_t>(
-        reinterpret_cast<std::uintptr_t>(channel) & 0x7fffffffu) | 1u;
-
-    // FMOD may retain this descriptor after createDSP returns.
+    const std::uint32_t channelId = allocateUniqueTapIdLocked();
     const auto* description = static_cast<const DspDescription*>(FmodChannelTap::description());
     void* dsp = nullptr;
     if (g_lockDsp != nullptr) g_lockDsp(fmodSystem);
-    // Identity is filled in before addDSP: from that call on FMOD may run read() on
-    // the mixer thread, and it must already know which channel it is describing.
+    target->active.store(false, std::memory_order_relaxed);
     target->channel.store(channel, std::memory_order_release);
-    target->channelId = channelId;
+    target->channelId.store(channelId, std::memory_order_release);
     target->dsp = nullptr;
     g_pendingTap = target;
     const Result created = g_createDsp(fmodSystem, description, &dsp);
@@ -251,28 +279,45 @@ std::uint32_t FmodChannelTap::attach(void* fmodSystem, void* channel,
     if (created == 0 && dsp != nullptr) {
         target->dsp = dsp;
         added = g_addDsp(channel, -1, dsp);
+        if (added == 0) {
+            target->active.store(true, std::memory_order_release);
+        }
     }
     g_pendingTap = nullptr;
-    if (g_unlockDsp != nullptr) g_unlockDsp(fmodSystem);
-
-    if (created != 0 || added != 0 || dsp == nullptr) {
-        if (dsp != nullptr && g_releaseDsp != nullptr) g_releaseDsp(dsp);
+    const bool ok = (created == 0 && added == 0 && dsp != nullptr);
+    if (!ok) {
+        target->active.store(false, std::memory_order_release);
+        target->channelId.store(0, std::memory_order_release);
         target->channel.store(nullptr, std::memory_order_release);
         target->dsp = nullptr;
-        target->channelId = 0;
+    }
+    if (g_unlockDsp != nullptr) g_unlockDsp(fmodSystem);
+
+    if (!ok) {
+        if (dsp != nullptr && g_releaseDsp != nullptr) g_releaseDsp(dsp);
         g_attachFailures.fetch_add(1, std::memory_order_relaxed);
         return 0;
     }
-    target->active.store(true, std::memory_order_release);
     g_activeTaps.fetch_add(1, std::memory_order_relaxed);
     return channelId;
+}
+
+}  // namespace
+
+std::uint32_t FmodChannelTap::attach(void* fmodSystem, void* channel,
+                                     void* /*fmodDsp*/) noexcept {
+    return attachTapImpl(fmodSystem, channel, /*replaceExisting=*/false);
+}
+
+std::uint32_t FmodChannelTap::attachFresh(void* fmodSystem, void* channel) noexcept {
+    return attachTapImpl(fmodSystem, channel, /*replaceExisting=*/true);
 }
 
 void FmodChannelTap::detach(std::uint32_t tapId) noexcept {
     if (tapId == 0) return;
     std::lock_guard<std::mutex> lock(g_mutex);
     for (auto& tap : g_taps) {
-        if (tap.channelId != tapId) continue;
+        if (tap.channelId.load(std::memory_order_relaxed) != tapId) continue;
         retireTapLocked(tap, /*channelStillValid=*/true);
         return;
     }

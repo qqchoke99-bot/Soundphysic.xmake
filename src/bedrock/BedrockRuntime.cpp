@@ -339,11 +339,6 @@ bool BedrockRuntime::disable() noexcept {
     hadOcclusionModeSnapshot_ = false;
     wasAnyPerSourceActive_ = false;
     hadValidAcousticInputs_ = false;
-#if !defined(SPZR_NEWER_SUPPORT)
-    waterDebouncer_.reset();
-    lastWaterSubmerged_ = false;
-    audio::FmodMasterEfxBridge::clearUnderwater();
-#endif
     audio::FmodMasterEfxBridge::stop();
     audio::FmodSourceOcclusion::stop();
     audio::FmodChannelTap::stop();
@@ -809,18 +804,23 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
 
     const void* priorRegion = region_.exchange(region, std::memory_order_acq_rel);
     if (region && region != priorRegion) {
+        if (priorRegion != nullptr) {
+            // Dimension transition (Overworld <-> Nether <-> End): release channels
+            // tracked at the old dimension's coordinates before binding the new region.
+            audio::FmodSourceOcclusion::stop();
+            audio::FmodChannelTap::stop();
+            hadOcclusionModeSnapshot_ = false;
+            wasAnyPerSourceActive_ = false;
+            haveLastMeasuredPos_ = false;
+        }
         world_.bind(region, g_solidFunction.load(std::memory_order_acquire),
                     std::this_thread::get_id(), 0.75f);
     } else if (!region && priorRegion) {
         world_.clear();
-#if !defined(SPZR_NEWER_SUPPORT)
-        waterDebouncer_.reset();
-        lastWaterSubmerged_ = false;
-        audio::FmodMasterEfxBridge::clearUnderwater();
-#endif
         audio::FmodSourceOcclusion::stop();
         audio::FmodChannelTap::stop();
         audio::FmodSourceTap::clearWorldActivity();
+        haveLastMeasuredPos_ = false;
     }
 
     bool listenerFromFmod = false;
@@ -925,40 +925,6 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
     const bool inputsValid = havePosition && region != nullptr && world_.available();
     const bool regionChanged = (region != priorRegion);
 
-#if !defined(SPZR_NEWER_SUPPORT)
-    // OG 1.26.52 "Water Drowning Effect": frame-rate, fail-closed ear submersion check.
-    // Resets immediately on world exit, dimension swap, teleport/respawn, circuit trip,
-    // or toggling the module off (even while actively underwater).
-    world_.setWaterDrowningEnabled(features.waterDrowning);
-    const bool waterToggleChanged = (features.waterDrowning != lastWaterToggle_);
-    lastWaterToggle_ = features.waterDrowning;
-
-    bool waterSubmergedNow = false;
-    if (!inputsValid || regionChanged || !features.waterDrowning ||
-        !world_.waterQueryAvailable()) {
-        waterDebouncer_.reset();
-        const bool fastClear =
-            !inputsValid || regionChanged || !features.waterDrowning ||
-            world_.waterCircuitTripped();
-        audio::FmodMasterEfxBridge::setUnderwaterSubmersion(false, fastClear);
-    } else {
-        const bool rawSub = world_.isEarSubmergedInWater(position);
-        waterSubmergedNow = waterDebouncer_.observe(true, rawSub, position);
-        audio::FmodMasterEfxBridge::setUnderwaterSubmersion(waterSubmergedNow, false);
-    }
-    const bool waterStateChanged =
-        (waterSubmergedNow != lastWaterSubmerged_) || waterToggleChanged;
-    if (waterSubmergedNow != lastWaterSubmerged_) {
-        SPZR_LOGI("Water Drowning Effect: {} at ({:.2f}, {:.2f}, {:.2f})",
-                  waterSubmergedNow ? "submerged (muffled, reverb suppressed)"
-                                    : "surfaced (clear dry audio)",
-                  position.x, position.y, position.z);
-        lastWaterSubmerged_ = waterSubmergedNow;
-    }
-#else
-    constexpr bool waterStateChanged = false;
-#endif
-
     // Compute smooth, teleport-safe listener velocity for 3D Doppler. Reset on world
     // exit or dimension/region transitions so teleports never produce pitch spikes.
     spr::Vec3 listenerVel{};
@@ -1062,7 +1028,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
             // Evaluate immediately on first frame for newly positioned 3D sounds and
             // on any live Mod Menu toggle change, plus every 3 frames (~20 Hz) for
             // continuous wall/doorway/moving-entity tracking.
-            if (modesChanged || reenabledPerSource || waterStateChanged ||
+            if (modesChanged || reenabledPerSource ||
                 audio::FmodSourceOcclusion::hasPendingInitialOcclusion() ||
                 (frame % 3U) == 0U) {
                 const auto config =
@@ -1101,25 +1067,28 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         audio::FmodMasterEfxBridge::clearAcoustics();
     }
 
-    if (measurementNow >= nextMeasurement_ || regionChanged ||
-        !hadValidAcousticInputs_ || waterStateChanged) {
+    // Detect large single-frame player jumps (> 16 m: /tp, death respawn, pearl) and
+    // re-evaluate room acoustics immediately instead of holding the old room for 500 ms.
+    const bool playerTeleported = haveLastMeasuredPos_ &&
+        (position - lastMeasuredPos_).lengthSquared() > (16.0 * 16.0);
+    if (haveLastMeasuredPos_ &&
+        (position - lastMeasuredPos_).lengthSquared() > (48.0 * 48.0)) {
+        audio::FmodSourceOcclusion::clearOcclusionTargets();
+    }
+
+    if (measurementNow >= nextMeasurement_ || regionChanged || playerTeleported ||
+        !hadValidAcousticInputs_) {
         nextMeasurement_ = measurementNow + std::chrono::milliseconds(500);
         const bool firstWorldMeasurement = !hadValidAcousticInputs_;
         hadValidAcousticInputs_ = true;
+        lastMeasuredPos_ = position;
+        haveLastMeasuredPos_ = true;
 
         roomController_.setConfig(
             FeatureState::instance().applyTo(spr::SoundPhysicsConfig{}));
-#if !defined(SPZR_NEWER_SUPPORT)
-        const auto snap = waterStateChanged
-            ? roomController_.evaluateNow(world_, position, 0.08f)
-            : roomController_.step(
-                  world_, position, reinterpret_cast<std::uintptr_t>(region),
-                  nowSeconds, spr::RoomAcousticController::kDefaultIntervalSeconds);
-#else
         const auto snap = roomController_.step(
             world_, position, reinterpret_cast<std::uintptr_t>(region),
             nowSeconds, spr::RoomAcousticController::kDefaultIntervalSeconds);
-#endif
 
         if (!snap.valid) {
             audio::FmodMasterEfxBridge::clearAcoustics();

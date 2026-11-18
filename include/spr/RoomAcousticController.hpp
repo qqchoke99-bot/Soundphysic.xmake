@@ -218,18 +218,7 @@ private:
                 (0.55f + 0.45f * surfaceHardness);
             revAuth = std::max(revAuth, std::clamp(caveFloorAuth, 0.0f, 0.92f));
         }
-#if !defined(SPZR_NEWER_SUPPORT)
-        // Dense liquid water (~998 kg/m^3, c ~ 1482 m/s) suppresses airborne room reverb
-        // and discrete echo completely when the listener's head is submerged (even inside
-        // an enclosed underwater cave, shipwreck, or ocean monument).
-        if (dir.listenerUnderwater) {
-            revAuth = 0.0f;
-        }
-        const float echoAuth =
-            dir.listenerUnderwater ? 0.0f : std::clamp(dir.echoAuthority, 0.0f, 1.0f);
-#else
         const float echoAuth = std::clamp(dir.echoAuthority, 0.0f, 1.0f);
-#endif
 
         AcousticSpaceKind effectiveKind = dir.spaceKind;
         if (verified3dCave &&
@@ -508,13 +497,7 @@ private:
         } else {
             if (rawOpenReverb) {
                 if (openReverbStreak_ < 250) ++openReverbStreak_;
-#if !defined(SPZR_NEWER_SUPPORT)
-                const bool allowDoorwayHold = !dir.listenerUnderwater;
-#else
-                constexpr bool allowDoorwayHold = true;
-#endif
-                if (allowDoorwayHold && gradualStep && openReverbStreak_ <= 2 &&
-                    smoothedWet_ > 0.03f) {
+                if (gradualStep && openReverbStreak_ <= 2 && smoothedWet_ > 0.03f) {
                     // Natural release across transient gaps / immediate doorway exit;
                     // preserve room decay/density shape so the fading tail never warps.
                     smoothedWet_ = smoothValue(smoothedWet_, 0.0f, dt, 0.30f, 0.42f);
@@ -557,13 +540,7 @@ private:
 
             if (rawOpenEcho) {
                 if (openEchoStreak_ < 250) ++openEchoStreak_;
-#if !defined(SPZR_NEWER_SUPPORT)
-                const bool allowEchoHold = !dir.listenerUnderwater;
-#else
-                constexpr bool allowEchoHold = true;
-#endif
-                if (allowEchoHold && gradualStep && openEchoStreak_ <= 2 &&
-                    smoothedEchoSend_ > 0.015f) {
+                if (gradualStep && openEchoStreak_ <= 2 && smoothedEchoSend_ > 0.015f) {
                     smoothedEchoSend_ = smoothValue(smoothedEchoSend_, 0.0f, dt, 0.30f, 0.40f);
                     if (smoothedEchoSend_ < 0.015f) smoothedEchoSend_ = 0.0f;
                 } else {

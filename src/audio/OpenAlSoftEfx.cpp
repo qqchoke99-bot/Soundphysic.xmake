@@ -18,19 +18,10 @@ constexpr std::array<float, OpenAlSoftEfx::kReverbBands> kLoopbackEarlyGain{
     1.18f, 0.52f, 0.20f, 0.08f};
 constexpr std::array<float, OpenAlSoftEfx::kReverbBands> kLoopbackLateGain{
     1.78f, 2.26f, 2.96f, 3.20f};
-#if defined(SPZR_NEWER_SUPPORT)
 constexpr std::array<float, OpenAlSoftEfx::kReverbBands> kLoopbackDecayHfRatio{
     0.66f, 0.76f, 0.82f, 0.80f};
 constexpr std::array<float, OpenAlSoftEfx::kReverbBands> kLoopbackDecayLfRatio{
     1.00f, 1.01f, 1.04f, 1.06f};
-#else
-// OG 1.26.52: slightly faster HF damping relative to warm low-fundamental sustain so
-// upper harmonics decay ahead of the root note and tails stay grounded on the OG pitch.
-constexpr std::array<float, OpenAlSoftEfx::kReverbBands> kLoopbackDecayHfRatio{
-    0.60f, 0.68f, 0.72f, 0.68f};
-constexpr std::array<float, OpenAlSoftEfx::kReverbBands> kLoopbackDecayLfRatio{
-    1.02f, 1.05f, 1.09f, 1.12f};
-#endif
 constexpr float kLoopbackEchoSlotGain = 0.85f;
 
 float smoothstep01(float edge0, float edge1, float x) noexcept {

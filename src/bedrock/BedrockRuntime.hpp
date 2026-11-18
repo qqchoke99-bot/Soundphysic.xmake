@@ -2,9 +2,6 @@
 
 #include "audio/DopplerMath.hpp"
 #include "bedrock/BedrockBlockWorld.hpp"
-#if !defined(SPZR_NEWER_SUPPORT)
-#include "bedrock/WaterSubmersion.hpp"
-#endif
 #include "spr/AcousticEvaluator.hpp"
 #include "spr/RoomAcousticController.hpp"
 
@@ -81,11 +78,8 @@ private:
     bool hadOcclusionModeSnapshot_ = false;
     bool wasAnyPerSourceActive_ = false;
     bool hadValidAcousticInputs_ = false;
-#if !defined(SPZR_NEWER_SUPPORT)
-    water52::SubmersionDebouncer waterDebouncer_{};
-    bool lastWaterToggle_ = true;
-    bool lastWaterSubmerged_ = false;
-#endif
+    bool haveLastMeasuredPos_ = false;
+    spr::Vec3 lastMeasuredPos_{};
     std::chrono::steady_clock::time_point nextMeasurement_{};
 };
 

@@ -166,14 +166,10 @@ jobs:
           import base64, json, pathlib, subprocess, sys
           ver, ns_ver, repo = sys.argv[1], sys.argv[2], sys.argv[3]
           og_pack = f"SPZR-EFX-{ver}.levipack"
-          ns_pack = f"SPZR-Newer-Support-{ns_ver}.levipack"
           items = [
               ("libSPZR.so", pathlib.Path("dist/libSPZR.so")),
               (og_pack, pathlib.Path("dist") / og_pack),
-              ("og-elf-report.txt", pathlib.Path("dist/elf-report.txt")),
-              ("libSPZR_NewerSupport.so", pathlib.Path("dist/newer-support/libSPZR_NewerSupport.so")),
-              (ns_pack, pathlib.Path("dist/newer-support") / ns_pack),
-              ("ns-elf-report.txt", pathlib.Path("dist/newer-support/elf-report.txt")),
+              ("elf-report.txt", pathlib.Path("dist/elf-report.txt")),
               ("SHA256SUMS.txt", pathlib.Path("dist/SHA256SUMS.txt")),
           ]
           out = {"og_version": ver, "ns_version": ns_ver, "files": {}}
@@ -222,15 +218,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: OG 1.26.52 - 44 tests
+          - label: OG 1.26.52 - 43 tests
             newer_support: "OFF"
-          - label: Newer Support 1.26.60+ - 44 tests
+          - label: Newer Support 1.26.60+ - 43 tests
             newer_support: "ON"
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Configure, build & run 44 host tests (SPZR_NEWER_SUPPORT=${{ matrix.newer_support }})
+      - name: Configure, build & run 43 host tests (SPZR_NEWER_SUPPORT=${{ matrix.newer_support }})
         env:
           ALSOFT_DRIVERS: "null"
         run: |
