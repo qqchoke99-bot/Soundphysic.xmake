@@ -1287,6 +1287,278 @@ def audit_minecraftpe(elf: Elf64) -> Dict[str, Any]:
             ],
         }
 
+    # =========================================================================
+    # DEEP END-TO-END CALL-GRAPH & ABI TRACE ON 26.62
+    # =========================================================================
+    print("[mc] running deep end-to-end call-graph & FMOD trace...", flush=True)
+    deep: Dict[str, Any] = {}
+
+    def find_direct_callers(target_va: int, max_out: int = 24) -> List[Dict[str, Any]]:
+        """Fast AArch64 B/BL caller scanner across PF_X segments."""
+        res = []
+        # B/BL have opcode byte3 in {0x14..0x17, 0x94..0x97}. Search via regex on byte3?
+        # Even faster: use objdump or chunked numpy/memoryview, or match low byte!
+        # Wait: target_va is 4-byte aligned; at caller_va, imm26 = (target_va - caller_va) >> 2.
+        # Only ~2% of instructions have b3 in (0x14..0x17, 0x94..0x97); use re.finditer!
+        rx = re.compile(rb"[\x14-\x17\x94-\x97]")
+        for seg in elf.exec_loads:
+            base = seg["vaddr"]
+            s_off = seg["offset"]
+            lo_va = max(base, target_va - 0x07FFFFFC)
+            hi_va = min(base + seg["filesz"] - 4, target_va + 0x07FFFFFC)
+            if hi_va < lo_va:
+                continue
+            buf = elf.mm[s_off + (lo_va - base) : s_off + (hi_va - base) + 4]
+            for m in rx.finditer(buf):
+                idx = m.start()
+                if (idx & 3) != 3:
+                    continue
+                pos = idx - 3
+                w = struct.unpack_from("<I", buf, pos)[0]
+                imm = w & 0x03FFFFFF
+                if imm & (1 << 25):
+                    imm -= 1 << 26
+                cva = lo_va + pos
+                if cva + imm * 4 == target_va:
+                    res.append({
+                        "caller_va": f"0x{cva:x}",
+                        "kind": "bl" if (w & 0x80000000) else "b",
+                        "context": elf.disasm(cva - 24, 16),
+                    })
+                    if len(res) >= max_out:
+                        return res
+        return res
+
+    # D1) Who references or calls 0x09b6ee58 (ClientInstance::update)?
+    cu_va = 0x09B6EE58
+    cu_rel_refs = [f"0x{sva:x}" for sva, tva in elf.rel_map.items() if tva == cu_va]
+    # Check which vtable owns cu_rel_refs!
+    cu_vt_info = []
+    if ci_vt:
+        for ref_s in cu_rel_refs:
+            rva = int(ref_s, 16)
+            delta = rva - ci_vt
+            cu_vt_info.append({"slot_addr": ref_s, "delta_from_ci_primary": delta, "ci_slot_if_primary": delta // 8})
+    deep["client_update_0x9b6ee58"] = {
+        "vtable_or_data_refs": cu_vt_info,
+        "direct_callers": find_direct_callers(cu_va, 16),
+        "disasm_head_50": elf.disasm(cu_va, 50),
+        "ci_slot173_0x568": elf.disasm(elf.read_ptr(ci_vt + 0x568) or 0, 12) if ci_vt else [],
+        "ci_slot157_0x4e8": elf.disasm(elf.read_ptr(ci_vt + 0x4E8) or 0, 12) if ci_vt else [],
+        "ci_slots_15_25": [
+            {
+                "slot": sl,
+                "voff": f"0x{sl*8:x}",
+                "va": f"0x{(elf.read_ptr(ci_vt + sl*8) or 0):x}",
+                "disasm": elf.disasm(elf.read_ptr(ci_vt + sl * 8) or 0, 14),
+            }
+            for sl in range(15, 26)
+        ] if ci_vt else [],
+    }
+    # Check ClientInstance secondary vtables too!
+    sec_vts = []
+    for vinfo in rtti.get("14ClientInstance", {}).get("vtables", []):
+        vaddr = vinfo["address_point"]
+        slots_vas = []
+        for k in range(min(vinfo["slot_count"], 40)):
+            fp = elf.read_ptr(vaddr + k * 8)
+            if fp == cu_va or (fp and 0x09B6E000 <= fp <= 0x09B71000):
+                slots_vas.append({"slot": k, "va": f"0x{fp:x}", "disasm": elf.disasm(fp, 6)})
+        sec_vts.append({
+            "va": vinfo["address_point_hex"],
+            "offset_to_top": vinfo["offset_to_top"],
+            "slot_count": vinfo["slot_count"],
+            "update_area_slots": slots_vas,
+        })
+    deep["client_instance_all_vtables_update_check"] = sec_vts
+
+    # Check ALL slots of ClientInstance primary vtable pointing into 0x09b6d000..0x09b72000!
+    ci_update_tu_slots = []
+    if ci_vt:
+        for sl in range(450):
+            fp = elf.read_ptr(ci_vt + sl * 8)
+            if not fp or not elf.is_exec_va(fp):
+                break
+            if 0x09B6D000 <= fp <= 0x09B72000:
+                ci_update_tu_slots.append({
+                    "slot": sl,
+                    "voff": f"0x{sl*8:x}",
+                    "va": f"0x{fp:x}",
+                    "disasm": elf.disasm(fp, 12),
+                })
+    deep["ci_primary_slots_in_update_region"] = ci_update_tu_slots
+
+    # D2) Full trace of getRegion (0x9b7f63c) -> Actor::tryGetFromEntity (0xfdb4244) -> Actor::getDimensionBlockSource (0xfd82e8c)
+    deep["getRegion_chain"] = {
+        "getRegion_full": elf.disasm(0x09B7F63C, 38),
+        "actor_tryGetFromEntity_0xfdb4244": elf.disasm(0x0FDB4244, 30),
+        "actor_getDimensionBlockSource_0xfd82e8c": elf.disasm(0x0FD82E8C, 36),
+        "localPlayer_tryGetFromEntity_0xaf682f0": elf.disasm(0x0AF682F0, 30),
+    }
+    # Follow any branch/call inside 0xfd82e8c!
+    gdbs_raw = elf.read(0x0FD82E8C, 36 * 4) or b""
+    gdbs_callees = []
+    for o in range(0, len(gdbs_raw), 4):
+        w = struct.unpack_from("<I", gdbs_raw, o)[0]
+        if (w & 0x7C000000) == 0x14000000:
+            imm = w & 0x03FFFFFF
+            if imm & (1 << 25):
+                imm -= 1 << 26
+            tva = 0x0FD82E8C + o + imm * 4
+            if elf.is_exec_va(tva):
+                gdbs_callees.append({"at": f"+0x{o:x}", "target": f"0x{tva:x}", "disasm": elf.disasm(tva, 20)})
+    deep["getRegion_chain"]["gdbs_callees"] = gdbs_callees
+
+    # Check ALL callers of ci->vtable[30] (0xf0) in ClientInstance area to confirm how MC uses getRegion()!
+    ci_slot30_uses = []
+    sraw = elf.read(0x09B60000, 0x40000) or b""
+    for o in range(0, len(sraw) - 48, 4):
+        w = struct.unpack_from("<I", sraw, o)[0]
+        if (w & 0xFFFFFC00) == 0xF9407800:  # ldr xN, [xM, #0xf0] (slot 30)
+            rn = w & 0x1F
+            w1 = struct.unpack_from("<I", sraw, o + 4)[0]
+            if w1 == (0xD63F0000 | (rn << 5)):
+                cva = 0x09B60000 + o
+                ci_slot30_uses.append({"at": f"0x{cva:x}", "disasm": elf.disasm(cva - 4, 14)})
+                if len(ci_slot30_uses) >= 10:
+                    break
+    deep["ci_slot30_call_samples"] = ci_slot30_uses
+
+    # D3) Full trace of BlockSource::isSolidBlockingBlock -> getBlock -> Block::isSolidBlockingBlock -> 0x10926fd0!
+    deep["block_solid_chain"] = {
+        "slot54_thunk_0x10373c18": elf.disasm(0x10373C18, 8),
+        "slot55_impl_0x10373bb8": elf.disasm(0x10373BB8, 25),
+        "slot2_getBlock_0x10371934": elf.disasm(0x10371934, 42),
+        "block_isSolidBlockingBlock_0x109f9494": elf.disasm(0x109F9494, 10),
+        "blockLegacy_isSolidBlockingBlock_0x10926fd0": elf.disasm(0x10926FD0, 40),
+        "slot54_direct_callers": find_direct_callers(0x10373C18, 12),
+    }
+    # Follow any branch/call inside 0x10926fd0!
+    bl_raw = elf.read(0x10926FD0, 40 * 4) or b""
+    bl_callees = []
+    for o in range(0, len(bl_raw), 4):
+        w = struct.unpack_from("<I", bl_raw, o)[0]
+        if (w & 0x7C000000) == 0x14000000:
+            imm = w & 0x03FFFFFF
+            if imm & (1 << 25):
+                imm -= 1 << 26
+            tva = 0x10926FD0 + o + imm * 4
+            if elf.is_exec_va(tva):
+                bl_callees.append({"at": f"+0x{o:x}", "target": f"0x{tva:x}", "disasm": elf.disasm(tva, 24)})
+        if w == 0xD65F03C0:
+            break
+    deep["block_solid_chain"]["blockLegacy_callees"] = bl_callees
+
+    # D4) Resolve FMOD PLT stubs in libminecraftpe.so and disassemble ALL their callers!
+    # Parse DT_JMPREL (23) + DT_PLTRELSZ (2) -> map symbol_name -> GOT_va -> PLT_va -> callers!
+    jmprel_va = (elf.dyn_tags.get(23) or [0])[0]
+    pltrelsz = (elf.dyn_tags.get(2) or [0])[0]
+    symtab_va = (elf.dyn_tags.get(6) or [0])[0]
+    strtab_va = (elf.dyn_tags.get(5) or [0])[0]
+    strsz = (elf.dyn_tags.get(10) or [0])[0]
+    wanted_fmod = {
+        "_ZN4FMOD6System9playSoundEPNS_5SoundEPNS_12ChannelGroupEbPPNS_7ChannelE",
+        "_ZN4FMOD14ChannelControl15set3DAttributesEPK11FMOD_VECTORS3_",
+        "_ZN4FMOD6System23set3DListenerAttributesEiPK11FMOD_VECTORS3_S3_S3_",
+        "_ZN4FMOD6System11createSoundEPKcjP22FMOD_CREATESOUNDEXINFOPPNS_5SoundE",
+        "_ZN4FMOD6System12createStreamEPKcjP22FMOD_CREATESOUNDEXINFOPPNS_5SoundE",
+        "_ZN4FMOD5Sound7setModeEj",
+        "_ZN4FMOD14ChannelControl7getModeEPj",
+        "_ZN4FMOD6System21getMasterChannelGroupEPPNS_12ChannelGroupE",
+        "_ZN4FMOD6System4initEijPv",
+    }
+    got_to_sym: Dict[int, str] = {}
+    if jmprel_va and pltrelsz and symtab_va and strtab_va:
+        joff = elf.va_to_off(jmprel_va)
+        syoff = elf.va_to_off(symtab_va)
+        stoff = elf.va_to_off(strtab_va)
+        if joff is not None and syoff is not None and stoff is not None:
+            st_buf = elf.mm[stoff : stoff + strsz]
+            for pos in range(joff, joff + pltrelsz, 24):
+                r_off, r_info, _add = struct.unpack_from("<QQq", elf.mm, pos)
+                sym_idx = r_info >> 32
+                st_name = struct.unpack_from("<I", elf.mm, syoff + sym_idx * 24)[0]
+                end = st_buf.find(b"\x00", st_name)
+                nm = st_buf[st_name:end].decode("utf-8", "replace")
+                if nm in wanted_fmod:
+                    got_to_sym[r_off] = nm
+    # Map GOT -> PLT stub by scanning .plt section!
+    sym_to_plt: Dict[str, int] = {}
+    for sec in elf.sections:
+        if sec["name"] == ".plt" and sec["size"]:
+            pva = sec["addr"]
+            poff = sec["offset"]
+            for o in range(0, sec["size"] - 15, 4):
+                w0, w1, _w2, w3 = struct.unpack_from("<4I", elf.mm, poff + o)
+                # adrp x16, page ; ldr x17, [x16, #off] ; add x16, x16, #off ; br x17
+                if (w0 & 0x9F00001F) == 0x90000010 and (w1 & 0xFFC003FF) == 0xF9400211 and w3 == 0xD61F0220:
+                    immlo = (w0 >> 29) & 3
+                    immhi = (w0 >> 5) & 0x7FFFF
+                    imm = (immhi << 2) | immlo
+                    if imm & (1 << 20):
+                        imm -= 1 << 21
+                    page = ((pva + o) & ~0xFFF) + (imm << 12)
+                    ldr_off = ((w1 >> 10) & 0xFFF) * 8
+                    got_addr = page + ldr_off
+                    if got_addr in got_to_sym:
+                        sym_to_plt[got_to_sym[got_addr]] = pva + o
+    fmod_callers: Dict[str, Any] = {}
+    for nm, plt_va in sorted(sym_to_plt.items()):
+        callers = find_direct_callers(plt_va, 12)
+        # Expand disassembly around each caller (36 instructions)
+        rich = []
+        for c in callers:
+            cva = int(c["caller_va"], 16)
+            rich.append({
+                "caller_va": c["caller_va"],
+                "kind": c["kind"],
+                "disasm_around": elf.disasm(cva - 48, 30),
+            })
+        fmod_callers[nm] = {"plt_va": f"0x{plt_va:x}", "caller_count": len(callers), "callers": rich}
+    deep["fmod_plt_callers"] = fmod_callers
+
+    # D5) Dump ALL accepted hits of simulate_anchor_2660 so we can make resolveByAnchor unique (hits == 1)!
+    # Re-collect all accepted anchor hits with next 8 insns after anchor
+    all_acc = []
+    core_tail = bytes([0xD0, 0x3B, 0xD5, 0xF3, 0x03, 0x00, 0xAA, 0xF4, 0x03, 0x01, 0x2A])
+    for s in elf.exec_loads:
+        buf = elf.mm[s["offset"] : s["offset"] + s["filesz"]]
+        pos = 1
+        while True:
+            idx = buf.find(core_tail, pos)
+            if idx < 0:
+                break
+            i = idx - 1
+            pos = idx + 1
+            if (buf[i] & 0xF0) != 0x50:
+                continue
+            if not (i + 28 <= len(buf) and buf[i+15] == 0xF9 and buf[i+19] == 0xF8 and buf[i+23] == 0xF9 and buf[i+27] == 0xF9):
+                continue
+            for back in (4, 8, 12, 16):
+                if i < back + 4:
+                    break
+                ins = i - back
+                if buf[ins + 3] == 0x91 and buf[ins] == 0xFD and (buf[ins + 1] & 0x03) == 0x03:
+                    st = ins
+                    pairs = 0
+                    while st >= 4 and buf[st - 1] in (0xA9, 0x6D):
+                        pairs += 1
+                        st -= 4
+                    if 2 <= pairs <= 12:
+                        ava = s["vaddr"] + i
+                        eva = s["vaddr"] + st
+                        all_acc.append({
+                            "entry": f"0x{eva:x}",
+                            "anchor": f"0x{ava:x}",
+                            "back": back,
+                            "pairs": pairs,
+                            "reg": f"0x{buf[i]:02X}",
+                            "sub_sp_word": elf.disasm(ava - 4, 1),
+                            "post_anchor_8": elf.disasm(ava + 12, 8),
+                        })
+                    break
+    deep["all_21_accepted_anchors"] = all_acc
+
     return {
         "build_id": elf.build_id(),
         "comment": elf.comment(),
@@ -1320,6 +1592,7 @@ def audit_minecraftpe(elf: Elf64) -> Dict[str, Any]:
         "client_update_discovery": ci_update_discovery,
         "actor_audit": actor_audit,
         "blocksource_audit": bs_audit,
+        "deep": deep,
     }
 
 
