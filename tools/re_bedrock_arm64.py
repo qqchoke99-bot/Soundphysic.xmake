@@ -271,7 +271,10 @@ class Elf64Image:
         self.cs = Cs(CS_ARCH_ARM64, CS_MODE_ARM) if Cs else None
 
     def close(self) -> None:
-        self.mm.close()
+        try:
+            self.mm.close()
+        except BufferError:
+            pass
         self.fh.close()
 
     def _decode_sleb128(self, buf: memoryview, pos: int) -> Tuple[int, int]:
