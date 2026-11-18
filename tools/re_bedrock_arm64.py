@@ -38,41 +38,95 @@ UA = (
 
 
 def resolve_mediafire_direct_url(page_url: str) -> str:
-    html = subprocess.check_output(
-        ["curl", "-fsSL", "-L", "--retry", "3", "-A", UA, page_url],
-    ).decode("utf-8", errors="replace")
-
     def extract(doc: str) -> Optional[str]:
+        # 1) data-scrambled-url (base64 direct download URL used by MediaFire)
+        for m in re.finditer(r'data-scrambled-url=["\']([A-Za-z0-9+/=]{16,})["\']', doc):
+            try:
+                decoded = base64.b64decode(m.group(1)).decode("utf-8", errors="replace")
+                if decoded.startswith("http"):
+                    return decoded
+            except Exception:
+                pass
+        # 2) Direct download*.mediafire.com URL anywhere in HTML/JS
         for pat in (
             r'id=["\']downloadButton["\'][^>]*href=["\'](https?://download[^"\']+)["\']',
             r'href=["\'](https?://download[^"\']+)["\'][^>]*id=["\']downloadButton["\']',
-            r'href=["\'](https?://download\d*\.mediafire\.com/[^"\']+)["\']',
+            r'(https?://download\d*\.mediafire\.com/[^\s"\'<>\\]+)',
         ):
             m = re.search(pat, doc, re.I)
             if m:
                 return m.group(1).replace("&amp;", "&")
-        m = re.search(r'data-scrambled-url=["\']([A-Za-z0-9+/=]+)["\']', doc)
-        if m:
-            decoded = base64.b64decode(m.group(1)).decode("utf-8", errors="replace")
-            if decoded.startswith("http"):
-                return decoded
+        # 3) Any base64 string inside JS decoding to https://download*.mediafire.com/...
+        for m in re.finditer(r'["\'](aHR0cHM6Ly9kb3dubG9hZ[A-Za-z0-9+/=]+)["\']', doc):
+            try:
+                decoded = base64.b64decode(m.group(1)).decode("utf-8", errors="replace")
+                if "mediafire.com/" in decoded:
+                    return decoded
+            except Exception:
+                pass
         return None
 
+    cookie_jar = "/tmp/mf_cookies.txt"
+    html = subprocess.check_output(
+        ["curl", "-sSL", "-c", cookie_jar, "-b", cookie_jar, "--retry", "3", "-A", UA, page_url],
+    ).decode("utf-8", errors="replace")
     url = extract(html)
     if url:
         return url
 
-    # Secondary check: follow any dynamic download_link reload path in page HTML
-    m2 = re.search(r'(https?://www\.mediafire\.com/file[^"\'\s<>]+dkey=[^"\'\s<>]+)', html)
+    # Follow dynamic dkey reload link if MediaFire served a pre-landing page
+    m2 = re.search(r'(https?://www\.mediafire\.com/file[^\s"\'<>]+dkey=[^\s"\'<>]+)', html)
     if m2:
         html2 = subprocess.check_output(
-            ["curl", "-fsSL", "-L", "--retry", "3", "-A", UA, m2.group(1)],
+            [
+                "curl",
+                "-sSL",
+                "-c",
+                cookie_jar,
+                "-b",
+                cookie_jar,
+                "--retry",
+                "3",
+                "-A",
+                UA,
+                m2.group(1).replace("&amp;", "&"),
+            ],
         ).decode("utf-8", errors="replace")
         url = extract(html2)
         if url:
             return url
 
-    raise RuntimeError(f"Could not extract direct download link from {page_url} (len={len(html)})")
+    # Fallback: render DOM via preinstalled headless Chrome on ubuntu-latest
+    for chrome in ("google-chrome", "chromium-browser", "chromium"):
+        res = subprocess.run(["which", chrome], capture_output=True)
+        if res.returncode == 0:
+            proc = subprocess.run(
+                [
+                    chrome,
+                    "--headless=new",
+                    "--no-sandbox",
+                    "--disable-gpu",
+                    "--disable-dev-shm-usage",
+                    f"--user-agent={UA}",
+                    "--virtual-time-budget=8000",
+                    "--dump-dom",
+                    page_url,
+                ],
+                capture_output=True,
+                timeout=45,
+            )
+            dom = proc.stdout.decode("utf-8", errors="replace")
+            url = extract(dom)
+            if url:
+                return url
+            snippet = re.sub(r"\s+", " ", dom[:600])
+            print(f"[dl] chrome dom len={len(dom)} head={snippet!r}", file=sys.stderr, flush=True)
+            break
+
+    dl_tags = re.findall(r"<a[^>]*download[^>]*>", html, re.I)[:5]
+    raise RuntimeError(
+        f"Could not extract direct link from {page_url} (html_len={len(html)}, tags={dl_tags!r})"
+    )
 
 
 def download_mediafire(page_url: str, dest: Path) -> Dict[str, object]:

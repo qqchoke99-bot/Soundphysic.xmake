@@ -28,18 +28,32 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
+          emit_err() {
+            python3 - "$1" <<'PY'
+          import pathlib, sys
+          txt = pathlib.Path(sys.argv[1]).read_text(errors="replace")[-3500:]
+          enc = txt.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          print(f"::error title=AuditFailure::{enc}")
+          PY
+          }
           mkdir -p /tmp/re2660 out-report
           python3 tools/re_bedrock_arm64.py \
             --fmod-url "https://www.mediafire.com/file/bpvffprb2rak9vt/libfmod.so/file" \
             --mc-url "https://www.mediafire.com/file/6u52an5lkwhcp4d/libminecraftpe.so/file" \
             --workdir /tmp/re2660 \
             --output out-report/re-26-60.json \
-            --summary out-report/re-26-60.md
+            --summary out-report/re-26-60.md > out-report/run.log 2>&1 || {
+              rm -rf /tmp/re2660
+              cat out-report/run.log
+              emit_err out-report/run.log
+              exit 1
+            }
           rm -rf /tmp/re2660
+          cat out-report/run.log
 
           gzip -9 -c out-report/re-26-60.json > out-report/re-26-60.json.gz
-          python3 - "${{ github.repository }}" <<'PY'
+          python3 - "${{ github.repository }}" <<'PY' || { exit 1; }
           import base64, json, pathlib, subprocess, sys
           repo = sys.argv[1]
           out = {}
