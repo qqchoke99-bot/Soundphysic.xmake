@@ -1,0 +1,54 @@
+name: Audit Bedrock 26.62 ARM64
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'arena/**'
+    paths:
+      - 'tools/audit_26_62.py'
+      - '.github/workflows/re-26-62.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  audit-26-62:
+    name: Reverse-Engineer Bedrock 26.62 arm64-v8a
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Capstone
+        run: python3 -m pip install --quiet capstone
+
+      - name: Download & Audit 26_62_lib.zip (in /tmp only)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 tools/audit_26_62.py \
+            --zip-url "https://www.mediafire.com/file/h0ul6xuaghksgqm/26_62_lib.zip/file" \
+            --workdir /tmp/re2662 \
+            --output /tmp/re2662/report.json \
+            --summary /tmp/re2662/summary.md
+
+          python3 - "${{ github.repository }}" <<'PY'
+          import base64, json, pathlib, subprocess, sys
+          repo = sys.argv[1]
+          out = {}
+          for key, path in [
+              ("report.json", pathlib.Path("/tmp/re2662/report.json")),
+              ("summary.md", pathlib.Path("/tmp/re2662/summary.md")),
+          ]:
+              raw = path.read_bytes()
+              payload = json.dumps({"content": base64.b64encode(raw).decode(), "encoding": "base64"})
+              res = subprocess.run(
+                  ["gh", "api", f"repos/{repo}/git/blobs", "--method", "POST", "--input", "-"],
+                  input=payload.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+              )
+              out[key] = {"blob_sha": json.loads(res.stdout.decode())["sha"], "size": len(raw)}
+          print(f"::notice title=RE2662::{json.dumps(out)}")
+          PY
+          rm -rf /tmp/re2662
