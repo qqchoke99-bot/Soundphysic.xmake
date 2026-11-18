@@ -1,92 +1,113 @@
 #pragma once
 
-// Bedrock 1.26.60+ ("Newer Support") AArch64 signatures, verified offsets, and
-// forward-compatible runtime vtable/instruction verifiers.
+// Bedrock 1.26.60 / 1.26.62+ ("Newer Support") AArch64 signatures, verified
+// offsets, and forward-compatible runtime vtable/instruction verifiers.
 //
-// Ground-truth verified against Minecraft Bedrock 1.26.60 Android arm64-v8a:
-//   * libminecraftpe.so (342,231,392 B, SHA-256 4e7f97ec...763e3a7c4, NDK Clang 19.0.1,
-//     16 KiB PT_LOAD alignment)
-//   * libfmod.so (1,179,776 B, Build ID 4b8a6d0f35523701689a1db408d649a9, 18/18 SPZR
-//     exports and 216 B FMOD_DSP_DESCRIPTION ABI identical)
+// Ground-truth verified against BOTH Minecraft Bedrock 1.26.60 and 1.26.62
+// Android arm64-v8a runtime binaries (and cross-checked against IClientInstance,
+// ClientInstance, BlockSource, and Actor C++ declarations):
+//   * 1.26.60 libminecraftpe.so (342,231,392 B, SHA-256 4e7f97ec...763e3a7c4, Clang/LLD 19.0.1)
+//   * 1.26.62 libminecraftpe.so (342,231,392 B, SHA-256 4de40e1d...65283d8, Clang/LLD 19.0.1,
+//     Build ID c60fa32908019eecae39ebfe7bac5755dc35cde2)
+//   * 1.26.60 & 1.26.62 libfmod.so (1,179,776 B, Build ID 4b8a6d0f35523701689a1db408d649a9,
+//     identical to 1.26.52; all FMOD exports & 216 B FMOD_DSP_DESCRIPTION SDK 110 intact)
 //
-// Verified 1.26.60 shifts relative to 1.26.52 (OG):
-//   1. ClientInstance::update(bool) @ RVA 0x09b6ed98: 5 callee-saved STP pairs +
-//      `MRS X23, TPIDR_EL0` (`57 D0 3B D5`, was X25 `59` with 6 pairs in 1.26.52).
-//   2. ClientInstance primary vtable (0x1388fe70) shifted by -1 slot:
-//        - slot 30 (+0xF0) = ClientInstance::getRegion()       @ RVA 0x09b7f57c
-//        - slot 31 (+0xF8) = ClientInstance::getLocalPlayer()  @ RVA 0x09b7f610
-//        - slot 32 (+0x100)= void stub (`RET`)                 @ RVA 0x09b7f680
-//   3. Actor::mStateVectorComponent shifted +0x20 from +0x208 to +0x228:
-//        - Actor/LocalPlayer vtable slot 13 (+0x68) @ RVA 0x0fd8e62c:
+// Verified 1.26.60 / 1.26.62 breaking changes relative to 1.26.52 (OG):
+//   1. `virtual bool ClientInstance::update(bool isInitFinished, bool allowGameUpdate)`
+//      (primary vtable slot 24, +0xC0; 1.26.60 @ RVA 0x09b7b278 [vt 0x1388fe70],
+//      1.26.62 @ RVA 0x09b7b338 [vt 0x138904b0]):
+//        - Gained a second bool parameter (`w2 = allowGameUpdate`) and returns `bool` (`w0`).
+//        - Opens with `str d8, [sp, #-0x70]!` + 6 GPR STPs + `add x29, sp, #0x10` +
+//          `sub sp, sp, #0x4c0` + `mrs x25, tpidr_el0` + saves `(w2, w1, x0)` (zero
+//          PC-relative instructions in the first 68 bytes; non-sret; zero FP params).
+//        - Note: RVA 0x09b6ed98 (26.60) / 0x09b6ee58 (26.62) was a non-virtual UI screen
+//          callback, NOT `ClientInstance::update`, so 0.1.9.6 never ticked the frame loop.
+//   2. ClientInstance primary vtable shifted by -1 slot vs 1.26.52:
+//        - slot 24 (+0xC0)  = ClientInstance::update(bool, bool) @ 0x09b7b278 / 0x09b7b338
+//        - slot 30 (+0xF0)  = ClientInstance::getRegion()        @ 0x09b7f57c / 0x09b7f63c
+//        - slot 31 (+0xF8)  = ClientInstance::getLocalPlayer()   @ 0x09b7f610 / 0x09b7f6d0
+//        - slot 32 (+0x100) = setupPrimaryClientEditorManager()  @ 0x09b7f680 / 0x09b7f740 (`RET`)
+//   3. Actor::mBuiltInComponents.mStateVectorComponent shifted +0x20 from +0x208 to +0x228:
+//        - Actor/Player/LocalPlayer slot 13 (+0x68) @ 0x0fd8e62c (26.60) / 0x0fd8ed18 (26.62):
 //            `ldr x8, [x0, #0x228]; ldp s0, s1, [x8]; ldr s2, [x8, #8]; ret`
-//        - Actor/LocalPlayer vtable slot 23 (+0xb8) @ RVA 0x0fd9b858:
+//        - Actor/Player/LocalPlayer slot 23 (+0xB8) @ 0x0fd9b858 (26.60) / 0x0fd9bf44 (26.62):
 //            `ldr x8, [x0, #0x228]; ... str w9, [x8, #0x20]; str x10, [x8, #0x18]; ret`
-//        - StateVectorComponent::mPos remains 3x IEEE-754 float (12 B) at +0x00,
-//          mPosPrev at +0x0C, mPosDelta at +0x18.
-//   4. BlockSource::isSolidBlockingBlock(BlockPos const&) @ RVA 0x1037352c (hits == 1):
-//        forwards `(this, pos.x, pos.y, pos.z)` to BlockSource primary vtable
-//        (0x13d6dcd0) slot 55 (+0x1B8) @ RVA 0x103734cc -> Block::isSolidBlockingBlock.
+//        - StateVectorComponent layout unchanged: mPos +0x00, mPosPrev +0x0C, mPosDelta +0x18.
+//   4. BlockSource::isSolidBlockingBlock(BlockPos const&) (slot 54, +0x1B0)
+//      @ 0x1037352c (26.60) / 0x10373c18 (26.62):
+//        - Forwards `(this, pos.x, pos.y, pos.z)` to slot 55 (+0x1B8) @ 0x103734cc / 0x10373bb8
+//          -> slot 2 `getBlock` @ 0x10371934 -> `Block::isSolidBlockingBlock`.
 //
-// Zero-crash 26.60+ forward-compatibility guarantees:
+// Zero-crash 26.60+ / 26.62+ / 26.70+ forward-compatibility guarantees:
+//   * `ClientInstance::update(bool, bool)` is resolved BOTH by exact signature variants
+//     (covering unhooked and 4 B / 8 B / 12 B / 16 B GlossHook X18 Scudo-TBI / 20 B
+//     pre-existing detour stubs) AND cross-verified against the RTTI-anchored primary
+//     `ClientInstance` vtable (slot 24, tracking slot shifts relative to `getRegion`),
+//     so a non-virtual lookalike can NEVER hijack the frame hook and future Clang
+//     instruction rescheduling still resolves cleanly.
+//   * Detour forwards `(x0, x1, x2, x3, x4)` and returns the full 64-bit `x0` untouched,
+//     preserving `isInitFinished` (`w1`), `allowGameUpdate` (`w2`), and the `bool` return (`w0`).
 //   * Every signature table requires exact uniqueness (`hits == 1`); ambiguity refuses.
-//   * ClientInstance::update patterns accept 8..4 store pairs and any callee-saved
-//     TPIDR_EL0 register (x16..x31, `5? D0 3B D5`), plus generalized anchor fallback.
-//   * ClientInstance getRegion/getLocalPlayer resolve both by direct signature and by
-//     cross-checked `[slot - 1, slot]` vtable adjacency, rejecting self-aliasing and
-//     bare `RET` stubs so getRegion can NEVER return LocalPlayer* on future slot shifts.
-//   * Actor::mStateVectorComponent is auto-decoded read-only from live LocalPlayer
-//     vtable instructions (`getPosition` + `setPosDelta`/`getPosPrev`), tracking future
-//     Actor struct offset or vtable slot shifts automatically without speculative calls.
-//   * BlockSource::isSolidBlockingBlock's target vtable slot is decoded read-only from
-//     the matched thunk and checked on every live BlockSource vtable before binding.
+//   * `getRegion` / `getLocalPlayer`, `Actor::mStateVectorComponent`, and `BlockSource`
+//     vtable slots are all verified read-only before calling or binding.
 
 #include <cstddef>
 #include <cstdint>
 
 namespace sprbedrock::bedrock::newer2660 {
 
-inline constexpr std::size_t kDefaultGetRegionSlot = 30;
-inline constexpr std::size_t kDefaultGetLocalPlayerSlot = 31;
+inline constexpr std::size_t kDefaultClientUpdateSlot = 24;    // +0xC0: bool update(bool, bool)
+inline constexpr std::size_t kDefaultGetRegionSlot = 30;       // +0xF0: BlockSource* getRegion()
+inline constexpr std::size_t kDefaultGetLocalPlayerSlot = 31;  // +0xF8: LocalPlayer* getLocalPlayer() const
+inline constexpr std::size_t kUpdateToRegionSlotDelta =
+    kDefaultGetRegionSlot - kDefaultClientUpdateSlot;          // 6 slots
 inline constexpr std::size_t kDefaultActorStateVectorOffset = 0x228;
 inline constexpr std::size_t kDefaultBlockSolidVtableSlot = 55; // +0x1B8
 
-// Ordered strictly LONGEST store-pair prefix (8) -> SHORTEST (4) so a shorter
-// variant never suffix-matches +4 bytes inside a longer prologue, followed by
-// arm64::normalizeFunctionEntry() to rewind over any leading SUB SP / PACIASP
-// or pre-existing launcher/mod detour stub.
+// Ordered strictly LONGEST prefix -> SHORTEST prefix, followed by
+// `arm64::normalizeFunctionEntry()` to rewind over leading `STR D8, [SP, #-0x70]!`,
+// `STP`, `SUB SP`, `PACIASP`, or any pre-existing 4 B..20 B inline detour stub.
+// Every active variant below is verified `hits == 1` across the entire 325.6 MiB
+// executable segment of BOTH 1.26.60 (@ 0x09b7b278) and 1.26.62 (@ 0x09b7b338).
 inline constexpr const char* kClientUpdatePatterns[] = {
-    // 8 store pairs (26.60+ forward compatibility)
-    "? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 "
-    "FD 03 00 91 ? ? ? D1 5? D0 3B D5 F3 03 00 AA F4 03 01 2A "
-    "? ? ? F9 ? ? ? F8 ? ? ? F9 ? ? ? F9",
-    // 7 store pairs
-    "? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 "
-    "FD 03 00 91 ? ? ? D1 5? D0 3B D5 F3 03 00 AA F4 03 01 2A "
-    "? ? ? F9 ? ? ? F8 ? ? ? F9 ? ? ? F9",
-    // 6 store pairs
-    "? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 "
-    "FD 03 00 91 ? ? ? D1 5? D0 3B D5 F3 03 00 AA F4 03 01 2A "
-    "? ? ? F9 ? ? ? F8 ? ? ? F9 ? ? ? F9",
-    // 5 store pairs — exact verified 1.26.60 primary (@ RVA 0x09b6ed98, hits == 1)
-    "? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 "
-    "FD 03 00 91 ? ? ? D1 57 D0 3B D5 F3 03 00 AA F4 03 01 2A "
-    "? ? ? F9 ? ? ? F8 ? ? ? F9 ? ? ? F9",
-    // 5 store pairs — register-agnostic TPIDR_EL0 (also verified hits == 1 on 1.26.60)
-    "? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 "
-    "FD 03 00 91 ? ? ? D1 5? D0 3B D5 F3 03 00 AA F4 03 01 2A "
-    "? ? ? F9 ? ? ? F8 ? ? ? F9 ? ? ? F9",
-    // 4 store pairs (26.60+ forward compatibility if Clang spills one fewer pair)
-    "? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 "
-    "FD 03 00 91 ? ? ? D1 5? D0 3B D5 F3 03 00 AA F4 03 01 2A "
-    "? ? ? F9 ? ? ? F8 ? ? ? F9 ? ? ? F9",
+    // [0] Exact 1.26.60 & 1.26.62 primary (@ 0x09b7b278 / 0x09b7b338, +0x00):
+    //     STR Dd,[SP,#-0x70]! + 6 GPR STPs + ADD X29,SP,#0x10 + SUB SP,SP,#imm +
+    //     MRS Xn,TPIDR_EL0 + MOV Wn,#0xc0de + MOV Wa,W2 + LDR canary +
+    //     MOV Wb,W1 + MOV Xc,X0 + MOVK Wn,#0xdead,LSL #16
+    "E? 0F 1? FC FD 7B 01 A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 "
+    "FD 43 00 91 FF ? ? D1 5? D0 3B D5 ? 1B 98 52 F? 03 02 2A ? 1? 40 F9 "
+    "F? 03 01 2A F? 03 00 AA ? D5 BB 72",
+    // [1] 6 GPR STPs from [SP,#0x10] (+0x04 -> rewinds -4 B over STR D / STP D,D /
+    //     SUB SP opener or a pre-existing 4 B `B imm26` near-island detour stub)
+    "FD 7B 01 A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 "
+    "FD 43 00 91 FF ? ? D1 5? D0 3B D5 ? 1B 98 52 F? 03 02 2A ? 1? 40 F9 "
+    "F? 03 01 2A F? 03 00 AA ? D5 BB 72",
+    // [2] Non-FP-spill forward-compat: STP X29,X30,[SP,#-N]! + 5 GPR STPs + MOV X29,SP
+    "FD 7B B? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 "
+    "FD 03 00 91 FF ? ? D1 5? D0 3B D5 ? 1B 98 52 F? 03 02 2A ? 1? 40 F9 "
+    "F? 03 01 2A F? 03 00 AA ? D5 BB 72",
+    // [3] 3 surviving GPR STPs (+0x10 -> chains cleanly onto 8 B, 12 B, and 16 B
+    //     GlossHook X18 Scudo-TBI / Dobby X17 / ShadowHook X16 detour stubs, rewinding
+    //     -16 B to exact entry; also covers shorter future prologues)
+    "? ? ? A9 ? ? ? A9 ? ? ? A9 "
+    "FD ?3 00 91 FF ? ? D1 5? D0 3B D5 ? 1B 98 52 F? 03 02 2A ? 1? 40 F9 "
+    "F? 03 01 2A F? 03 00 AA ? D5 BB 72",
+    // [4] 2 surviving GPR STPs (+0x14 -> chains cleanly onto 20 B MOVZ+3xMOVK+BR or
+    //     GlossHook Jump128 detour stubs, rewinding -20 B to exact entry)
+    "? ? ? A9 ? ? ? A9 "
+    "FD ?3 00 91 FF ? ? D1 5? D0 3B D5 ? 1B 98 52 F? 03 02 2A ? 1? 40 F9 "
+    "F? 03 01 2A F? 03 00 AA ? D5 BB 72",
+    // [5] Relaxed 2-STP tail tolerating scheduler changes around the canary load
+    "? ? ? A9 ? ? ? A9 "
+    "FD ?3 00 91 FF ? ? D1 5? D0 3B D5 ? ? ? ? F? 03 02 2A ? ? ? F9 "
+    "F? 03 01 2A F? 03 00 AA ? D5 BB 72",
 };
 inline constexpr std::size_t kClientUpdatePatternCount =
     sizeof(kClientUpdatePatterns) / sizeof(kClientUpdatePatterns[0]);
 
-// ClientInstance::getLocalPlayer() const (@ RVA 0x09b7f610, slot 31 in 1.26.60).
-// Preserves `94` on the final `BL LocalPlayer::tryGetFromEntity` so it does not
-// collide with ClientInstance::getCameraEntity() (slot 41 @ 0x09b8659c, which
-// calls Actor::tryGetFromEntity via `95`).
+// ClientInstance::getLocalPlayer() const (slot 31: 0x09b7f610 in 26.60, 0x09b7f6d0 in 26.62).
+// Preserves `94` on the final `BL LocalPlayer::tryGetFromEntity` so it does not collide
+// with ClientInstance::getCameraTargetActor() (slot 41 @ 0x09b8659c / 0x09b8665c, `95`).
 inline constexpr const char* kGetLocalPlayerPatterns[] = {
     "? ? ? D1 ? ? ? A9 ? ? ? F9 ? ? ? 91 53 D0 3B D5 E8 03 00 AA "
     "? ? ? 91 ? ? ? F9 ? ? ? 91 ? ? ? F8 ? ? ? 95 ? ? ? 91 ? ? ? 95 "
@@ -98,16 +119,14 @@ inline constexpr const char* kGetLocalPlayerPatterns[] = {
 inline constexpr std::size_t kGetLocalPlayerPatternCount =
     sizeof(kGetLocalPlayerPatterns) / sizeof(kGetLocalPlayerPatterns[0]);
 
-// ClientInstance::getRegion() (@ RVA 0x09b7f57c, slot 30 in 1.26.60).
-// Locks mLocalPlayer WeakRef -> Actor::tryGetFromEntity -> null check (`CBZ X0`) ->
+// ClientInstance::getRegion() (slot 30: 0x09b7f57c in 26.60, 0x09b7f63c in 26.62).
+// Locks mLocalPlayer WeakRef (+0x240) -> Actor::tryGetFromEntity -> CBZ X0 ->
 // stack-canary check -> frame restore -> tail-call `B Actor::getDimensionBlockSource`.
 inline constexpr const char* kGetRegionPatterns[] = {
-    // Verified 1.26.60 primary (@ RVA 0x09b7f57c)
     "? ? ? D1 ? ? ? A9 ? ? ? F9 ? ? ? 91 5? D0 3B D5 E8 03 00 AA "
     "? ? ? 91 ? ? ? F9 ? ? ? 91 ? ? ? F8 ? ? ? 9? ? ? ? 91 ? ? ? 9? "
     "A0 01 00 36 ? ? ? 91 21 00 80 52 ? ? ? 9? 20 01 00 B4 "
     "? ? ? F9 ? ? ? F8 ? ? ? EB ? ? ? 54 ? ? ? A9 ? ? ? F9 ? ? ? 91 ? ? ? 15",
-    // Forward-compatible tail-branch direction (`14`..`17`) and branch offset
     "? ? ? D1 ? ? ? A9 ? ? ? F9 ? ? ? 91 5? D0 3B D5 E8 03 00 AA "
     "? ? ? 91 ? ? ? F9 ? ? ? 91 ? ? ? F8 ? ? ? 9? ? ? ? 91 ? ? ? 9? "
     "? ? ? 36 ? ? ? 91 21 00 80 52 ? ? ? 9? ? ? ? B4 "
@@ -116,21 +135,21 @@ inline constexpr const char* kGetRegionPatterns[] = {
 inline constexpr std::size_t kGetRegionPatternCount =
     sizeof(kGetRegionPatterns) / sizeof(kGetRegionPatterns[0]);
 
-// BlockSource::isSolidBlockingBlock(BlockPos const&) (@ RVA 0x1037352c in 1.26.60).
-// Unpacks `{pos.x, pos.y, pos.z}` from `[X1]` into `(W1, W2, W3)` and tail-calls
-// `BlockSource::isSolidBlockingBlock(int, int, int)` through `this->vtable[#voff]`.
+// BlockSource::isSolidBlockingBlock(BlockPos const&) (slot 54: 0x1037352c in 26.60,
+// 0x10373c18 in 26.62). Unpacks `{pos.x, pos.y, pos.z}` from `[X1]` into `(W1, W2, W3)`
+// and tail-calls `BlockSource::isSolidBlockingBlock(int, int, int)` at `vtable[55]`.
 inline constexpr const char* kBlockSolidPatterns[] = {
-    // Exact verified 1.26.60 schedule + trailing `BR Xn` (hits == 1 @ 0x1037352c)
     "? ? 40 F9 ? ? 40 B9 ? ? 40 29 ? ? ? F9 E1 03 08 2A ? 0? 1F D6",
-    // Classic 5-instruction prefix (also hits == 1 @ 0x1037352c)
     "? ? ? F9 ? ? ? B9 ? ? ? 29 ? ? ? F9 E1 03 08 2A",
-    // Alternative Clang schedule: `LDR Xv,[X0]; LDP W1,W2,[X1]; LDR W3,[X1,#8]; LDR Xfn,[Xv,#off]; BR Xfn`
     "? 00 40 F9 21 08 40 29 23 08 40 B9 ? ? ? F9 ? 0? 1F D6",
-    // Alternative Clang schedule: `LDP W1,W2,[X1]; LDR W3,[X1,#8]; LDR Xv,[X0]; LDR Xfn,[Xv,#off]; BR Xfn`
     "21 08 40 29 23 08 40 B9 ? 00 40 F9 ? ? ? F9 ? 0? 1F D6",
 };
 inline constexpr std::size_t kBlockSolidPatternCount =
     sizeof(kBlockSolidPatterns) / sizeof(kBlockSolidPatterns[0]);
+
+// Exact Itanium C++ ABI typeinfo name for `ClientInstance` (`_ZTS14ClientInstance`).
+inline constexpr const char kClientInstanceZts[] = "14ClientInstance";
+inline constexpr std::size_t kClientInstanceZtsBytes = sizeof(kClientInstanceZts); // incl. NUL
 
 // --- Pure read-only AArch64 instruction helpers ----------------------------
 
@@ -149,6 +168,242 @@ inline constexpr bool isBareRetStub(std::uint32_t first, std::uint32_t second) n
         return true;
     }
     return false;
+}
+
+// Detects an active AArch64 inline-hook detour stub placed directly AT `entryAddr`
+// (returning 20, 16, 12, 8, or 4 bytes; 0 if unhooked). Handles Scudo TBI `0xb4...`
+// heap pointers and `X18` (GlossHook) as well as Dobby (`X17`) and ShadowHook (`X16`).
+template <typename ReadWordFn>
+inline std::size_t detectDetourStubAtEntry(std::uintptr_t entryAddr,
+                                           ReadWordFn&& readWord) noexcept {
+    if (entryAddr < 0x10000u || (entryAddr & 3u) != 0u) return 0u;
+    auto plausibleTarget = [](std::uint64_t dest) noexcept -> bool {
+        const std::uint64_t u = dest & 0x00FFFFFFFFFFFFFFULL;
+        return u >= 0x10000ULL && (u & 0x00FF000000000000ULL) == 0ULL && (u & 3ULL) == 0ULL;
+    };
+    auto isJumpReg = [](std::uint32_t w, unsigned rt) noexcept -> bool {
+        return rt <= 28u && (w == (0xD61F0000u | (rt << 5)) || w == (0xD65F0000u | (rt << 5)));
+    };
+    auto isSignedSpSave = [](std::uint32_t w) noexcept -> bool {
+        return (w & 0xFFE003E0u) == 0xA90003E0u || (w & 0xFFE003E0u) == 0x6D0003E0u ||
+               (w & 0xFFE003E0u) == 0xAD0003E0u || (w & 0xFFC003E0u) == 0xF90003E0u ||
+               (w & 0xFFC003E0u) == 0xFD0003E0u;
+    };
+
+    std::uint32_t w[5]{};
+    if (!readWord(entryAddr, w[0]) || !readWord(entryAddr + 4u, w[1])) return 0u;
+    const bool have4 = readWord(entryAddr + 8u, w[2]) && readWord(entryAddr + 12u, w[3]);
+    const bool have5 = have4 && readWord(entryAddr + 16u, w[4]);
+
+    // 16 B: `LDR Xt, #8; BR/RET Xt; .quad target` (GlossHook X18, Dobby X17, ShadowHook X16)
+    if (have4 && (w[0] & 0xFFFFFFE0u) == 0x58000040u && isJumpReg(w[1], w[0] & 0x1Fu)) {
+        const std::uint64_t dest =
+            static_cast<std::uint64_t>(w[2]) | (static_cast<std::uint64_t>(w[3]) << 32);
+        if (plausibleTarget(dest)) return 16u;
+    }
+    // 20 B: `MOVZ Xt,#imm0; MOVK Xt,#imm1,LSL#16; MOVK #32; MOVK #48; BR/RET Xt`
+    if (have5 && (w[0] & 0xFFE00000u) == 0xD2800000u) {
+        const unsigned rt = w[0] & 0x1Fu;
+        if ((w[1] & 0xFFE0001Fu) == (0xF2A00000u | rt) &&
+            (w[2] & 0xFFE0001Fu) == (0xF2C00000u | rt) &&
+            (w[3] & 0xFFE0001Fu) == (0xF2E00000u | rt) &&
+            isJumpReg(w[4], rt)) {
+            const std::uint64_t dest =
+                (static_cast<std::uint64_t>((w[0] >> 5) & 0xFFFFu)) |
+                (static_cast<std::uint64_t>((w[1] >> 5) & 0xFFFFu) << 16) |
+                (static_cast<std::uint64_t>((w[2] >> 5) & 0xFFFFu) << 32) |
+                (static_cast<std::uint64_t>((w[3] >> 5) & 0xFFFFu) << 48);
+            if (plausibleTarget(dest)) return 20u;
+        }
+    }
+    // 20 B: `LDR Xt, #12; BR/RET Xt; NOP/BRK/UDF; .quad target`
+    if (have5 && (w[0] & 0xFFFFFFE0u) == 0x58000060u && isJumpReg(w[1], w[0] & 0x1Fu) &&
+        (w[2] == 0xD503201Fu || w[2] == 0u || (w[2] & 0xFFE0001Fu) == 0xD4200000u)) {
+        const std::uint64_t dest =
+            static_cast<std::uint64_t>(w[3]) | (static_cast<std::uint64_t>(w[4]) << 32);
+        if (plausibleTarget(dest)) return 20u;
+    }
+    // 20 B: GlossHook Jump128 (`STP X1,X0,[SP,#-0x10]; LDR X0,#8; BR X0; .quad target`)
+    if (have5 && w[0] == 0xA93F03E1u && w[1] == 0x58000040u && isJumpReg(w[2], 0u)) {
+        const std::uint64_t dest =
+            static_cast<std::uint64_t>(w[3]) | (static_cast<std::uint64_t>(w[4]) << 32);
+        if (plausibleTarget(dest)) return 20u;
+    }
+    // 12 B: `ADRP Xt, page; ADD/LDR Xt, Xt, #off; BR/RET Xt`
+    if (have4 && (w[0] & 0x9F000000u) == 0x90000000u) {
+        const unsigned rt = w[0] & 0x1Fu;
+        const std::uint32_t regPair = (rt << 5) | rt;
+        if (((w[1] & 0xFF8003FFu) == (0x91000000u | regPair) ||
+             (w[1] & 0xFFC003FFu) == (0xF9400000u | regPair)) &&
+            isJumpReg(w[2], rt)) {
+            return 12u;
+        }
+    }
+    // 8 B: `ADRP Xt, page; BR/RET Xt` or `LDR Xt, #imm; BR/RET Xt`
+    if (((w[0] & 0x9F000000u) == 0x90000000u || (w[0] & 0xFF000000u) == 0x58000000u) &&
+        isJumpReg(w[1], w[0] & 0x1Fu)) {
+        return 8u;
+    }
+    // 4 B: `B imm26` displacing a single frame-opening instruction before `[SP, #+off]`
+    if ((w[0] & 0xFC000000u) == 0x14000000u && (w[0] & 0x03FFFFFFu) != 0u &&
+        isSignedSpSave(w[1])) {
+        return 4u;
+    }
+    return 0u;
+}
+
+// Verifies read-only that `fnAddr` has the exact prologue/parameter fingerprint of
+// `ClientInstance::update(bool isInitFinished, bool allowGameUpdate)` (or 1-bool
+// `update(bool)` when `requireSecondBool` is false), even if bytes `+0..+19` were
+// already replaced by another mod's detour stub.
+// Rejects bare `RET` stubs, `X8` sret functions, `X3`/`W3` >=4-arg functions, and
+// 64-bit pointer `X1`/`X2` functions (`frameUpdate`, `startSubClientLateJoin`,
+// `setupClientGame`, `getRegion`, `getLocalPlayer`, `requestLeaveGame`).
+template <typename ReadWordFn>
+inline bool verifyClientUpdateFunction(std::uintptr_t fnAddr,
+                                       bool requireSecondBool,
+                                       ReadWordFn&& readWord,
+                                       std::size_t* existingStubBytesOut = nullptr) noexcept {
+    if (existingStubBytesOut) *existingStubBytesOut = 0u;
+    if (fnAddr < 0x10000u || (fnAddr & 3u) != 0u) return false;
+
+    const std::size_t stubBytes = detectDetourStubAtEntry(fnAddr, readWord);
+    if (stubBytes == 0u) {
+        std::uint32_t w0 = 0, w1 = 0;
+        if (!readWord(fnAddr, w0) || !readWord(fnAddr + 4u, w1)) return false;
+        if (isBareRetStub(w0, w1)) return false;
+    }
+
+    bool sawLargeSubSp = false;
+    bool sawSaveX0 = false;
+    bool sawSaveW1 = false;
+    bool sawSaveW2 = false;
+
+    // Scan from after any entry detour stub through the opening basic block (up to +0x60).
+    for (std::size_t off = stubBytes; off < 0x60u; off += 4u) {
+        std::uint32_t w = 0;
+        if (!readWord(fnAddr + off, w)) return false;
+
+        // Stop at the first call or conditional branch ending the entry block.
+        if ((w & 0xFC000000u) == 0x94000000u || // BL
+            (w & 0xFFFFFC1Fu) == 0xD63F0000u || // BLR
+            (w & 0xFF000010u) == 0x54000000u || // B.cond
+            (w & 0x7E000000u) == 0x34000000u || // CBZ/CBNZ
+            (w & 0x7E000000u) == 0x36000000u) { // TBZ/TBNZ
+            break;
+        }
+        // Early return or tail-call -> far too small to be ClientInstance::update.
+        if (w == 0xD65F03C0u || (w & 0xFC000000u) == 0x14000000u ||
+            (w & 0xFFFFFC1Fu) == 0xD61F0000u) {
+            return false;
+        }
+
+        // Reject indirect-result (`MOV Xd, X8`), 64-bit pointer `X1`/`X2` saves,
+        // and >=4-arg (`X3`/`W3`) functions.
+        if ((w & 0xFFFFFFE0u) == 0xAA0803E0u || // MOV Xd, X8 (sret)
+            (w & 0xFFFFFFE0u) == 0xAA0103E0u || // MOV Xd, X1 (ptr/ref arg1, e.g. frameUpdate)
+            (w & 0xFFFFFFE0u) == 0xAA0203E0u || // MOV Xd, X2 (ptr/ref arg2, e.g. setupClientGame)
+            (w & 0xFFFFFFE0u) == 0xAA0303E0u || // MOV Xd, X3 (startSubClientLateJoin)
+            (w & 0xFFFFFFE0u) == 0x2A0303E0u || // MOV Wd, W3 (4-arg method)
+            (w & 0xFFFFFFE0u) == 0xF9400060u) { // LDR Xt, [X3] (unique_ptr arg3)
+            return false;
+        }
+
+        // 64-bit `SUB SP, SP, #imm12{, LSL #12}` — ClientInstance::update allocates 0x4c0 B.
+        if ((w & 0xFF8003FFu) == 0xD10003FFu) {
+            const std::uint32_t imm12 = (w >> 10) & 0xFFFu;
+            const bool lsl12 = ((w >> 22) & 1u) != 0u;
+            const std::uint32_t bytes = lsl12 ? (imm12 << 12) : imm12;
+            if (bytes >= 0x180u) sawLargeSubSp = true;
+            continue;
+        }
+
+        const unsigned rd = w & 0x1Fu;
+        const bool calleeSaved = (rd >= 19u && rd <= 28u);
+        if (calleeSaved && (w & 0xFFFFFFE0u) == 0xAA0003E0u) sawSaveX0 = true; // MOV Xd, X0
+        if (calleeSaved && (w & 0xFFFFFFE0u) == 0x2A0103E0u) sawSaveW1 = true; // MOV Wd, W1
+        if (calleeSaved && (w & 0xFFFFFFE0u) == 0x2A0203E0u) sawSaveW2 = true; // MOV Wd, W2
+    }
+
+    const bool ok = sawLargeSubSp && sawSaveX0 && sawSaveW1 &&
+                    (!requireSecondBool || sawSaveW2);
+    if (ok && existingStubBytesOut) *existingStubBytesOut = stubBytes;
+    return ok;
+}
+
+struct VtableUpdateResolution {
+    std::uintptr_t address{0};
+    std::size_t slot{kDefaultClientUpdateSlot};
+    std::size_t existingStubBytes{0};
+    bool ok{false};
+};
+
+// Resolves `ClientInstance::update` directly from a primary `ClientInstance` vtable
+// address-point (`_ZTV14ClientInstance + 16`), anchored to `getRegion` (slot 30) and
+// `getLocalPlayer` (slot 31) so future slot insertions/removals in `IClientInstance`
+// are tracked automatically. Refuses cleanly on any ambiguity.
+template <typename ReadSlotFn, typename ReadWordFn, typename IsCodePtrFn>
+inline VtableUpdateResolution resolveClientUpdateFromVtable(
+    std::uintptr_t knownGetRegionFn,
+    std::uintptr_t knownGetLocalPlayerFn,
+    ReadSlotFn&& readSlot,
+    ReadWordFn&& readWord,
+    IsCodePtrFn&& isCodePtr) noexcept {
+    VtableUpdateResolution out{};
+
+    std::size_t anchorRegionSlot = kDefaultGetRegionSlot;
+    for (std::size_t s = 16; s < 56; ++s) {
+        std::uintptr_t fn = 0;
+        if (!readSlot(s, fn) || fn == 0) continue;
+        if (knownGetRegionFn != 0 && fn == knownGetRegionFn) {
+            anchorRegionSlot = s;
+            break;
+        }
+        if (knownGetLocalPlayerFn != 0 && fn == knownGetLocalPlayerFn && s > 0u) {
+            anchorRegionSlot = s - 1u;
+            break;
+        }
+    }
+    if (anchorRegionSlot <= kUpdateToRegionSlotDelta) return out;
+    const std::size_t expected = anchorRegionSlot - kUpdateToRegionSlotDelta; // 24 on 26.60/26.62
+
+    // Pass 0: 2-bool `update(bool, bool)` (1.26.60 / 1.26.62+ exact ABI).
+    // Pass 1: 1-bool `update(bool)` fallback only if Pass 0 found nothing.
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool requireSecondBool = (pass == 0);
+        const std::size_t radius = (pass == 0) ? 3u : 2u;
+
+        // Prefer the exact expected slot first if it verifies cleanly.
+        if (pass == 0) {
+            std::uintptr_t fn = 0;
+            std::size_t stub = 0;
+            if (readSlot(expected, fn) && isCodePtr(fn) &&
+                verifyClientUpdateFunction(fn, true, readWord, &stub)) {
+                out.address = fn;
+                out.slot = expected;
+                out.existingStubBytes = stub;
+                out.ok = true;
+                return out;
+            }
+        }
+
+        const std::size_t lo = expected > radius ? (expected - radius) : 2u;
+        const std::size_t hi = expected + radius;
+        std::size_t hits = 0;
+        VtableUpdateResolution single{};
+        for (std::size_t s = lo; s <= hi && s < anchorRegionSlot; ++s) {
+            std::uintptr_t fn = 0;
+            std::size_t stub = 0;
+            if (!readSlot(s, fn) || !isCodePtr(fn)) continue;
+            if (fn == knownGetRegionFn || fn == knownGetLocalPlayerFn) continue;
+            if (verifyClientUpdateFunction(fn, requireSecondBool, readWord, &stub)) {
+                ++hits;
+                single = VtableUpdateResolution{fn, s, stub, true};
+            }
+        }
+        if (hits == 1u) return single;
+    }
+    return out;
 }
 
 // Decodes `LDR Xd, [X0, #uimm12*8]`.
@@ -216,7 +471,6 @@ inline ActorStateVectorProbe decodeActorStateVectorOffset(
             continue;
         }
 
-        // Read remaining words lazily only for functions starting with `LDR Xd, [X0, #off]`.
         bool have4 = true;
         for (std::size_t j = k + 1; j < k + 4; ++j) {
             if (j >= 2 && !readWord(fn + j * 4u, w[j])) {
@@ -225,11 +479,8 @@ inline ActorStateVectorProbe decodeActorStateVectorOffset(
             }
         }
 
-        // Shape 1 (26.60+ primary, verified slot 13 @ 0x0fd8e62c):
-        //   LDR Xd, [X0, #off]
-        //   LDP S0, S1, [Xd]        (0x2D400400 | (rd << 5))
-        //   LDR S2, [Xd, #8]        (0xBD400802 | (rd << 5))
-        //   RET                     (0xD65F03C0)
+        // Shape 1 (26.60 & 26.62 verified slot 13 `getFiringPos`):
+        //   LDR Xd, [X0, #off]; LDP S0, S1, [Xd]; LDR S2, [Xd, #8]; RET
         if (have4 && rd != 31u &&
             w[k + 1] == (0x2D400400u | (rd << 5)) &&
             w[k + 2] == (0xBD400802u | (rd << 5)) &&
@@ -240,7 +491,7 @@ inline ActorStateVectorProbe decodeActorStateVectorOffset(
             continue;
         }
 
-        // Shape 1b (alternative instruction order: `LDR S2,[Xd,#8]` before `LDP S0,S1,[Xd]`):
+        // Shape 1b (`LDR S2,[Xd,#8]` before `LDP S0,S1,[Xd]`):
         if (have4 && rd != 31u &&
             w[k + 1] == (0xBD400802u | (rd << 5)) &&
             w[k + 2] == (0x2D400400u | (rd << 5)) &&
@@ -251,8 +502,7 @@ inline ActorStateVectorProbe decodeActorStateVectorOffset(
             continue;
         }
 
-        // Shape 2 (`Vec3 const& getPosition() const`: `LDR X0, [X0, #off]; RET`):
-        // Accepted only when cross-confirmed by a companion `+0x0C` / `+0x18..+0x20` accessor.
+        // Shape 2 (`LDR X0, [X0, #off]; RET`), accepted only when cross-confirmed.
         if (rd == 0u && w[k + 1] == 0xD65F03C0u) {
             if (posCount < kMaxCands) {
                 posCands[posCount++] = {off, static_cast<int>(slot), false};
@@ -260,8 +510,7 @@ inline ActorStateVectorProbe decodeActorStateVectorOffset(
             continue;
         }
 
-        // Companion A (`getPosPrev()` / `getPosDelta()` ref):
-        //   `LDR Xd, [X0, #off]; ADD X0, Xd, #0x0C (or #0x18); RET`
+        // Companion A (`LDR Xd, [X0, #off]; ADD X0, Xd, #0x0C|#0x18; RET`):
         if (k + 2 < 8 && readWord(fn + (k + 2) * 4u, w[k + 2]) &&
             w[k + 2] == 0xD65F03C0u && (w[k + 1] & 0xFFC003FFu) == (0x91000000u | (rd << 5))) {
             const std::uint32_t addImm = (w[k + 1] >> 10) & 0xFFFu;
@@ -271,9 +520,8 @@ inline ActorStateVectorProbe decodeActorStateVectorOffset(
             continue;
         }
 
-        // Companion B (`Actor::setPosDelta(Vec3 const&)`, verified slot 23 @ 0x0fd9b858):
-        //   `LDR Xd, [X0, #off]` followed within 5 insns by `STR Wt,[Xd,#0x20]`,
-        //   `STR Xt,[Xd,#0x18]` (or `STP Wt1,Wt2,[Xd,#0x18]`), and `RET`.
+        // Companion B (26.60 & 26.62 verified slot 23 `lerpMotion(Vec3 const&)`):
+        //   `LDR Xd, [X0, #off]` + `STR Wt,[Xd,#0x20]` + `STR Xt/STP Wt,[Xd,#0x18]` + `RET`.
         bool touchDeltaXY = false;
         bool touchDeltaZ = false;
         bool sawRet = false;
@@ -284,11 +532,8 @@ inline ActorStateVectorProbe decodeActorStateVectorOffset(
                 sawRet = true;
                 break;
             }
-            // `STR Xt, [Xd, #0x18]` -> uimm12 = 3 -> 0xF9000C00 | (rd << 5)
             if ((ins & 0xFFFFFFE0u) == (0xF9000C00u | (rd << 5))) touchDeltaXY = true;
-            // `STP Wt1, Wt2, [Xd, #0x18]` -> imm7 = 6 -> 0x29030000 | (rd << 5)
             if ((ins & 0xFFFF83E0u) == (0x29030000u | (rd << 5))) touchDeltaXY = true;
-            // `STR Wt, [Xd, #0x20]` -> uimm12 = 8 -> 0xB9002000 | (rd << 5)
             if ((ins & 0xFFFFFFE0u) == (0xB9002000u | (rd << 5))) touchDeltaZ = true;
         }
         if (sawRet && touchDeltaXY && touchDeltaZ && confirmCount < kMaxCands * 2) {
@@ -296,7 +541,6 @@ inline ActorStateVectorProbe decodeActorStateVectorOffset(
         }
     }
 
-    // 1) Strongest match: cross-confirmed candidate (prefer HFA Vec3 `getPosition()`).
     for (int pass = 0; pass < 2; ++pass) {
         const bool wantHfa = (pass == 0);
         for (std::size_t i = 0; i < posCount; ++i) {
@@ -314,7 +558,6 @@ inline ActorStateVectorProbe decodeActorStateVectorOffset(
         }
     }
 
-    // 2) Unique HFA Vec3 `ldp s0,s1,[xN]; ldr s2,[xN,#8]; ret` getter (unambiguous on Actor).
     std::size_t hfaHits = 0;
     std::size_t lastHfa = 0;
     for (std::size_t i = 0; i < posCount; ++i) {
@@ -336,7 +579,6 @@ inline ActorStateVectorProbe decodeActorStateVectorOffset(
 
 // Decodes the `BlockSource` vtable slot index referenced by a
 // `BlockSource::isSolidBlockingBlock(BlockPos const&)` forwarding thunk.
-// Returns `kDefaultBlockSolidVtableSlot` (55 = +0x1B8) if unrecognized.
 template <typename ReadWordFn>
 inline std::size_t decodeBlockSolidThunkSlot(std::uintptr_t thunkAddr,
                                              ReadWordFn&& readWord,
@@ -348,12 +590,10 @@ inline std::size_t decodeBlockSolidThunkSlot(std::uintptr_t thunkAddr,
     for (std::size_t i = 0; i < 8; ++i) {
         std::uint32_t w = 0;
         if (!readWord(thunkAddr + i * 4u, w)) break;
-        // `LDR Xv, [X0]` (uimm12 == 0)
         if ((w & 0xFFFFFFE0u) == 0xF9400000u) {
             vtableReg = static_cast<int>(w & 0x1Fu);
             continue;
         }
-        // `LDR Xfn, [Xv, #uimm12*8]`
         if (vtableReg >= 0 &&
             (w & 0xFFC003E0u) == (0xF9400000u | (static_cast<std::uint32_t>(vtableReg) << 5))) {
             const std::size_t slot = static_cast<std::size_t>((w >> 10) & 0xFFFu);
@@ -362,7 +602,6 @@ inline std::size_t decodeBlockSolidThunkSlot(std::uintptr_t thunkAddr,
                 return slot;
             }
         }
-        // Stop at `BR Xn` or `RET`
         if ((w & 0xFFFFFC1Fu) == 0xD61F0000u || w == 0xD65F03C0u) break;
     }
     return kDefaultBlockSolidVtableSlot;
@@ -376,11 +615,8 @@ struct ClientSlotBinding {
     bool shiftedFromDefault{false};
 };
 
-// Verifies and (when a future 26.60+ update shifts ClientInstance's vtable) adapts
-// the `[getRegion, getLocalPlayer]` adjacent slot pair against a live `ClientInstance`
-// vtable without making any speculative calls.
-//   * Guarantees `regionSlot` NEVER points to `knownGetLocalPlayerFn` (preventing the
-//     1.26.52 -> 1.26.60 slot-31 type-confusion crash) and NEVER points to a bare `RET`.
+// Verifies and adapts the `[getRegion, getLocalPlayer]` adjacent slot pair against
+// a live `ClientInstance` vtable without making any speculative calls.
 template <typename ReadSlotFn, typename ReadWordFn, typename IsCodePtrFn>
 inline ClientSlotBinding resolveClientVtablePair(
     std::uintptr_t knownGetRegionFn,
@@ -413,7 +649,6 @@ inline ClientSlotBinding resolveClientVtablePair(
         }
     }
 
-    // Track paired vtable shift automatically if either signature landed in ClientInstance vtable.
     if (foundPlayer > 0) {
         out.playerSlot = static_cast<std::size_t>(foundPlayer);
         out.playerSlotSafe = true;
@@ -435,7 +670,6 @@ inline ClientSlotBinding resolveClientVtablePair(
             out.playerSlotSafe = true;
         }
     } else {
-        // Pure fallback: validate default 26.60 slots 30 & 31 are distinct non-stub functions.
         std::uintptr_t rfn = 0, pfn = 0;
         const bool rOk = slotCallableNonStub(kDefaultGetRegionSlot, rfn);
         const bool pOk = slotCallableNonStub(kDefaultGetLocalPlayerSlot, pfn);
@@ -455,8 +689,8 @@ inline ClientSlotBinding resolveClientVtablePair(
 }
 
 // Validates a candidate `BlockSource*` returned by `getRegion()` before binding it
-// for world raycasts: must be non-null, distinct from `player` and `client`, carry a
-// readable vtable, and hold a live executable code pointer at `solidVtableSlot`.
+// for world raycasts: non-null, distinct from `player` and `client`, readable vtable,
+// and live code pointers at slot 2 (`getBlock`) and `solidVtableSlot` (`isSolidBlockingBlock`).
 template <typename ReadPtrFn, typename IsCodePtrFn>
 inline bool validateRegionForBlockSolid(const void* region,
                                         const void* player,
@@ -487,7 +721,6 @@ inline bool validateRegionForBlockSolid(const void* region,
     if (vtableUntagged < 0x10000u || (vtableUntagged & (sizeof(void*) - 1u)) != 0u) {
         return false;
     }
-    // Check slot 2 (`getBlock`, +0x10) and `solidVtableSlot` (`isSolidBlockingBlock`, +0x1B8)
     std::uintptr_t getBlockFn = 0;
     std::uintptr_t solidImplFn = 0;
     if (!readPtr(vtable + 2u * sizeof(void*), getBlockFn) || !isCodePtr(getBlockFn)) {

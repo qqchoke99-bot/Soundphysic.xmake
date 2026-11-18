@@ -119,7 +119,12 @@ void dumpState(const char* reason) {
     // concrete, copy-pasteable prologue to reason about.
     if (!sprbedrock::audio::FmodSourceTap::installed()) {
         logPrint("W", "    [why the tap is off]");
-        logPrint("W", line("reason", tap.installFailure[0] != '\0' ? tap.installFailure : "(no attempt recorded)").c_str());
+        logPrint("W", line("reason",
+                           tap.installFailure[0] != '\0'
+                               ? tap.installFailure
+                               : "(tap was attached earlier, then detached by this "
+                                 "session's teardown - see the counters above)")
+                     .c_str());
         char buffer[192]{};
         std::snprintf(buffer, sizeof(buffer),
                       "%08X %08X %08X %08X %08X %08X %08X %08X", tap.playSoundWords[0],

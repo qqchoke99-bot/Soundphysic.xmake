@@ -119,3 +119,44 @@ Untouched upstream baselines `SPZR-EFX-0.1.8.6-beta-source.zip` and `SPZR-EFX-0.
 2. **Uninterrupted Reverb & Echo recovery on streaming 3D sources with strict zero menu EFX preserved (`src/audio/FmodChannelTap.{hpp,cpp}`, `src/audio/FmodMasterEfxBridge.cpp`, `src/audio/FmodSourceTap.{hpp,cpp}`):**
    - Recorded audible output timestamps (`lastActiveAudioNs`) exclusively inside explicit-3D `FmodChannelTap::readCallback` and allowed `isMenuInputGated` to reopen after a full `>= 750 ms` dry post-UI guard when an unpaused 3D world stream continues past a UI toggle click or game resume — restoring full Reverb and Echo to still-playing music discs without replaying `playSound`, while keeping Main Menu, Pause/Settings menus, paused singleplayer discs, UI clicks/sliders, and 2D menu/background music 100% dry with smooth pre-menu tail decay.
 
+
+## Newer Support (1.26.60 / 1.26.62+) frame-hook fix in 0.1.9.8
+
+`SPZR Newer Support 0.1.9.6-mc26.60+` installed its `ClientInstanceUpdate` hook at
+`0x09b6ed98` (1.26.60) / `0x09b6ee58` (1.26.62). That address is a **dead non-virtual UI
+screen callback**, not the frame driver, so on device the FMOD tap attached
+(`playSoundCalls = 79`) while `gameUpdateFrames` stayed `0` and no acoustics ever ran.
+
+`0.1.9.8-mc26.60+` retargets the hook to **slot 24 (`+0xC0`) of the RTTI primary
+`_ZTV14ClientInstance`**, `virtual bool ClientInstance::update(bool isInitFinished,
+bool allowGameUpdate)` — `0x09b7b278` on 1.26.60, `0x09b7b338` on 1.26.62, dual-verified
+byte-identical in both. Concretely:
+
+1. **Correct ABI.** The detour is now `std::uint64_t (*)(void*, std::uint64_t,
+   std::uint64_t, std::uint64_t, std::uint64_t)` and forwards `(x0, x1, x2)` while
+   returning the untouched 64-bit `x0`, so `allowGameUpdate` (`w2`) and the `bool`
+   result (`w0`) survive.
+2. **Three independent resolution paths**, all targeting the same slot: the 6-variant
+   `hits == 1` signature table, the structural anchor (split SP `>= 0x200` +
+   `mrs tpidr_el0` + `{w2, w1, x0}` saves + `ldr xN,[x0]`, rejecting sret `x8`,
+   `x3`/`w3` and 64-bit `x1`/`x2`), and a read-only RTTI
+   `_ZTS14ClientInstance → _ZTI → _ZTV + 16` vtable resolver anchored six slots before
+   `getRegion()`. The vtable verdict cross-checks the pattern, and a future slot shift
+   is tracked automatically.
+3. **Detour-chaining.** `detectDetourStubAtEntry()` recognises 4/8/12/16/20 B stubs at
+   `+0x00`, and `normalizeFunctionEntry()` now rewinds the 20 B case where the
+   `str d8` frame opener has been displaced (a "0-frame" prologue), so SPZR chains onto
+   an existing mod/launcher hook instead of failing closed.
+4. **Wrong-edition guard.** The install path computes the hooked RVA and refuses to keep
+   a hook that lands on `0x09b6ed98`/`0x09b6ee58` (any stale 0.1.9.6-style build),
+   logging the runtime library path and parsed Bedrock version alongside.
+5. **Namespace-safe FMOD lookup (`src/audio/FmodLookup.hpp`).** `RTLD_NOLOAD` on the
+   bare soname is no longer the only path: it falls back to a full-path `dlopen` from
+   `dl_iterate_phdr` and then to a read-only in-memory ELF `PT_DYNAMIC` (`DT_GNU_HASH` /
+   `DT_HASH`) export walk, which is what 1.26.70+'s `nativeLoadMinecraftRuntime`
+   namespace split will require. Host tests cover the cascade, including refusing
+   `STT_GNU_IFUNC` and non-executable symbol addresses.
+6. **Logcat mirroring.** Diagnostic lines are now written to logcat as well as
+   `spzr-log.txt` (previously a complete file could exist with nothing in logcat), and
+   the tap teardown note no longer claims "(no attempt recorded)" when the tap simply
+   succeeded earlier and was detached by teardown.

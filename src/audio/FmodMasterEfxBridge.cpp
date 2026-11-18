@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "audio/FmodDspAbi.hpp"
+#include "audio/FmodLookup.hpp"
 #include <AL/alext.h>
 #include <AL/efx.h>
 #include "audio/OpenAlSoftEfx.hpp"
@@ -823,15 +824,16 @@ Result createCallback(DspState* state) noexcept {
 }
 
 bool resolveFmod() noexcept {
-    void* library = dlopen("libfmod.so", RTLD_NOW | RTLD_NOLOAD);
-    if (library == nullptr) return false;
-    g_createDsp = reinterpret_cast<CreateDspFn>(dlsym(library, kCreateDspSym));
-    g_addDsp = reinterpret_cast<AddDspFn>(dlsym(library, kAddDspSym));
-    g_removeDsp = reinterpret_cast<RemoveDspFn>(dlsym(library, kRemoveDspSym));
-    g_releaseDsp = reinterpret_cast<ReleaseDspFn>(dlsym(library, kReleaseDspSym));
-    g_lockDsp = reinterpret_cast<LockDspFn>(dlsym(library, kLockSym));
-    g_unlockDsp = reinterpret_cast<UnlockDspFn>(dlsym(library, kUnlockSym));
-    dlclose(library);
+    if (!spzr::audio::fmod_lookup::isModuleLoaded("libfmod.so")) return false;
+    auto resolve = [](const char* name) -> void* {
+        return spzr::audio::fmod_lookup::resolveModuleSymbol(name, "libfmod.so");
+    };
+    g_createDsp = reinterpret_cast<CreateDspFn>(resolve(kCreateDspSym));
+    g_addDsp = reinterpret_cast<AddDspFn>(resolve(kAddDspSym));
+    g_removeDsp = reinterpret_cast<RemoveDspFn>(resolve(kRemoveDspSym));
+    g_releaseDsp = reinterpret_cast<ReleaseDspFn>(resolve(kReleaseDspSym));
+    g_lockDsp = reinterpret_cast<LockDspFn>(resolve(kLockSym));
+    g_unlockDsp = reinterpret_cast<UnlockDspFn>(resolve(kUnlockSym));
     return g_createDsp != nullptr && g_addDsp != nullptr;
 }
 
@@ -905,17 +907,16 @@ void FmodMasterEfxBridge::tick(void* fmodSystem, bool reverb, bool echo,
         if (!resolveFmod()) return;
     }
 
-    void* library = dlopen("libfmod.so", RTLD_NOW | RTLD_NOLOAD);
-    if (library == nullptr) return;
-    auto getFormat = reinterpret_cast<GetSoftwareFormatFn>(dlsym(library, kFormatSym));
-    auto getMaster = reinterpret_cast<GetMasterGroupFn>(dlsym(library, kMasterSym));
+    auto getFormat = reinterpret_cast<GetSoftwareFormatFn>(
+        spzr::audio::fmod_lookup::resolveModuleSymbol(kFormatSym, "libfmod.so"));
+    auto getMaster = reinterpret_cast<GetMasterGroupFn>(
+        spzr::audio::fmod_lookup::resolveModuleSymbol(kMasterSym, "libfmod.so"));
     int rate = 0, speakerMode = 0, rawSpeakers = 0;
     void* group = nullptr;
     const bool formatOk =
         getFormat != nullptr && getFormat(fmodSystem, &rate, &speakerMode, &rawSpeakers) == 0;
     const bool masterOk = getMaster != nullptr && getMaster(fmodSystem, &group) == 0 &&
                           group != nullptr;
-    dlclose(library);
     if (!formatOk || !masterOk || rate < 8000 || rate > 192000) return;
 
     if (g_workerRun.load(std::memory_order_acquire) &&

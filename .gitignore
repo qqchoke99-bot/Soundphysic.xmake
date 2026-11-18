@@ -8,3 +8,7 @@ sources_latest.tgz
 __pycache__/
 *.pyc
 .cache/
+
+# Build outputs and locally generated release bundles are rebuilt by CI; the
+# shipped SPZR artifacts live on the GitHub release, not in the tree.
+release/

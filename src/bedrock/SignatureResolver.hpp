@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -74,6 +75,23 @@ SignatureMatch resolveByAnchor(std::string_view moduleName,
                                AnchorDiagnostic* diagnostics = nullptr,
                                std::size_t maxDiagnostics = 0) noexcept;
 
+#if defined(SPZR_NEWER_SUPPORT)
+// Read-only Itanium C++ ABI RTTI primary-vtable resolver
+// (`_ZTS<type> -> _ZTI<type> -> primary _ZTV<type> + 16` where offset_to_top == 0).
+// Returns a non-zero addressPoint ONLY when a single unambiguous primary vtable
+// is found in the target module's readable data segments.
+struct RttiVtableMatch {
+    std::uintptr_t addressPoint = 0; // points to slot[0] (`_ZTV + 16`)
+    std::size_t readableSlots = 0;   // consecutive mapped slots from slot[0] (capped at 64)
+    std::size_t candidates = 0;      // total primary-vtable hits (must be 1 to accept)
+
+    explicit operator bool() const noexcept { return addressPoint != 0; }
+};
+
+RttiVtableMatch resolveRttiPrimaryVtable(std::string_view moduleName,
+                                         std::string_view ztsName) noexcept;
+#endif
+
 // Diagnostics for the "hooks unresolved" path. Without this the mod could only say
 // that a pattern missed, not whether the module was even mapped, how many bytes
 // were scanned, or how many pattern bytes actually parsed.
@@ -92,6 +110,23 @@ struct ScanReport {
 };
 
 ScanReport scanDiagnostics(std::string_view pattern, std::string_view moduleName) noexcept;
+
+#if defined(SPZR_NEWER_SUPPORT)
+// Path of the mapped module (e.g. `/data/data/<pkg>/files/minecraft_libs/
+// Minecraft_1.26.62.1/arm64/libminecraftpe.so`). Empty when the module is not
+// mapped yet. Device investigations needed this twice: the *build* a user is
+// actually running (1.26.60 vs 1.26.62) is not inferable from a log otherwise.
+std::string mappedModulePath(std::string_view moduleName);
+
+// Load bias (`dlpi_addr`) of the mapped module, i.e. `runtimeAddress - base == RVA`.
+// Returns 0 when the module is not mapped.
+std::uintptr_t mappedModuleBase(std::string_view moduleName) noexcept;
+
+// Parses the Minecraft Bedrock version out of a runtime library path, e.g.
+// `/data/.../Minecraft_1.26.62.1/arm64/libminecraftpe.so` -> `1.26.62.1`.
+// Returns an empty string when the path carries no recognizable version.
+std::string parseBedrockVersionFromPath(std::string_view path);
+#endif
 
 #if defined(SPZR_HOST_TEST)
 namespace detail {
@@ -124,6 +159,15 @@ std::uintptr_t anchorRanges(const unsigned char* const* begins, const std::size_
 SignatureMatch scanVariantsRanges(const unsigned char* const* begins, const std::size_t* sizes,
                                   std::size_t rangeCount, const char* const* variants,
                                   std::size_t variantCount) noexcept;
+
+#if defined(SPZR_NEWER_SUPPORT)
+// Same as resolveRttiPrimaryVtable, against explicit rodata/data/exec test spans.
+RttiVtableMatch rttiPrimaryVtableRanges(
+    const unsigned char* const* roBegins, const std::size_t* roSizes, std::size_t roCount,
+    const unsigned char* const* dataBegins, const std::size_t* dataSizes, std::size_t dataCount,
+    const unsigned char* const* execBegins, const std::size_t* execSizes, std::size_t execCount,
+    std::string_view ztsName) noexcept;
+#endif
 } // namespace detail
 #endif
 

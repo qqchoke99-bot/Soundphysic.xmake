@@ -82,6 +82,14 @@ target_compile_definitions(newer_support_2660_test PRIVATE
 target_link_libraries(newer_support_2660_test PRIVATE dl pthread)
 add_test(NAME newer_support_2660_test COMMAND newer_support_2660_test)
 
+# Namespace-safe libfmod.so lookup cascade (RTLD_NOLOAD -> full-path dlopen ->
+# in-memory ELF PT_DYNAMIC hash walk). Always compiled for Newer Support.
+add_executable(fmod_lookup_test fmod_lookup_test.cpp)
+target_include_directories(fmod_lookup_test PRIVATE ${SPZR_TEST_INCLUDES})
+target_compile_definitions(fmod_lookup_test PRIVATE SPZR_NEWER_SUPPORT=1)
+target_link_libraries(fmod_lookup_test PRIVATE dl pthread)
+add_test(NAME fmod_lookup_test COMMAND fmod_lookup_test)
+
 # The Bedrock world adapter is portable but pulls in the game-side snapshot code.
 target_sources(bedrock_world_adapter_test PRIVATE ../src/bedrock/BedrockBlockWorld.cpp)
 

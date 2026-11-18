@@ -1,6 +1,6 @@
 # Minecraft Bedrock 1.26.60 (`26.60`) Android `arm64-v8a` Reverse-Engineering Report
 
-Static ELF64 / `R_AARCH64_RELATIVE` / AArch64 disassembly audit of the Minecraft Bedrock `1.26.60` Android `arm64-v8a` runtime binaries (performed via `tools/re_bedrock_arm64.py`) for the standalone **SPZR Newer Support (`0.1.9.6-mc26.60+`)** edition.
+Static ELF64 / `R_AARCH64_RELATIVE` / AArch64 disassembly audit of the Minecraft Bedrock `1.26.60` Android `arm64-v8a` runtime binaries (performed via `tools/re_bedrock_arm64.py`) for the standalone **SPZR Newer Support (`0.1.9.8-mc26.60+`)** edition.
 
 ## 1. Audited Binaries
 
@@ -8,6 +8,33 @@ Static ELF64 / `R_AARCH64_RELATIVE` / AArch64 disassembly audit of the Minecraft
 | --- | ---: | --- | --- |
 | `libminecraftpe.so` | `342,231,392` | `4e7f97ecf1989edfaa7ca4805acc907a63bd4c56f1b1965079b2c47f63e3a7c4` | Android NDK Clang/LLD `19.0.1`, 16 KiB aligned, RTTI present (`R_AARCH64_RELATIVE`), `PT_LOAD[0]` R+X `0x0..0x136869b0`, `PT_LOAD[1]` RW `0x1368a9b0..0x14006010` |
 | `libfmod.so` | `1,179,776` | `cccad0a7e5cd5c975bb40979c418a66ca8448536549ff5ca352826180c605a6e` | GNU Build ID `4b8a6d0f35523701689a1db408d649a9`, 16 KiB aligned, FMOD Studio/Core 2.02 (DSP SDK `110`) |
+
+> ## RETRACTION (0.1.9.8) — Break #1 below was WRONG
+>
+> This report originally identified `0x09b6ed98` as
+> `ClientInstance::update(bool)`. It is **not**. `0x09b6ed98` is a non-virtual
+> UI/screen callback: it has **no** primary-vtable slot, and nothing ever calls it
+> from the frame loop. Newer Support `0.1.9.6` hooked it, so the FMOD tap attached
+> but `gameUpdateFrames` stayed at `0` and no acoustics ever ran.
+>
+> Confirmed on a real 1.26.62 device session: base `0x78d376e000`,
+> `getRegion` = `0x09b7f63c`, `getLocalPlayer` = `0x09b7f6d0` (both resolved
+> correctly), hooked address `0x78dd2dce58` = `base + 0x09b6ee58` — exactly the
+> dead callback, with `gameUpdateFrames = 0`.
+>
+> The real target is **slot 24 (`+0xC0`) of the RTTI primary
+> `_ZTV14ClientInstance`**, `virtual bool ClientInstance::update(bool
+> isInitFinished, bool allowGameUpdate)`:
+>
+> | Build | Primary vtable (`+16`) | Slot 24 RVA |
+> | --- | --- | --- |
+> | `1.26.60` | `0x1388fe70` | `0x09b7b278` |
+> | `1.26.62` | `0x138904b0` | `0x09b7b338` |
+>
+> Its 72-byte head is byte-identical on both builds and is reproduced in
+> `newer-support/BedrockNewerSupport.hpp`. All `0.1.9.8` resolution paths
+> (signature, anchor, RTTI vtable) target that slot. See
+> `research/BEDROCK_26_62_RE.md` for the dual-binary proof.
 
 ## 2. FMOD Core ABI Verification (100% Compatible)
 
@@ -27,7 +54,7 @@ Static ELF64 / `R_AARCH64_RELATIVE` / AArch64 disassembly audit of the Minecraft
 
 ## 4. Breaking Changes vs. `1.26.52` (OG)
 
-### Break #1 — `ClientInstance::update(bool)` (`0x09b6ed98`)
+### Break #1 — ~~`ClientInstance::update(bool)` (`0x09b6ed98`)~~ (see retraction above)
 
 - **Cause:** Clang 19.0.1 register allocation spilled 5 callee-saved register pairs instead of 6 and loaded `TPIDR_EL0` into `x23` (`57 D0 3B D5`) instead of `x25` (`59 D0 3B D5`), leaving OG `1.26.52` with 0 signature hits.
 - **Verified `1.26.60` entry (`0x09b6ed98`, clean boundary after caller `bl`, zero PC-relative instructions in first 16 B, non-sret ABI since `x8` is overwritten immediately):**

@@ -1,5 +1,6 @@
 #include "audio/FmodSourceTap.hpp"
 #include "audio/FmodChannelTap.hpp"
+#include "audio/FmodLookup.hpp"
 #include "audio/FmodSourceOcclusion.hpp"
 #include "audio/OpenAlEchoEligibility.hpp"
 
@@ -39,6 +40,8 @@ constexpr char kSetListener3DName[] =
     "_ZN4FMOD6System23set3DListenerAttributesEiPK11FMOD_VECTORS3_S3_S3_";
 
 std::mutex g_installMutex;
+// Held while our detours live inside libfmod.so so the mapping cannot be unmapped
+// underneath them. Released in uninstall().
 void* g_library = nullptr;
 void* g_playTarget = nullptr;
 void* g_sourceTarget = nullptr;
@@ -316,9 +319,20 @@ bool FmodSourceTap::install() noexcept {
     std::lock_guard<std::mutex> lock(g_installMutex);
     if (g_installed.load(std::memory_order_acquire)) return true;
 
-    void* library = dlopen("libfmod.so", RTLD_NOW | RTLD_NOLOAD);
-    if (!library) return false;
-    auto resolve = [library](const char* name) -> void* { return dlsym(library, name); };
+    // Newer Support (1.26.60+): resolve through `FmodLookup`, which falls back to a
+    // full-path `dlopen` and finally to a direct read-only ELF `PT_DYNAMIC` lookup so a
+    // linker-namespace change (e.g. `nativeLoadMinecraftRuntime` in 1.26.70+) cannot
+    // hide the already-mapped `libfmod.so` from `RTLD_NOLOAD`.
+    if (!spzr::audio::fmod_lookup::isModuleLoaded("libfmod.so")) {
+        recordFailure("libfmod.so not mapped yet (will retry)");
+        return false;
+    }
+    // Take (not create) a linker reference: `retainModule` only ever opens the module
+    // that is already mapped, so this cannot introduce a load-order dependency.
+    g_library = spzr::audio::fmod_lookup::retainModule("libfmod.so");
+    auto resolve = [](const char* name) -> void* {
+        return spzr::audio::fmod_lookup::resolveModuleSymbol(name, "libfmod.so");
+    };
     void* play = resolve(kPlaySoundName);
     void* source3D = resolve(kSetSource3DName);
     void* listener3D = resolve(kSetListener3DName);
@@ -333,7 +347,6 @@ bool FmodSourceTap::install() noexcept {
                   "set3DListenerAttributes={} (libfmod.so is mapped, so this is a symbol "
                   "name/version mismatch, not a load-order problem)",
                   play != nullptr, source3D != nullptr, listener3D != nullptr);
-        dlclose(library);
         return false;
     }
 
@@ -357,7 +370,6 @@ bool FmodSourceTap::install() noexcept {
         recordFailure("playSound detour refused");
         SPZR_LOGW("FMOD tap: detour install failed on playSound at {} (see prologue words)",
                   play);
-        dlclose(library);
         return false;
     }
     if (!installOne(source3D, reinterpret_cast<void*>(&set3DAttributesDetour), &g_sourceOriginalRaw)) {
@@ -366,7 +378,6 @@ bool FmodSourceTap::install() noexcept {
                   source3D);
         sprbedrock::memory::unhook(play, reinterpret_cast<void*>(&playSoundDetour));
         __atomic_store_n(&g_playOriginalRaw, nullptr, __ATOMIC_RELEASE);
-        dlclose(library);
         return false;
     }
     if (!installOne(listener3D, reinterpret_cast<void*>(&set3DListenerDetour), &g_listenerOriginalRaw)) {
@@ -377,11 +388,9 @@ bool FmodSourceTap::install() noexcept {
         sprbedrock::memory::unhook(play, reinterpret_cast<void*>(&playSoundDetour));
         __atomic_store_n(&g_sourceOriginalRaw, nullptr, __ATOMIC_RELEASE);
         __atomic_store_n(&g_playOriginalRaw, nullptr, __ATOMIC_RELEASE);
-        dlclose(library);
         return false;
     }
 
-    g_library = library;
     g_playTarget = play;
     g_sourceTarget = source3D;
     g_listenerTarget = listener3D;
@@ -407,8 +416,10 @@ void FmodSourceTap::uninstall() noexcept {
     g_getSoundName.store(nullptr, std::memory_order_release);
     g_modeQueryAvailable.store(false, std::memory_order_relaxed);
     g_soundNameQueryAvailable.store(false, std::memory_order_relaxed);
-    if (g_library) dlclose(g_library);
-    g_library = nullptr;
+    if (g_library != nullptr) {
+        dlclose(g_library);
+        g_library = nullptr;
+    }
 }
 
 void* FmodSourceTap::latestChannel() noexcept {

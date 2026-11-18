@@ -148,7 +148,11 @@ jobs:
             --output "dist/${og_pack}"
           cp "dist/${og_pack}" "dist/${og_zip}"
 
-          ns_pack="SPZR-Newer-Support-${ns_ver}.levipack"
+          # Dot-free, plus-free artifact names: `+` and `.` in a filename are hostile to
+          # shell globs, GitHub artifact lists, and older Android file managers.
+          ns_safe="$(printf '%s' "$ns_ver" | sed 's/\./_/g; s/+/_/g; s/_$//')"
+          ns_pack="SPZR-Newer-Support-${ns_safe}.levipack"
+          ns_zip="SPZR-Newer-Support-${ns_safe}.zip"
           python3 scripts/package_levipack.py \
             --library dist/newer-support/libSPZR_NewerSupport.so \
             --entry-name libSPZR_NewerSupport.so \
@@ -157,6 +161,23 @@ jobs:
             --license assets/LICENSE \
             --notice assets/NOTICE \
             --output "dist/newer-support/${ns_pack}"
+          cp "dist/newer-support/${ns_pack}" "dist/newer-support/${ns_zip}"
+
+          # Verify the packaged entry is the library we just built, and that the
+          # manifest carries the Newer Support identity (a stale package would
+          # otherwise ship silently).
+          python3 - "$ns_ver" "dist/newer-support/${ns_pack}" <<'NSVERIFY'
+          import hashlib, json, sys, zipfile
+          ns_ver, pack = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(pack) as z:
+              manifest = json.loads(z.read("manifest.json"))
+              assert manifest["name"] == "SPZR Newer Support", manifest["name"]
+              assert manifest["type"] == "preload-native", manifest["type"]
+              assert manifest["version"] == ns_ver, (manifest["version"], ns_ver)
+              assert manifest["entry"] == "libSPZR_NewerSupport.so", manifest["entry"]
+              digest = hashlib.sha256(z.read(manifest["entry"])).hexdigest()
+          print(f"Newer Support package OK: version={ns_ver} entry sha256={digest}")
+          NSVERIFY
 
           (cd dist && sha256sum \
             libSPZR.so \
@@ -164,7 +185,8 @@ jobs:
             "${og_zip}" \
             "SPZR-EFX-${ver}-source.zip" \
             newer-support/libSPZR_NewerSupport.so \
-            "newer-support/${ns_pack}" > SHA256SUMS.txt)
+            "newer-support/${ns_pack}" \
+            "newer-support/${ns_zip}" > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
           python3 - "$ver" "$ns_ver" "$og_pack" "${{ github.repository }}" <<'PY'
@@ -209,7 +231,8 @@ jobs:
           name: SPZR-Newer-Support-${{ steps.meta.outputs.ns_version }}-android-arm64
           path: |
             dist/newer-support/libSPZR_NewerSupport.so
-            dist/newer-support/SPZR-Newer-Support-${{ steps.meta.outputs.ns_version }}.levipack
+            dist/newer-support/SPZR-Newer-Support-*.levipack
+            dist/newer-support/SPZR-Newer-Support-*.zip
             dist/newer-support/elf-report.txt
             dist/SHA256SUMS.txt
           if-no-files-found: error
@@ -225,13 +248,13 @@ jobs:
         include:
           - label: OG 1.26.52 - 43 tests
             newer_support: "OFF"
-          - label: Newer Support 1.26.60+ - 43 tests
+          - label: Newer Support 1.26.60+ - 45 tests
             newer_support: "ON"
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Configure, build & run 43 host tests (SPZR_NEWER_SUPPORT=${{ matrix.newer_support }})
+      - name: Configure, build & run 45 host tests (SPZR_NEWER_SUPPORT=${{ matrix.newer_support }})
         env:
           ALSOFT_DRIVERS: "null"
         run: |

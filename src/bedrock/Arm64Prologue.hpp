@@ -111,6 +111,12 @@ inline bool isSignedOffsetSpStore(std::uint32_t insn) noexcept {
     return decodeSignedOffsetSpStore(insn, unused);
 }
 
+// `ADD X29, SP, #imm` / `MOV X29, SP` — the frame-pointer setup that follows the
+// callee-save run in a Clang frame-record prologue.
+inline bool isFramePointerSetup(std::uint32_t insn) noexcept {
+    return (insn & 0xFFC003FFu) == 0x910003FDu;
+}
+
 // Valid 4-byte-aligned AArch64 userspace branch target.
 // Android 14+ Scudo allocates heap blocks with TBI top byte `0xb4` (bits [63:56]),
 // and GlossHook (`libpreloader.so`) places its executable detour stubs in Scudo
@@ -274,6 +280,75 @@ inline std::size_t detectDetourStubBefore(std::uintptr_t firstSurviving,
         return 4u;
     }
 
+    return 0u;
+}
+
+// Detects a recognized AArch64 inline-hook detour stub placed AT `entryAddr`
+// (bytes `[entryAddr, entryAddr + n)`). Returns the stub byte length
+// (4, 8, 12, 16, or 20), or 0 when `entryAddr` looks like a real function head.
+// Needed for vtable-resolved entries (`ClientInstance::update`): a hook already
+// installed at `+0x00` destroys the opening `STR D8`/`STP` words, so the plain
+// prologue signature cannot match even though the function is unchanged.
+template <typename ReadWordFn>
+inline std::size_t detectDetourStubAtEntry(std::uintptr_t entryAddr,
+                                           ReadWordFn&& readWord) noexcept {
+    if (entryAddr < 0x10000u || (entryAddr & 0x3u) != 0u) return 0u;
+
+    auto readN = [&](std::size_t n, std::uint32_t* out) noexcept -> bool {
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!readWord(entryAddr + i * 4u, out[i])) return false;
+        }
+        return true;
+    };
+
+    std::uint32_t w[5]{};
+    if (readN(5, w)) {
+        if (isMovkAbsJump16(w[0], w[1], w[2], w[3]) && isDetourJumpReg(w[4], w[0] & 0x1Fu)) {
+            const std::uint64_t dest =
+                (static_cast<std::uint64_t>((w[0] >> 5) & 0xFFFFu)) |
+                (static_cast<std::uint64_t>((w[1] >> 5) & 0xFFFFu) << 16) |
+                (static_cast<std::uint64_t>((w[2] >> 5) & 0xFFFFu) << 32) |
+                (static_cast<std::uint64_t>((w[3] >> 5) & 0xFFFFu) << 48);
+            if (isPlausibleDetourTarget(dest)) return 20u;
+        }
+        if ((w[0] & 0xFFFFFFE0u) == 0x58000060u && // LDR Xt, #12
+            isDetourJumpReg(w[1], w[0] & 0x1Fu) && isStubPadWord(w[2])) {
+            const std::uint64_t dest =
+                static_cast<std::uint64_t>(w[3]) | (static_cast<std::uint64_t>(w[4]) << 32);
+            if (isPlausibleDetourTarget(dest)) return 20u;
+        }
+        if (w[0] == 0xA93F03E1u && w[1] == 0x58000040u && isDetourJumpReg(w[2], 0u)) {
+            const std::uint64_t dest =
+                static_cast<std::uint64_t>(w[3]) | (static_cast<std::uint64_t>(w[4]) << 32);
+            if (isPlausibleDetourTarget(dest)) return 20u;
+        }
+    }
+
+    if (readN(4, w)) {
+        if (isLiteralAbsJump16(w[0], w[1], w[2], w[3])) return 16u;
+        if (isAdrpJump3(w[0], w[1], w[2]) && isStubPadWord(w[3])) return 16u;
+        if (isUnconditionalB(w[0]) && isStubPadWord(w[1]) && isStubPadWord(w[2]) &&
+            isStubPadWord(w[3])) {
+            return 16u;
+        }
+    }
+
+    if (readN(3, w) && isAdrpJump3(w[0], w[1], w[2])) return 12u;
+
+    if (readN(2, w)) {
+        if ((w[0] & 0x9F000000u) == 0x90000000u && isDetourJumpReg(w[1], w[0] & 0x1Fu)) {
+            return 8u;
+        }
+    }
+
+    // 4-byte near `B imm26` is only a hook when the displaced head was itself the
+    // function's first `SUB SP`/pre-index store; otherwise it is an ordinary in-function
+    // branch, so require the *next* word to look like a surviving frame opener.
+    if (readN(2, w) && isUnconditionalB(w[0]) &&
+        (isFrameOpeningSpStore(w[1]) || isSubSpImm(w[1]) || isPacSp(w[1]) ||
+         isBtiLandingPad(w[1]) || isSignedOffsetSpStore(w[1]))) {
+        return 4u;
+    }
     return 0u;
 }
 
@@ -455,6 +530,50 @@ inline EntryCheck normalizeFunctionEntry(std::uintptr_t matched,
                         out.rewoundBytes = static_cast<std::size_t>(matched - entry);
                         out.note = "rewound-scheduled-prologue";
                         return out;
+                    }
+                }
+            }
+
+            // Case C: 1.26.60+ Clang 19 `ClientInstance::update(bool, bool)` prologue.
+            // The saved `x0` is the frame pointer itself (`MOV X29, SP` followed by
+            // `SUB SP, SP, #0x4c0`), so the surviving GPR store-pair run after a
+            // pre-existing 4 B..20 B detour stub has NO contiguous frame opener ahead
+            // of it — the opener was the displaced `STR D8, [SP, #-0x70]!` word. Verify
+            // the stub, require the word after it to be `MOV/ADD X29, SP`, and demand a
+            // genuine `SUB SP, SP, #imm` after that pair before rewinding to the stub.
+            {
+                const std::size_t stubBytes =
+                    detectDetourStubAtEntry(cur - 16u,
+                                            readWord); // only 16/20 B displace the opener
+                if ((stubBytes == 16u || stubBytes == 20u) && cur - 16u >= 0x10000u) {
+                    const std::uintptr_t stubEntry = cur - 16u;
+                    std::uint32_t beforeStub = 0;
+                    const bool safeBeforeStub =
+                        stubEntry < 4u ||
+                        (readWord(stubEntry - 4u, beforeStub) &&
+                         !isSignedOffsetSpStore(beforeStub) &&
+                         !isFrameOpeningSpStore(beforeStub) && !isSubSpImm(beforeStub) &&
+                         !isPacSp(beforeStub) && !isPrologueBarrier(beforeStub));
+                    if (safeBeforeStub) {
+                        std::size_t probe = matched;
+                        bool sawFramePointerSetup = false;
+                        for (std::size_t k = 0; k < 10u; ++k, probe += 4u) {
+                            std::uint32_t w = 0;
+                            if (!readWord(probe, w) || isPrologueBarrier(w)) break;
+                            if (isFramePointerSetup(w)) {
+                                sawFramePointerSetup = true;
+                                continue;
+                            }
+                            if (sawFramePointerSetup && isSubSpImm(w)) {
+                                out.ok = true;
+                                out.entry = stubEntry;
+                                out.rewoundBytes =
+                                    static_cast<std::size_t>(matched - stubEntry);
+                                out.existingStubBytes = stubBytes;
+                                out.note = "rewound-to-existing-hook-0frame";
+                                return out;
+                            }
+                        }
                     }
                 }
             }

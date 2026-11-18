@@ -11,6 +11,7 @@
 #include "FmodDspAbi.hpp"
 #include "FmodSourceTap.hpp"
 #include "PushSourceRenderer.hpp"
+#include "audio/FmodLookup.hpp"
 #include "spzr/Log.hpp"
 
 namespace sprbedrock::audio {
@@ -163,19 +164,21 @@ DspDescription makeDescription() noexcept {
     return description;
 }
 
-// Single RTLD_NOLOAD lookup against the already-mapped libfmod.so.
+// `FmodLookup` resolves the already-mapped libfmod.so through RTLD_NOLOAD, then a
+// full-path dlopen, then a direct read-only ELF PT_DYNAMIC hash lookup (1.26.60+).
 bool resolveFmod() noexcept {
-    void* library = dlopen("libfmod.so", RTLD_NOW | RTLD_NOLOAD);
-    if (library == nullptr) return false;
-    g_createDsp = reinterpret_cast<CreateDspFn>(dlsym(library, kCreateDspSym));
-    g_addDsp = reinterpret_cast<AddDspFn>(dlsym(library, kAddDspSym));
-    g_removeDsp = reinterpret_cast<RemoveDspFn>(dlsym(library, kRemoveDspSym));
-    g_releaseDsp = reinterpret_cast<ReleaseDspFn>(dlsym(library, kReleaseDspSym));
-    g_lockDsp = reinterpret_cast<LockDspFn>(dlsym(library, kLockSym));
-    g_unlockDsp = reinterpret_cast<UnlockDspFn>(dlsym(library, kUnlockSym));
-    g_isPlaying = reinterpret_cast<IsPlayingFn>(dlsym(library, kIsPlayingSym));
-    g_getPaused = reinterpret_cast<GetPausedFn>(dlsym(library, kGetPausedSym));
-    dlclose(library);
+    if (!spzr::audio::fmod_lookup::isModuleLoaded("libfmod.so")) return false;
+    auto resolve = [](const char* name) -> void* {
+        return spzr::audio::fmod_lookup::resolveModuleSymbol(name, "libfmod.so");
+    };
+    g_createDsp = reinterpret_cast<CreateDspFn>(resolve(kCreateDspSym));
+    g_addDsp = reinterpret_cast<AddDspFn>(resolve(kAddDspSym));
+    g_removeDsp = reinterpret_cast<RemoveDspFn>(resolve(kRemoveDspSym));
+    g_releaseDsp = reinterpret_cast<ReleaseDspFn>(resolve(kReleaseDspSym));
+    g_lockDsp = reinterpret_cast<LockDspFn>(resolve(kLockSym));
+    g_unlockDsp = reinterpret_cast<UnlockDspFn>(resolve(kUnlockSym));
+    g_isPlaying = reinterpret_cast<IsPlayingFn>(resolve(kIsPlayingSym));
+    g_getPaused = reinterpret_cast<GetPausedFn>(resolve(kGetPausedSym));
     return g_createDsp != nullptr && g_addDsp != nullptr;
 }
 

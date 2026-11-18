@@ -4,6 +4,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#if !defined(SPZR_HOST_TEST)
+#include <android/log.h>
+#endif
+
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -27,6 +31,47 @@ std::vector<std::string> g_buffer;
 constexpr int kEarlyFlushLines = 8;
 int g_earlyFlushRemaining = 0;
 std::uint64_t g_lastFlushMs = 0;
+
+#if defined(SPZR_HOST_TEST)
+constexpr const char* kLogcatTag = nullptr; // host: file sink only
+#elif defined(SPZR_NEWER_SUPPORT)
+constexpr const char* kLogcatTag = "SPZR Newer Support";
+#else
+constexpr const char* kLogcatTag = "Sound Physic Zero Remastered";
+#endif
+
+// Mirrors one already-formatted line straight to logcat.
+//
+// This exists because `logPrint()` is also called DIRECTLY (state dumps, raw lines)
+// and by the mod's own `spzr::diag::logPrint` path, neither of which necessarily goes
+// through the preloader logger. Device reports showed a complete `spzr-log.txt` with
+// nothing at all in logcat, which makes "run it and send me logcat" impossible.
+// `__android_log_print` is liblog, already linked and already used by pl::log::Logger,
+// so this adds no new dependency.
+void mirrorToLogcat(const char* level, const char* message) noexcept {
+#if defined(SPZR_HOST_TEST)
+    (void)level;
+    (void)message;
+    return;
+#else
+    if (kLogcatTag == nullptr) return;
+    const char* text = (message != nullptr) ? message : "";
+    const char tag = (level != nullptr && level[0] != '\0') ? level[0] : 'I';
+    int priority = ANDROID_LOG_INFO;
+    switch (tag) {
+        case 'W': priority = ANDROID_LOG_WARN; break;
+        case 'E': priority = ANDROID_LOG_ERROR; break;
+        case 'D': priority = ANDROID_LOG_DEBUG; break;
+        default: priority = ANDROID_LOG_INFO; break;
+    }
+    // liblog truncates around 4 KiB per call; SPZR lines are far shorter, but a
+    // diagnostic dump line could in principle grow, so cap defensively.
+    constexpr std::size_t kMaxLine = 3500;
+    std::size_t length = std::strlen(text);
+    if (length > kMaxLine) length = kMaxLine;
+    __android_log_print(priority, kLogcatTag, "%.*s", static_cast<int>(length), text);
+#endif
+}
 
 std::uint64_t nowMs() noexcept {
     timespec ts{};
@@ -124,6 +169,10 @@ void shutdown() {
 }
 
 void logPrint(const char* level, const char* message) {
+    // Always mirror first: logcat must never depend on the file sink being open
+    // (a read-only mod directory would otherwise silence logcat too).
+    mirrorToLogcat(level, message);
+
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_file == nullptr) return;
 

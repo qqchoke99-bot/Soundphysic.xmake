@@ -2,6 +2,7 @@
 #include "audio/FmodSourceTap.hpp"
 #include "audio/FmodMasterEfxBridge.hpp"
 #include "audio/FmodChannelTap.hpp"
+#include "audio/FmodLookup.hpp"
 #include "audio/FmodSourceOcclusion.hpp"
 #include "bedrock/FeatureState.hpp"
 
@@ -16,6 +17,7 @@
 #include "spzr/SafeRead.hpp"
 #if defined(SPZR_NEWER_SUPPORT)
 #include "BedrockNewerSupport.hpp"
+#include "spzr/Version.hpp"
 #endif
 
 #include <algorithm>
@@ -29,7 +31,17 @@
 
 namespace sprbedrock::bedrock {
 namespace {
+#if defined(SPZR_NEWER_SUPPORT)
+// 1.26.60 / 1.26.62+: `virtual bool ClientInstance::update(bool isInitFinished,
+// bool allowGameUpdate)`. Exact AAPCS64 forwarding of (x0, x1, x2) and the full
+// 64-bit x0 return value, so the game's `bool` result in `w0` is never truncated
+// or rewritten and `allowGameUpdate` in `w2` survives the detour.
+using ClientUpdateFn = std::uint64_t (*)(void* self, std::uint64_t isInitFinished,
+                                         std::uint64_t allowGameUpdate,
+                                         std::uint64_t extra3, std::uint64_t extra4);
+#else
 using ClientUpdateFn = void* (*)(void* self, bool value);
+#endif
 using VtableGetterFn = void* (*)(void* self);
 using SolidFn = BedrockBlockWorld::SolidFn;
 
@@ -290,6 +302,24 @@ void* waitOriginalPtr(void* const* slot) noexcept {
     return nullptr;
 }
 
+#if defined(SPZR_NEWER_SUPPORT)
+std::uint64_t clientUpdateDetour(void* self, std::uint64_t isInitFinished,
+                                 std::uint64_t allowGameUpdate, std::uint64_t extra3,
+                                 std::uint64_t extra4) noexcept {
+    const auto original =
+        reinterpret_cast<ClientUpdateFn>(waitOriginalPtr(&g_originalUpdateRaw));
+    // Forward ALL argument registers and the untouched 64-bit result: mangling the
+    // `bool` return or dropping `w2` would corrupt the client frame loop.
+    std::uint64_t result = original
+                               ? original(self, isInitFinished, allowGameUpdate, extra3, extra4)
+                               : 0u;
+    BedrockRuntime* runtime = g_runtime.load(std::memory_order_acquire);
+    if (runtime != nullptr && runtime->isHookActive()) {
+        runtime->onClientUpdate(self);
+    }
+    return result;
+}
+#else
 void* clientUpdateDetour(void* self, bool value) noexcept {
     const auto original =
         reinterpret_cast<ClientUpdateFn>(waitOriginalPtr(&g_originalUpdateRaw));
@@ -300,6 +330,7 @@ void* clientUpdateDetour(void* self, bool value) noexcept {
     }
     return result;
 }
+#endif
 
 } // namespace
 
@@ -403,13 +434,31 @@ void BedrockRuntime::dumpDiagnostics(const char* reason) noexcept {
     spzr::diag::flushIfDue();
 }
 
+#if defined(SPZR_NEWER_SUPPORT)
+namespace {
+
+// True when the resolved entry sits at the RVA of `ClientInstance::update(bool,bool)`
+// on a runtime build this edition was verified against. On 1.26.60 / 1.26.62 the
+// function lives at 0x09b7b278 / 0x09b7b338; a *different* RVA is not proof of a bad
+// build (every patch shifts everything), but the two dead-callback cases are.
+constexpr std::uintptr_t kUpdateRva2660 = 0x09b7b278u;
+constexpr std::uintptr_t kUpdateRva2662 = 0x09b7b338u;
+// `0x09b6ed98` (1.26.60) / `0x09b6ee58` (1.26.62) is the dead non-virtual UI screen
+// callback that SPZR Newer Support 0.1.9.6 hooked by mistake: the frame loop never
+// ticked, so the FMOD tap attached but no acoustics ever ran.
+constexpr std::uintptr_t kDeadUiCallbackRva2660 = 0x09b6ed98u;
+constexpr std::uintptr_t kDeadUiCallbackRva2662 = 0x09b6ee58u;
+
+} // namespace
+#endif
+
 void BedrockRuntime::pumpAudioWithoutHook() noexcept {
     if (!enabled_.load(std::memory_order_acquire)) return;
     if (!audio::FmodSourceTap::installed()) {
         if (!audioSelfInitLogged_) {
-            void* handle = dlopen("libfmod.so", RTLD_NOW | RTLD_NOLOAD);
-            if (handle == nullptr) return; // FMOD not loaded yet; try again later
-            dlclose(handle);
+            if (!spzr::audio::fmod_lookup::isModuleLoaded("libfmod.so")) {
+                return; // FMOD not loaded yet; try again later
+            }
             if (audio::FmodSourceTap::install()) {
                 audioSelfInitLogged_ = true;
                 SPZR_LOGI("FMOD source taps attached without the world hook "
@@ -467,6 +516,84 @@ bool BedrockRuntime::installHook() noexcept {
     std::uintptr_t updateAddress = updateMatch.address;
     const std::uintptr_t playerAddress = playerMatch.address;
     const std::uintptr_t solidAddress = solidMatch.address;
+
+#if defined(SPZR_NEWER_SUPPORT)
+    // Read-only cross-verification against the RTTI-anchored primary `ClientInstance`
+    // vtable. On 1.26.60 / 1.26.62 slot 24 (+0xC0) is the real
+    // `bool update(bool isInitFinished, bool allowGameUpdate)` @ 0x09b7b278 / 0x09b7b338,
+    // while the byte pattern alone could in principle be spoofed by a lookalike in the
+    // 342 MiB binary. Agreement is logged; a conflicting-but-verifying vtable slot wins
+    // over the pattern so a future Clang reschedule cannot mis-target the frame hook.
+    {
+        const auto vtableMatch = sprbedrock::memory::resolveRttiPrimaryVtable(
+            "libminecraftpe.so", "14ClientInstance");
+        if (vtableMatch) {
+            std::uintptr_t regionForAnchor = regionAddress;
+            std::uintptr_t playerForAnchor = playerAddress;
+            if (regionForAnchor == 0) {
+                // Self-anchor through the same vtable so the slot arithmetic still works
+                // when the `getRegion` signature could not be resolved.
+                std::uintptr_t fn = 0;
+                if (safeValue(reinterpret_cast<const void*>(
+                                  vtableMatch.addressPoint +
+                                  newer2660::kDefaultGetRegionSlot * sizeof(void*)),
+                              fn)) {
+                    regionForAnchor =
+                        spzr::mem::untagPointer(reinterpret_cast<const void*>(fn));
+                }
+            }
+            const auto resolved = newer2660::resolveClientUpdateFromVtable(
+                regionForAnchor, playerForAnchor,
+                [&](std::size_t slot, std::uintptr_t& out) noexcept {
+                    void* raw = nullptr;
+                    if (!safeValue(reinterpret_cast<const void*>(
+                                       vtableMatch.addressPoint + slot * sizeof(void*)),
+                                   raw)) {
+                        return false;
+                    }
+                    out = spzr::mem::untagPointer(raw);
+                    return true;
+                },
+                [](std::uintptr_t addr, std::uint32_t& word) noexcept {
+                    return safeValue(reinterpret_cast<const void*>(addr), word);
+                },
+                [](std::uintptr_t addr) noexcept {
+                    return spzr::mem::plausibleCodePointer(
+                        reinterpret_cast<const void*>(addr));
+                });
+            if (resolved.ok) {
+                if (updateAddress == 0) {
+                    SPZR_LOGI("ClientInstanceUpdate recovered from RTTI vtable slot {} "
+                              "(+0x{:x}) at 0x{:x}, existingStub={}B",
+                              resolved.slot, resolved.slot * 8, resolved.address,
+                              resolved.existingStubBytes);
+                    updateAddress = resolved.address;
+                } else if (resolved.address != updateAddress) {
+                    SPZR_LOGW("RTTI ClientInstance vtable slot {} ({}+0x{:x}) -> 0x{:x} "
+                              "differs from pattern target 0x{:x}; preferring the verified "
+                              "vtable entry",
+                              resolved.slot, kRuntimeTargetLabel, resolved.slot * 8,
+                              resolved.address, updateAddress);
+                    updateAddress = resolved.address;
+                } else {
+                    SPZR_LOGI("ClientInstanceUpdate cross-verified: RTTI vtable slot {} "
+                              "(+0x{:x}) == pattern target 0x{:x}, existingStub={}B",
+                              resolved.slot, resolved.slot * 8, resolved.address,
+                              resolved.existingStubBytes);
+                }
+            } else {
+                SPZR_LOGI("RTTI ClientInstance vtable found at 0x{:x} but slot {} did not "
+                          "verify (fieldsReady={}); keeping pattern target 0x{:x}",
+                          vtableMatch.addressPoint,
+                          newer2660::kDefaultClientUpdateSlot, resolved.address != 0,
+                          updateAddress);
+            }
+        } else {
+            SPZR_LOGW("RTTI ClientInstance primary vtable not uniquely resolvable; "
+                      "falling back to signature/anchor target 0x{:x}", updateAddress);
+        }
+    }
+#endif
 
     if (!updateAddress) {
         const auto report = sprbedrock::memory::scanDiagnostics(
@@ -620,6 +747,55 @@ bool BedrockRuntime::installHook() noexcept {
                   updateAddress, rc, existingStubBytes);
         return false;
     }
+
+#if defined(SPZR_NEWER_SUPPORT)
+    // ---------------------------------------------------------------------
+    // Runtime build fingerprint + wrong-edition guard.
+    // ---------------------------------------------------------------------
+    // A user report on 1.26.62 showed every helper resolving correctly while the
+    // *hooked* address was 0x09b6ee58 - the dead UI callback the shipped 0.1.9.6
+    // package picked. Reproducing that here costs one log line and turns a silent
+    // "audio does nothing" into a named cause.
+    {
+        const std::string modulePath =
+            sprbedrock::memory::mappedModulePath("libminecraftpe.so");
+        const std::string buildVersion =
+            sprbedrock::memory::parseBedrockVersionFromPath(modulePath);
+        SPZR_LOGI("runtime library: path={} version={}", modulePath.empty() ? "(unmapped)" : modulePath,
+                  buildVersion.empty() ? "(unparsed)" : buildVersion);
+
+        const std::uintptr_t rva = updateAddress -
+                                   (reinterpret_cast<std::uintptr_t>(
+                                        sprbedrock::memory::mappedModuleBase("libminecraftpe.so")));
+        const bool deadUiCallback =
+            (rva == kDeadUiCallbackRva2660 || rva == kDeadUiCallbackRva2662);
+        if (deadUiCallback) {
+            SPZR_LOGE("REFUSING to keep the hook: 0x{:x} is RVA 0x{:x}, the dead non-virtual "
+                      "UI screen callback that SPZR Newer Support 0.1.9.6 hooked by mistake. "
+                      "No frame would ever tick, so no acoustics would ever run. This build of "
+                      "the mod is stale: install SPZR Newer Support {} "
+                      "(slot 24 of the RTTI ClientInstance vtable).",
+                      updateAddress, rva, spzr::version::Version);
+            return false;
+        }
+        const bool knownVerifiedRva = (rva == kUpdateRva2660 || rva == kUpdateRva2662);
+        if (knownVerifiedRva) {
+            SPZR_LOGI("ClientInstanceUpdate verified at RVA 0x{:x} ({} build, slot {})", rva,
+                      rva == kUpdateRva2660 ? "1.26.60" : "1.26.62",
+                      newer2660::kDefaultClientUpdateSlot);
+        } else if (!buildVersion.empty()) {
+            SPZR_LOGW("ClientInstanceUpdate at RVA 0x{:x}, which is neither the verified "
+                      "1.26.60 (0x{:x}) nor 1.26.62 (0x{:x}) entry; the runtime build appears "
+                      "to be {} and the signature/anchor+vtable path accepted it. If audio "
+                      "stays silent, send this log: the RVA is the retarget value.",
+                      rva, kUpdateRva2660, kUpdateRva2662, buildVersion);
+        } else {
+            SPZR_LOGW("ClientInstanceUpdate at unverified RVA 0x{:x} (runtime version could "
+                      "not be parsed); proceeding on the signature+anchor+vtable verdict.",
+                      rva);
+        }
+    }
+#endif
 
     g_updateTarget.store(reinterpret_cast<void*>(updateAddress), std::memory_order_release);
     hookInstalled_.store(true, std::memory_order_release);
