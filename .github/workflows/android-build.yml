@@ -135,6 +135,9 @@ jobs:
           set -euo pipefail
           ver="${{ steps.meta.outputs.version }}"
           ns_ver="${{ steps.meta.outputs.ns_version }}"
+          safe_ver="$(printf '%s' "${ver%%-*}" | tr '.' '_')"
+          og_pack="SPZR-EFX-${safe_ver}.levipack"
+          og_zip="SPZR-EFX-${safe_ver}.zip"
 
           python3 scripts/package_levipack.py \
             --library dist/libSPZR.so \
@@ -142,7 +145,8 @@ jobs:
             --version-header include/spzr/Version.hpp \
             --license assets/LICENSE \
             --notice assets/NOTICE \
-            --output "dist/SPZR-EFX-${ver}.levipack"
+            --output "dist/${og_pack}"
+          cp "dist/${og_pack}" "dist/${og_zip}"
 
           ns_pack="SPZR-Newer-Support-${ns_ver}.levipack"
           python3 scripts/package_levipack.py \
@@ -156,16 +160,16 @@ jobs:
 
           (cd dist && sha256sum \
             libSPZR.so \
-            "SPZR-EFX-${ver}.levipack" \
+            "${og_pack}" \
+            "${og_zip}" \
             "SPZR-EFX-${ver}-source.zip" \
             newer-support/libSPZR_NewerSupport.so \
             "newer-support/${ns_pack}" > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
-          python3 - "$ver" "$ns_ver" "${{ github.repository }}" <<'PY'
+          python3 - "$ver" "$ns_ver" "$og_pack" "${{ github.repository }}" <<'PY'
           import base64, json, pathlib, subprocess, sys
-          ver, ns_ver, repo = sys.argv[1], sys.argv[2], sys.argv[3]
-          og_pack = f"SPZR-EFX-{ver}.levipack"
+          ver, ns_ver, og_pack, repo = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
           items = [
               ("libSPZR.so", pathlib.Path("dist/libSPZR.so")),
               (og_pack, pathlib.Path("dist") / og_pack),
@@ -191,7 +195,8 @@ jobs:
           name: SPZR-EFX-${{ steps.meta.outputs.version }}-android-arm64
           path: |
             dist/libSPZR.so
-            dist/SPZR-EFX-${{ steps.meta.outputs.version }}.levipack
+            dist/SPZR-EFX-*.levipack
+            dist/SPZR-EFX-*[0-9].zip
             dist/SPZR-EFX-${{ steps.meta.outputs.version }}-source.zip
             dist/SHA256SUMS.txt
             dist/elf-report.txt
