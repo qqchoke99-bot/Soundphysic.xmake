@@ -121,7 +121,7 @@ class Elf64:
         self.path = path
         self.fh = open(path, "rb")
         self.mm = mmap.mmap(self.fh.fileno(), 0, access=mmap.ACCESS_READ)
-        e_phoff, _, _, _, e_phentsize, e_phnum, _, _ = struct.unpack_from("<QQQIHHHH", self.mm, 32)
+        e_phoff, _, _, _, e_phentsize, e_phnum = struct.unpack_from("<QQIHHH", self.mm, 32)
         self.loads: list[tuple[int, int, int, int, int]] = []
         dyn_off = dyn_sz = 0
         for i in range(e_phnum):
