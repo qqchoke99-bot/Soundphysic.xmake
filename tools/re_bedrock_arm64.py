@@ -328,7 +328,7 @@ class Elf64Image:
                     d_add, pos = self._decode_sleb128(mv, pos)
                     addend += d_add
                 if (r_info & 0xFFFFFFFF) == self.R_AARCH64_RELATIVE and has_addend:
-                    self.rela_relative[offset & 0xFFFFFFFFFFFFFFFF] = addend & 0xFFFFFFFFFFFFFFFF
+                    self.rela_relative[offset & 0xFFFFFFFFFFFFFFFF] = addend & 0x00FFFFFFFFFFFFFF
             done += group_size
 
     def _load_relocations(self) -> None:
@@ -343,7 +343,7 @@ class Elf64Image:
                 mv = memoryview(self.mm)[soff : soff + ssz]
                 for r_off, r_info, r_addend in struct.iter_unpack("<QQq", mv):
                     if (r_info & 0xFFFFFFFF) == self.R_AARCH64_RELATIVE:
-                        self.rela_relative[r_off] = r_addend & 0xFFFFFFFFFFFFFFFF
+                        self.rela_relative[r_off] = r_addend & 0x00FFFFFFFFFFFFFF
             elif stype in (SHT_ANDROID_REL, SHT_ANDROID_RELA) and ssz >= 8:
                 self._decode_aps2(soff, ssz)
             elif stype in (self.SHT_RELR, SHT_ANDROID_RELR) and ssz >= 8:
@@ -392,11 +392,11 @@ class Elf64Image:
 
     def read_ptr(self, va: int) -> Optional[int]:
         if va in self.rela_relative:
-            return self.rela_relative[va]
+            return self.rela_relative[va] & 0x00FFFFFFFFFFFFFF
         off = self.va_to_off(va)
         if off is None or off + 8 > self.size:
             return None
-        return struct.unpack_from("<Q", self.mm, off)[0]
+        return struct.unpack_from("<Q", self.mm, off)[0] & 0x00FFFFFFFFFFFFFF
 
     def build_id(self) -> str:
         sec = self.sec_by_name.get(".note.gnu.build-id")
@@ -543,35 +543,46 @@ class Elf64Image:
         return total, hits
 
     def build_ptr_index(self, targets: set[int]) -> Dict[int, List[int]]:
-        """Single fast pass over writable/relro segments: target_va -> [slot_va, ...]."""
+        """Single fast pass over relocations + writable segments: target_va -> [slot_va, ...]."""
         result: Dict[int, List[int]] = {t: [] for t in targets}
         if not targets:
             return result
-        # 1) Explicit R_AARCH64_RELATIVE map
+        # 1) Explicit R_AARCH64_RELATIVE map (already untagged to low 56 bits; also check low 32 bits)
+        low32_map: Dict[int, List[int]] = {}
+        for t in targets:
+            low32_map.setdefault(t & 0xFFFFFFFF, []).append(t)
         for slot_va, tgt_va in self.rela_relative.items():
             if tgt_va in result:
                 result[tgt_va].append(slot_va)
-        # 2) Direct 8-byte aligned words in writable PT_LOADs (covers RELR / pre-applied addends)
-        for ld in self.loads:
-            if not (ld["flags"] & self.PF_W):
-                continue
-            base_off = ld["offset"]
-            base_va = ld["vaddr"]
-            fsz = ld["filesz"] & ~7
-            # Fast byte search for each target's 8-byte LE representation!
-            for t in targets:
-                needle = struct.pack("<Q", t)
-                pos = base_off
-                end = base_off + fsz
-                while pos < end:
-                    f = self.mm.find(needle, pos, end)
-                    if f < 0:
-                        break
-                    if ((f - base_off) & 7) == 0:
-                        sva = base_va + (f - base_off)
-                        if sva not in result[t]:
-                            result[t].append(sva)
-                    pos = f + 1
+            else:
+                lo = tgt_va & 0xFFFFFFFF
+                if lo in low32_map:
+                    for t in low32_map[lo]:
+                        if (tgt_va & 0x0000FFFFFFFFFFFF) == t:
+                            result[t].append(slot_va)
+        # 2) Direct 8-byte aligned low-32-bit match in writable PT_LOADs (only when RELA is absent or small target set)
+        if len(self.rela_relative) < 1000 or len(targets) <= 16:
+            for ld in self.loads:
+                if not (ld["flags"] & self.PF_W):
+                    continue
+                base_off = ld["offset"]
+                base_va = ld["vaddr"]
+                fsz = ld["filesz"] & ~7
+                for t in targets:
+                    needle4 = struct.pack("<I", t & 0xFFFFFFFF)
+                    pos = base_off
+                    end = base_off + fsz
+                    while pos + 8 <= end:
+                        f = self.mm.find(needle4, pos, end - 4)
+                        if f < 0:
+                            break
+                        if ((f - base_off) & 7) == 0:
+                            full = struct.unpack_from("<Q", self.mm, f)[0]
+                            if (full & 0x0000FFFFFFFFFFFF) == t:
+                                sva = base_va + (f - base_off)
+                                if sva not in result[t]:
+                                    result[t].append(sva)
+                        pos = f + 4
         for t in result:
             result[t].sort()
         return result
@@ -1049,50 +1060,66 @@ def audit_libminecraftpe(path: Path) -> Dict[str, object]:
         syms = elf.dynsyms()
         fmod_imports = sorted(k for k, v in syms.items() if k.startswith("_ZN4FMOD") and v[2] == 0)
 
-        # Find embedded 1.26.60.x version strings in rodata
+        # Find embedded version strings across readable PT_LOADs (including merged R+X .rodata)
         print("[mc] scanning version strings...", flush=True)
         ver_hits: set[str] = set()
         for ld in elf.loads:
-            if (ld["flags"] & elf.PF_X) or (ld["flags"] & elf.PF_W):
+            if ld["flags"] & elf.PF_W:
                 continue
-            chunk = memoryview(elf.mm)[ld["offset"] : ld["offset"] + ld["filesz"]]
-            for m in re.finditer(rb"(?:1\.)?26\.6[0-9](?:\.[0-9]{1,3}){0,2}", chunk):
-                s = bytes(m.group(0)).decode("ascii", errors="replace")
-                # Check null-terminated or clean boundary
-                st = m.start()
-                en = m.end()
-                pre = chunk[st - 1] if st > 0 else 0
-                post = chunk[en] if en < len(chunk) else 0
-                if pre in (0, 32, 118, 47) and post in (0, 32, 10, 13):
-                    ver_hits.add(s)
+            ro_end = min(ld["filesz"], 0x6000000)  # .rodata sits in the first ~96 MiB
+            pos = ld["offset"]
+            end = ld["offset"] + ro_end
+            for pat in (
+                rb"\x00(1\.26\.[0-9]{1,3}(?:\.[0-9]{1,3})?)\x00",
+                rb"\x00(26\.[0-9]{1,3}(?:\.[0-9]{1,3})?)\x00",
+                rb"\x00(1\.21\.[0-9]{1,3}(?:\.[0-9]{1,3})?)\x00",
+            ):
+                for m in re.finditer(pat, elf.mm[pos:end]):
+                    ver_hits.add(m.group(1).decode("ascii", errors="replace"))
 
-        # 1) Test existing 1.26.52 patterns verbatim
-        print("[mc] testing 1.26.52 signatures...", flush=True)
+        # 1) Test existing 1.26.52 AND candidate 26.60+ patterns
+        print("[mc] testing 1.26.52 + candidate 26.60+ signatures...", flush=True)
         og_patterns = {
-            "ClientUpdate_7pair": (
+            "ClientUpdate_7pair_x25": (
                 "? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 "
                 "FD 03 00 91 ? ? ? D1 59 D0 3B D5 F3 03 00 AA F4 03 01 2A "
                 "? ? ? F9 ? ? ? F8 ? ? ? F9 ? ? ? F9"
             ),
-            "ClientUpdate_6pair": (
+            "ClientUpdate_6pair_anyTpidr": (
                 "? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 "
-                "FD 03 00 91 ? ? ? D1 59 D0 3B D5 F3 03 00 AA F4 03 01 2A "
+                "FD 03 00 91 ? ? ? D1 ? D0 3B D5 F3 03 00 AA F4 03 01 2A "
                 "? ? ? F9 ? ? ? F8 ? ? ? F9 ? ? ? F9"
             ),
-            "ClientUpdate_5pair": (
+            "ClientUpdate_5pair_2660_exact": (
                 "? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 "
-                "FD 03 00 91 ? ? ? D1 59 D0 3B D5 F3 03 00 AA F4 03 01 2A "
+                "FD 03 00 91 ? ? ? D1 57 D0 3B D5 F3 03 00 AA F4 03 01 2A "
                 "? ? ? F9 ? ? ? F8 ? ? ? F9 ? ? ? F9"
             ),
-            "ClientUpdate_AnchorCore_x25": "59 D0 3B D5 F3 03 00 AA F4 03 01 2A",
+            "ClientUpdate_5pair_anyTpidr": (
+                "? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 "
+                "FD 03 00 91 ? ? ? D1 ? D0 3B D5 F3 03 00 AA F4 03 01 2A "
+                "? ? ? F9 ? ? ? F8 ? ? ? F9 ? ? ? F9"
+            ),
+            "ClientUpdate_Anchor_anyTpidr_tail4": (
+                "FD 03 00 91 ? ? ? D1 ? D0 3B D5 F3 03 00 AA F4 03 01 2A "
+                "? ? ? F9 ? ? ? F8 ? ? ? F9 ? ? ? F9"
+            ),
+            "ClientUpdate_Anchor_anyTpidr_blr": (
+                "FD 03 00 91 ? ? ? D1 ? D0 3B D5 F3 03 00 AA F4 03 01 2A "
+                "? ? ? F9 ? ? ? F8 08 00 40 F9 ? ? ? F9 00 01 3F D6"
+            ),
             "GetLocalPlayer_2652": (
                 "? ? ? D1 ? ? ? A9 ? ? ? F9 ? ? ? 91 53 D0 3B D5 E8 03 00 AA "
                 "? ? ? 91 ? ? ? F9 ? ? ? 91 ? ? ? F8 ? ? ? 95 ? ? ? 91 ? ? ? 95 "
                 "? ? ? 36 ? ? ? 91 ? ? ? 52 ? ? ? 94"
             ),
-            "GetLocalPlayer_Core": "53 D0 3B D5 E8 03 00 AA",
+            "GetLocalPlayer_anyTpidr_anyBl": (
+                "? ? ? D1 ? ? ? A9 ? ? ? F9 ? ? ? 91 ? D0 3B D5 E8 03 00 AA "
+                "? ? ? 91 ? ? ? F9 ? ? ? 91 ? ? ? F8 ? ? ? ? ? ? ? 91 ? ? ? ? "
+                "? ? ? 36 ? ? ? 91 21 00 80 52"
+            ),
             "BlockSolid_2652": "? ? ? F9 ? ? ? B9 ? ? ? 29 ? ? ? F9 E1 03 08 2A",
-            "BlockSolid_Relaxed_mov_w1_w8": "00 40 F9 ? ? ? B9 ? ? ? 29 ? ? ? F9 E1 03 08 2A",
+            "BlockSolid_2660_with_br": "? ? 40 F9 ? ? 40 B9 ? ? 40 29 ? ? ? F9 E1 03 08 2A ? ? 1F D6",
         }
         og_results: Dict[str, object] = {}
         for pname, pat in og_patterns.items():
@@ -1106,6 +1133,146 @@ def audit_libminecraftpe(path: Path) -> Dict[str, object]:
         # 2) Scan generalized ClientInstance::update anchor candidates
         print("[mc] scanning generalized ClientUpdate anchors...", flush=True)
         update_anchors = scan_client_update_anchors(elf)
+
+        # 2b) Direct vtable discovery for known functions (0x9b6ed98 ClientUpdate, 0x9b7f610 GetLocalPlayer)
+        # Works EVEN when C++ RTTI (-fno-rtti) is disabled!
+        print("[mc] discovering vtables directly via known methods & BlockSource/Actor probes...", flush=True)
+        direct_fn_refs = elf.build_ptr_index({0x9B6ED98, 0x9B7F610})
+        direct_ci_vtable: Dict[str, object] = {"refs": {f"0x{k:x}": [f"0x{x:x}" for x in v] for k, v in direct_fn_refs.items()}}
+        # For each ref to GetLocalPlayer (0x9b7f610), walk backwards to find vtable base (offset_to_top == 0, rtti_ptr == 0 or zti)!
+        for ref_va in direct_fn_refs.get(0x9B7F610, []):
+            vt_base = ref_va
+            for step in range(1, 200):
+                cand = ref_va - step * 8
+                val = elf.read_ptr(cand)
+                # Under -fno-rtti, vtable prefix is [offset_to_top (<=0, not exec), typeinfo (0)]!
+                # Under RTTI, vtable prefix is [offset_to_top (<=0, not exec), typeinfo (non-exec data ptr)]!
+                if val is None or not elf.is_exec_va(val):
+                    # Note: pure virtual __cxa_pure_virtual IS exec_va, null/zti is NOT exec_va!
+                    vt_base = cand + 8
+                    break
+            slot_of_glp = (ref_va - vt_base) // 8
+            prefix_m2 = elf.read_s64(vt_base - 16)
+            prefix_m1 = elf.read_ptr(vt_base - 8)
+            slots_dump = []
+            for si in range(0, 75):
+                fp = elf.read_ptr(vt_base + si * 8)
+                if fp is None or (fp != 0 and not elf.is_exec_va(fp)):
+                    break
+                n_d = 22 if (slot_of_glp - 8 <= si <= slot_of_glp + 6) else 6
+                slots_dump.append({
+                    "slot": si,
+                    "vtable_off": f"0x{si * 8:x}",
+                    "va": f"0x{fp:x}",
+                    "is_update": fp == 0x9B6ED98,
+                    "is_getLocalPlayer": fp == 0x9B7F610,
+                    "disasm": elf.disasm(fp, n_d) if fp else [],
+                })
+            direct_ci_vtable[f"vtable_at_0x{vt_base:x}"] = {
+                "vt_base": f"0x{vt_base:x}",
+                "prefix_offset_to_top": prefix_m2,
+                "prefix_typeinfo": f"0x{prefix_m1:x}" if prefix_m1 is not None else None,
+                "getLocalPlayer_slot": slot_of_glp,
+                "slots": slots_dump,
+            }
+
+        # Direct Actor::getPosition() + Actor::getPosPrev() adjacent vtable pair scanner (works even with -fno-rtti!!):
+        # Finds EVERY vtable in the binary that has two adjacent slots:
+        #   slot[k]  : LDR X0, [X0, #off]; RET
+        #   slot[k+1]: LDR Xn, [X0, #off]; ADD X0, Xn, #0xC; RET   (mPosPrev at StateVectorComponent + 0xC!)
+        print("[mc] scanning ALL vtables for Actor::getPosition + Actor::getPosPrev pair...", flush=True)
+        # Step A: find all tiny functions `LDR X0, [X0, #off]; RET` and `LDR Xn, [X0, #off]; ADD X0, Xn, #0xC; RET` in .text!
+        getpos_fns: Dict[int, int] = {}      # fn_va -> off
+        getposprev_fns: Dict[int, int] = {}  # fn_va -> off
+        ret_bytes = b"\xc0\x03\x5f\xd6"
+        for ld in elf.loads:
+            if not (ld["flags"] & elf.PF_X):
+                continue
+            s_off = ld["offset"]
+            s_end = s_off + ld["filesz"]
+            s_va = ld["vaddr"]
+            pos = s_off + 8
+            while pos + 4 <= s_end:
+                f = elf.mm.find(ret_bytes, pos, s_end)
+                if f < 0:
+                    break
+                if ((f - s_off) & 3) == 0:
+                    w_m1 = struct.unpack_from("<I", elf.mm, f - 4)[0]
+                    # Check `LDR X0, [X0, #imm]; RET` with 0x100 <= imm <= 0x600
+                    if (w_m1 & 0xFFC003FF) == 0xF9400000:
+                        imm = ((w_m1 >> 10) & 0xFFF) * 8
+                        if 0x100 <= imm <= 0x600:
+                            # Ensure clean boundary before w_m1 (previous insn is RET/B/BR/UDF/NOP)
+                            w_m2 = struct.unpack_from("<I", elf.mm, f - 8)[0]
+                            if (
+                                w_m2 == 0xD65F03C0
+                                or (w_m2 & 0xFC000000) == 0x14000000
+                                or (w_m2 & 0xFFFFFC1F) == 0xD61F0000
+                                or w_m2 in (0xD503201F, 0x00000000)
+                                or (w_m2 >> 16) == 0xD420
+                            ):
+                                getpos_fns[s_va + (f - 4 - s_off)] = imm
+                    # Check `LDR Xn, [X0, #imm]; ADD X0, Xn, #0xC; RET` (add x0, xn, #0xc -> imm12=0xc -> 0x91003000 | (rn<<5))
+                    elif (w_m1 & 0xFFFFFC1F) == 0x91003000 and f >= s_off + 12:
+                        rn = (w_m1 >> 5) & 0x1F
+                        w_m2 = struct.unpack_from("<I", elf.mm, f - 8)[0]
+                        if (w_m2 & 0xFFC003FF) == (0xF9400000 | rn):
+                            imm = ((w_m2 >> 10) & 0xFFF) * 8
+                            if 0x100 <= imm <= 0x600:
+                                getposprev_fns[s_va + (f - 8 - s_off)] = imm
+                pos = f + 4
+
+        # Only keep offsets that have BOTH getPosition (off) AND getPosPrev (off, +0xC)!
+        shared_offs = set(getpos_fns.values()) & set(getposprev_fns.values())
+        cand_pos_vas = {va for va, off in getpos_fns.items() if off in shared_offs}
+        cand_prev_vas = {va for va, off in getposprev_fns.items() if off in shared_offs}
+        pos_vt_refs = elf.build_ptr_index(cand_pos_vas | cand_prev_vas)
+        actor_vtable_matches: List[Dict[str, object]] = []
+        prev_slot_set = {sva: fn for fn in cand_prev_vas for sva in pos_vt_refs.get(fn, [])}
+        for pfn in cand_pos_vas:
+            poff = getpos_fns[pfn]
+            for sva in pos_vt_refs.get(pfn, []):
+                # Check if sva+8 or sva-8 holds getPosPrev with the SAME field offset!
+                for delta in (8, -8, 16):
+                    if (sva + delta) in prev_slot_set:
+                        prev_fn = prev_slot_set[sva + delta]
+                        if getposprev_fns[prev_fn] == poff:
+                            # Walk backwards to find vtable base and count how many vtables share this pair (Actor has ~150 subclasses!)
+                            vt_b = sva
+                            for st in range(1, 120):
+                                c = sva - st * 8
+                                pv = elf.read_ptr(c)
+                                if pv is None or not elf.is_exec_va(pv):
+                                    vt_b = c + 8
+                                    break
+                            actor_vtable_matches.append({
+                                "vtable_base": f"0x{vt_b:x}",
+                                "getPos_slot": (sva - vt_b) // 8,
+                                "getPosPrev_slot": (sva + delta - vt_b) // 8,
+                                "getPos_fn": f"0x{pfn:x}",
+                                "getPosPrev_fn": f"0x{prev_fn:x}",
+                                "state_vector_offset": f"0x{poff:x}",
+                            })
+        # Summarize by (getPos_fn, getPosPrev_fn, state_vector_offset, getPos_slot)
+        actor_sv_summary: Dict[str, Dict[str, object]] = {}
+        for m in actor_vtable_matches:
+            key = f"{m['state_vector_offset']}@slot{m['getPos_slot']}_{m['getPosPrev_slot']}({m['getPos_fn']},{m['getPosPrev_fn']})"
+            if key not in actor_sv_summary:
+                actor_sv_summary[key] = {**m, "subclass_vtable_count": 0}
+                pfn_i = int(str(m["getPos_fn"]), 16)
+                prev_i = int(str(m["getPosPrev_fn"]), 16)
+                actor_sv_summary[key]["getPos_disasm"] = elf.disasm(pfn_i, 2)
+                actor_sv_summary[key]["getPosPrev_disasm"] = elf.disasm(prev_i, 3)
+                # Also check getPosDelta (+0x18) nearby in same vtable!
+                vtb_i = int(str(m["vtable_base"]), 16)
+                ps = int(m["getPos_slot"])  # type: ignore
+                neighbors = []
+                for ns in range(max(0, ps - 2), ps + 5):
+                    nfp = elf.read_ptr(vtb_i + ns * 8)
+                    if nfp and elf.is_exec_va(nfp):
+                        neighbors.append({"slot": ns, "va": f"0x{nfp:x}", "disasm": elf.disasm(nfp, 5)})
+                actor_sv_summary[key]["neighbor_slots"] = neighbors
+            actor_sv_summary[key]["subclass_vtable_count"] = int(actor_sv_summary[key]["subclass_vtable_count"]) + 1  # type: ignore
 
         # 3) Resolve primary RTTI vtables
         print("[mc] resolving Itanium C++ RTTI vtables...", flush=True)
@@ -1248,6 +1415,8 @@ def audit_libminecraftpe(path: Path) -> Dict[str, object]:
             "fmod_imports": fmod_imports,
             "og_2652_pattern_results": og_results,
             "generalized_client_update_anchors": update_anchors,
+            "direct_client_instance_vtables": direct_ci_vtable,
+            "direct_actor_state_vector_summary": actor_sv_summary,
             "rtti": rtti_clean,
             "client_instance_vtable_slots": ci_slots_dump,
             "blocksource_blockpos_thunks": bs_thunks,
@@ -1323,7 +1492,25 @@ def main() -> int:
         lines.append("\n### RTTI Vtables")
         for k, v in mc["rtti"].items():
             lines.append(f"- `{k}`: zts={v['zts']} zti={v['zti']} vtables={v['vtables']}")
-        lines.append("\n### Actor StateVector Getters")
+        lines.append("\n### Direct ClientInstance Vtables")
+        for k, v in mc.get("direct_client_instance_vtables", {}).items():
+            if k == "refs":
+                lines.append(f"- refs: `{v}`")
+            else:
+                lines.append(
+                    f"- `{k}`: offset_to_top={v['prefix_offset_to_top']} "
+                    f"typeinfo={v['prefix_typeinfo']} getLocalPlayer_slot={v['getLocalPlayer_slot']} "
+                    f"slots_dumped={len(v['slots'])}"
+                )
+        lines.append("\n### Direct Actor StateVector Summary (getPos + getPosPrev pairs)")
+        for k, v in sorted(
+            mc.get("direct_actor_state_vector_summary", {}).items(),
+            key=lambda kv: -kv[1]["subclass_vtable_count"],
+        )[:15]:
+            lines.append(
+                f"- `{k}`: subclass_vtables={v['subclass_vtable_count']} "
+                f"offset=`{v['state_vector_offset']}` slot={v['getPos_slot']}/{v['getPosPrev_slot']}"
+            )
         for k, v in mc["actor_state_vector_getters"].items():
             lines.append(f"- `{k}`: {len(v)} getters")
             for g in v:
