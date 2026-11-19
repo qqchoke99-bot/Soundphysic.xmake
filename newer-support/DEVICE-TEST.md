@@ -126,8 +126,12 @@ Small rooms come out ~2-3x shorter than the room they represent, while big caver
 already at or above it. The cause is the per-block **absorption** the probe derives from the
 material table: `0.80 * exp(-1.90 * reflectivity)` makes wood (0.40) a 37%-absorptive
 surface, so a wooden house is modelled as an anechoic chamber rather than as plasterboard.
-Changing that constant changes every room in the game, so it is deliberately not being
-bundled into this fix - say the word and it becomes its own change with its own numbers.
+Changing that constant changes every room in the game, so it was deliberately not bundled
+into this fix.
+
+> **Status: declined by the author (2026-11-19).** The current room lengths are considered
+> acceptable, so this stays as-is. The numbers above are kept only so the analysis is not
+> lost if it is ever revisited; do not re-raise it as a pending item.
 
 ### 3. "echo=false even with the toggle on, and sometimes echo=true but I hear nothing"
 
