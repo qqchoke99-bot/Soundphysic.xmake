@@ -78,6 +78,10 @@ private:
     bool hadOcclusionModeSnapshot_ = false;
     bool wasAnyPerSourceActive_ = false;
     bool hadValidAcousticInputs_ = false;
+    // Set once a real room has been published, so a later empty measurement can hold the
+    // last good room instead of collapsing to silence.
+    bool havePublishedRoom_ = false;
+    float lastPublishedWet_ = 0.0f;
     bool haveLastMeasuredPos_ = false;
     spr::Vec3 lastMeasuredPos_{};
     std::chrono::steady_clock::time_point nextMeasurement_{};

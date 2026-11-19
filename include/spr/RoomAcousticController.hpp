@@ -53,6 +53,9 @@ public:
     // Wet envelope below this reads as silence in the mix (-24 dB) and is not ramped
     // from zero when a real room is established on the next measurement.
     static constexpr float kSilenceFloor = 0.06f;
+    // Measurements this close after a region swap are allowed to report "no world yet"
+    // without being treated as a confirmed open sky.
+    static constexpr std::uint8_t kEmptyWorldStreakLimit = 2;
 
     RoomAcousticController() noexcept = default;
     explicit RoomAcousticController(const SoundPhysicsConfig& config) noexcept
@@ -204,6 +207,24 @@ private:
         const auto& dir = out.directional;
         const auto& spp = out.spp;
         const float surfaceHardness = std::clamp(1.0f - dir.meanAbsorption, 0.08f, 0.98f);
+
+        // A measurement that casts rays and hits nothing is either genuinely open sky or
+        // a block snapshot that has not been populated yet. Both produce identical
+        // geometry, and until this was distinguished the second case published an
+        // "infinite void" for the first seconds of a session - measurable in the 0.1.9.9
+        // device log as `kind=open_void ... enc=0.00 dist=48.0m wet=0.000 rays=171` on the
+        // first frame where a player existed, then again 4.7 s later, before settling into
+        // `large_cavern`. Empty results from the first couple of measurements are treated
+        // as "world not ready" and hold whatever was already published; once a real room
+        // has been seen, an empty measurement is a real room exit and is published.
+        const bool geometryEmpty =
+            dir.totalHits == 0 && out.base.raysHit == 0 && spp.hits == 0;
+        if (geometryEmpty && emptyWorldStreak_ < kEmptyWorldStreakLimit) {
+            ++emptyWorldStreak_;
+            out.valid = false;
+            return out;
+        }
+        emptyWorldStreak_ = 0;
 
         // Cross-validate irregular underground cave enclosures against the 32-ray 3D
         // spherical probe and 24-ray SPP visibility. Requires verified structural walls
@@ -735,6 +756,10 @@ private:
     RoomAcousticSnapshot snapshot_{};
     bool hasState_ = false;
     bool hasTiming_ = false;
+    // Number of consecutive measurements that arrived with zero geometry hits before
+    // the first real room was ever seen. Distinguished from a genuinely open sky so a
+    // not-yet-populated block snapshot cannot be published as an infinite void.
+    std::uint8_t emptyWorldStreak_ = 0;
     double lastUpdateSeconds_ = 0.0;
     std::uintptr_t lastRegionToken_ = 0;
     Vec3 lastListener_{};

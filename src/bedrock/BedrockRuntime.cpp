@@ -383,6 +383,8 @@ bool BedrockRuntime::disable() noexcept {
     hadOcclusionModeSnapshot_ = false;
     wasAnyPerSourceActive_ = false;
     hadValidAcousticInputs_ = false;
+    havePublishedRoom_ = false;
+    lastPublishedWet_ = 0.0f;
     audio::FmodMasterEfxBridge::stop();
     audio::FmodSourceOcclusion::stop();
     audio::FmodChannelTap::stop();
@@ -1239,6 +1241,10 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         if (hadValidAcousticInputs_ || regionChanged) {
             hadValidAcousticInputs_ = false;
             hadOcclusionModeSnapshot_ = false;
+            // World exit or dimension change: the old room is meaningless, so drop the
+            // held result rather than letting a new world inherit it.
+            havePublishedRoom_ = false;
+            lastPublishedWet_ = 0.0f;
             roomController_.withdraw();
             // Stop new wet input immediately; AcousticPermission preserves any active
             // tail across its bounded 3 s window and fades the wet return to zero.
@@ -1280,8 +1286,20 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
             nowSeconds, spr::RoomAcousticController::kDefaultIntervalSeconds);
 
         if (!snap.valid) {
-            audio::FmodMasterEfxBridge::clearAcoustics();
-            audio::FmodMasterEfxBridge::tick(fmodSystem, features.reverb, features.echo, 0.0f);
+            // The controller invalidates a measurement when it has no world yet. If a
+            // room was already established, keep publishing it instead of collapsing to
+            // silence - a single empty sample is not evidence that the room is gone, and
+            // the next 500 ms tick re-measures anyway. Before any room has been published
+            // there is nothing to hold, so the existing silent standby applies.
+            if (havePublishedRoom_) {
+                audio::FmodMasterEfxBridge::tick(
+                    fmodSystem, features.reverb, features.echo,
+                    lastPublishedWet_);
+            } else {
+                audio::FmodMasterEfxBridge::clearAcoustics();
+                audio::FmodMasterEfxBridge::tick(
+                    fmodSystem, features.reverb, features.echo, 0.0f);
+            }
         } else {
             if (snap.reverbAuthorized && snap.decaySeconds > 0.0f) {
                 audio::FmodMasterEfxBridge::publishRoomShape(
@@ -1302,6 +1320,8 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
             // evaluation would need the occlusion pass to publish instead, and that is a
             // larger change than this.
             g_publishedRoomAcoustics = snap.acoustics;
+            havePublishedRoom_ = true;
+            lastPublishedWet_ = snap.environmentWet;
             audio::FmodChannelTap::forEachActiveChannel(&publishRoomToChannel);
             audio::FmodMasterEfxBridge::tick(
                 fmodSystem, features.reverb, features.echo, snap.environmentWet);
