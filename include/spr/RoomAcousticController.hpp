@@ -400,17 +400,21 @@ private:
                     // +9 dB were both described as "still too soft".
                     //
                     // Now size drives how much of the base cutoff is removed:
-                    //   amount     = 0.965 + 0.025 * deepDarken      (96.5% .. 99.0%)
+                    //   amount     = 0.965 + 0.010 * deepDarken      (96.5% .. 97.5%)
                     //   darkCutoff = 1 - amount * cavernDarken       (multiplier, monotonic)
                     // Against the ~0.90 base cutoff that is roughly:
-                    //   3.2 s -> 0.032 (+8.5 dB)   4.2 s -> 0.030 (+8.6 dB)
-                    //   5.2 s -> 0.026 (+9.2 dB)   6.2 s -> 0.022 (+10 dB)
-                    //   8.0 s -> 0.011 (+16 dB)   13 s+  -> 0.009 (+18 dB)
-                    // Every one of those is darker than the 0.036 the previous build
-                    // produced for the same cave, which is what "still too soft" meant.
-                    // The 0.004 clamp below is a safety net, not a design point.
+                    //   3.2 s -> 0.032 (+8.5 dB)   4.2 s -> 0.031 (+8.6 dB)
+                    //   5.2 s -> 0.029 (+8.9 dB)   6.2 s -> 0.028 (+9.3 dB)
+                    //   8.0 s -> 0.026 (+9.7 dB)   13 s+  -> 0.023 (+10 dB)
+                    //
+                    // The deep term is deliberately weak. An earlier pass used 0.025 and
+                    // drove 13 s caves to 0.009 (~+17 dB), which measured as "the pitch
+                    // goes down but far too much" - the tail stopped reading as a cave and
+                    // started reading as a muffled room. Size still adds darkening, but
+                    // the range from the smallest to the largest cave is now ~1.5 dB
+                    // instead of ~10 dB. The 0.004 clamp below is a safety net only.
                     const float deepDarken = detail::smoothstep01(3.5f, 9.0f, targetDecay);
-                    const float amount = 0.965f + 0.025f * deepDarken;
+                    const float amount = 0.965f + 0.010f * deepDarken;
                     const float darkCutoff = 1.0f - amount * cavernDarken;
                     for (std::size_t b = 0; b < 4; ++b) {
                         targetCutoff[b] = std::max(targetCutoff[b] * darkCutoff, 0.004f);
