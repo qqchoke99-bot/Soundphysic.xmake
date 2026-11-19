@@ -173,12 +173,14 @@ constexpr const char* kEchoId = "spzr_ns.echo";
 constexpr const char* kOcclusionId = "spzr_ns.occlusion";
 constexpr const char* kOcclusionVolumeId = "spzr_ns.occlusion_volume";
 constexpr const char* kDopplerId = "spzr_ns.doppler";
+constexpr const char* kRtAudioId = "spzr_ns.rt_audio";
 #else
 constexpr const char* kReverbId = "spzr.reverb";
 constexpr const char* kEchoId = "spzr.echo";
 constexpr const char* kOcclusionId = "spzr.occlusion";
 constexpr const char* kOcclusionVolumeId = "spzr.occlusion_volume";
 constexpr const char* kDopplerId = "spzr.doppler";
+constexpr const char* kRtAudioId = "spzr.rt_audio";
 #endif
 
 void applyReverb(bool on) {
@@ -201,6 +203,10 @@ void applyDoppler(bool on) {
     sprbedrock::bedrock::FeatureState::instance().setDoppler(on);
     SPZR_LOGI("feature toggle: {} = {}", kDopplerId, on);
 }
+void applyRtAudio(bool on) {
+    sprbedrock::bedrock::FeatureState::instance().setRtAudio(on);
+    SPZR_LOGI("feature toggle: {} = {}", kRtAudioId, on);
+}
 
 void applyOcclusionConfig(std::string_view key, bool on) {
     auto& state = sprbedrock::bedrock::FeatureState::instance();
@@ -213,7 +219,7 @@ void applyOcclusionConfig(std::string_view key, bool on) {
     }
 }
 
-constexpr std::array<CardSpec, 5> kCards{{
+constexpr std::array<CardSpec, 6> kCards{{
     {kReverbId, "Reverb", "SPR room reverb feature toggle.", true, false,
      &applyReverb, nullptr},
     {kEchoId, "Echo", "SPR reflected-echo feature toggle.", true, false,
@@ -229,6 +235,11 @@ constexpr std::array<CardSpec, 5> kCards{{
     {kDopplerId, "Doppler Effect",
      "Physical 3D Doppler pitch shift for moving sounds and player movement.", true,
      false, &applyDoppler, nullptr},
+    {kRtAudioId, "RT Audio (Beta)",
+     "Beta: traces reflections from each sound source and plays them as discrete "
+     "early reflections, so reverb starts when the first reflection arrives instead "
+     "of instantly. Changes how the mix sounds - off by default.", false,
+     false, &applyRtAudio, nullptr},
 }};
 
 #if defined(SPZR_NEWER_SUPPORT)

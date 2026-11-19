@@ -12,7 +12,7 @@ bool registerFeatureModules() noexcept {
     const bool ok = spzr::launcher::registerLauncherMenu();
     if (ok) {
         SPZR_LOGI("feature module registration: reverb, echo, occlusion (+lowpass), "
-                  "occlusion_volume, doppler");
+                  "occlusion_volume, doppler, rt_audio (beta)");
     } else {
         static bool g_warnedUnavailable = false;
         if (!g_warnedUnavailable) {

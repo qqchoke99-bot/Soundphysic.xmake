@@ -15,6 +15,10 @@ struct FeatureSnapshot {
     bool soundOcclusion = true;
     bool occlusionVolume = true; // independent EFX module; fixed remaining-gain preset
     bool occlusionLowpass = true;
+    // Opt-in ray-traced early reflections (RT Audio, beta). Off by default: it is the
+    // one toggle that deliberately changes how the mix sounds, so SPZR behaves exactly
+    // as it does today until the user asks for it.
+    bool rtAudio = false;
 
     constexpr spr::OcclusionModeFlags occlusionModes() const noexcept {
         return {occlusion, soundOcclusion, occlusionLowpass, occlusionVolume};
@@ -35,6 +39,7 @@ public:
     void setSoundOcclusion(bool value) noexcept;
     void setOcclusionVolume(bool value) noexcept;
     void setOcclusionLowpass(bool value) noexcept;
+    void setRtAudio(bool value) noexcept;
 
 private:
     std::atomic<bool> reverb_{true};
@@ -44,6 +49,7 @@ private:
     std::atomic<bool> soundOcclusion_{true};
     std::atomic<bool> occlusionVolume_{true};
     std::atomic<bool> occlusionLowpass_{true};
+    std::atomic<bool> rtAudio_{false};
 };
 
 bool registerFeatureModules() noexcept;

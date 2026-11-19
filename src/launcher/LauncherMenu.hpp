@@ -10,7 +10,7 @@
 
 namespace spzr::launcher {
 
-// Registers the five SPZR cards with the launcher's mod menu.
+// Registers the SPZR cards with the launcher's mod menu.
 // Returns false if the launcher's registerModule could not be resolved; the
 // caller treats that as a soft failure (audio toggles stay at their defaults).
 bool registerLauncherMenu() noexcept;
