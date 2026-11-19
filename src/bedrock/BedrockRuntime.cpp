@@ -1281,6 +1281,10 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
 
         roomController_.setConfig(
             FeatureState::instance().applyTo(spr::SoundPhysicsConfig{}));
+        // RT Audio (Beta) also selects Sabine from measured room geometry (real V/S) rather
+        // than the assumed cube, so a long corridor is not voiced as a cube of its mean
+        // wall distance. Off by default, so the shipped mix is untouched.
+        roomController_.setUseMeasuredRoomGeometry(FeatureState::instance().get().rtAudio);
         const auto snap = roomController_.step(
             world_, position, reinterpret_cast<std::uintptr_t>(region),
             nowSeconds, spr::RoomAcousticController::kDefaultIntervalSeconds);

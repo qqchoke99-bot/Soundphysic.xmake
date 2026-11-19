@@ -29,6 +29,11 @@ struct SppRoomMeasurement {
     float portVisibility = 0.0f;
     float meanVisibleDistance = 0.0f;
     float decaySeconds = 0.0f;
+    // Same Sabine decay computed from the real measured spans (V/S) instead of the assumed
+    // cube. Only meaningful when `usedMeasuredGeometry` is true; otherwise it equals
+    // `decaySeconds`. This is what RT Audio (Beta) selects, so the default mix is untouched.
+    float decaySecondsMeasured = 0.0f;
+    bool usedMeasuredGeometry = false;
 };
 
 inline SppRoomMeasurement measureSppRoom(
@@ -147,8 +152,42 @@ inline SppRoomMeasurement measureSppRoom(
     const double side = std::clamp(
         distanceSum / static_cast<double>(out.visibleReturns), 1.0, 180.0);
     out.meanVisibleDistance = static_cast<float>(side);
-    const double volume = side * side * side;
-    const double surface = 6.0 * side * side;
+    // Measured V/S, not an assumed cube.
+    //
+    // Sabine needs V/S, and `side` is only the mean distance to a visible surface. Turning
+    // that into V = side^3, S = 6*side^2 silently assumes the space is a CUBE. For a long
+    // tunnel that assumption is wrong and it always errs the same way:
+    //
+    //   3x3x40 tunnel   true V/S = 0.723   cube of side 5.63 gives 0.938  (+30%)
+    //   3x3x80 tunnel   true V/S = 0.736   cube of side 5.69 gives 0.948  (+29%)
+    //
+    // So a corridor was being voiced as ~30% more reverberant per unit surface than it is,
+    // and its length entered only through `side`, which barely moves between 40 and 80
+    // blocks. This uses the real spans the directional probe already measured.
+    //
+    // Deliberately NOT "make decay grow with length": real Sabine says it does not. Doubling
+    // a tunnel from 40 to 80 blocks moves V/S by 1.6%, because V and S both grow linearly.
+    // Adding length to decay would be less realistic, not more.
+    double volume = side * side * side;
+    double surface = 6.0 * side * side;
+    if (directional != nullptr && directional->valid) {
+        const double length = std::clamp(static_cast<double>(directional->corridorLength), 1.0,
+                                         180.0);
+        const double width = std::clamp(static_cast<double>(directional->minLateralSpan), 1.0, 180.0);
+        // Only trust a vertical span when the space is actually roofed; an open sky column
+        // has no usable height and would fabricate a huge surface.
+        const double roofedHeight = static_cast<double>(directional->verticalSpan);
+        const double height = (directional->ceilingCoverage >= 0.44f && roofedHeight >= 1.0)
+            ? std::clamp(roofedHeight, 1.0, 180.0)
+            : width;
+        const double v = length * width * height;
+        const double s = 2.0 * (length * width + width * height + height * length);
+        if (std::isfinite(v) && std::isfinite(s) && v > 0.0 && s > 0.0) {
+            volume = v;
+            surface = s;
+            out.usedMeasuredGeometry = true;
+        }
+    }
 
     // Combine base probe material absorption and directional aperture escape when
     // available so large caverns keep their measured decay while open roofs/walls bleed
@@ -168,9 +207,21 @@ inline SppRoomMeasurement measureSppRoom(
         }
     }
 
+    // Recompute so the cube-assumed value and the measured-geometry value can both be
+    // reported. `surface`/`volume` above are whichever the geometry path selected, so the
+    // cube version has to be rebuilt explicitly for the comparison.
     const double rawT60 = 0.161 * volume / (surface * alpha) * coupling;
-    out.decaySeconds = static_cast<float>(
-        std::clamp(rawT60, 0.0, static_cast<double>(kMaxReverbDecaySeconds)));
+    const double cubeVolume = side * side * side;
+    const double cubeSurface = 6.0 * side * side;
+    const double rawT60Cube = 0.161 * cubeVolume / (cubeSurface * alpha) * coupling;
+    const auto clampDecay = [](double v) {
+        return static_cast<float>(std::clamp(v, 0.0, static_cast<double>(kMaxReverbDecaySeconds)));
+    };
+
+    // Default stays the cube figure so nothing about the current mix changes. RT Audio
+    // (Beta) selects `decaySecondsMeasured` when it is available.
+    out.decaySeconds = clampDecay(out.usedMeasuredGeometry ? rawT60Cube : rawT60);
+    out.decaySecondsMeasured = out.usedMeasuredGeometry ? clampDecay(rawT60) : out.decaySeconds;
     out.valid = out.decaySeconds > 0.01f;
     return out;
 }

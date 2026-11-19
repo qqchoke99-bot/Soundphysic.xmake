@@ -65,6 +65,14 @@ public:
         config_ = config;
     }
     const SoundPhysicsConfig& config() const noexcept { return config_; }
+
+    // RT Audio (Beta): select Sabine decay computed from the measured spans (real V/S)
+    // instead of the assumed-cube V/S. Off by default so the shipped mix is unchanged;
+    // the runtime flips this from the RT Audio toggle.
+    void setUseMeasuredRoomGeometry(bool enabled) noexcept {
+        useMeasuredRoomGeometry_ = enabled;
+    }
+    bool useMeasuredRoomGeometry() const noexcept { return useMeasuredRoomGeometry_; }
     const RoomAcousticSnapshot& lastSnapshot() const noexcept { return snapshot_; }
 
     void reset() noexcept {
@@ -278,7 +286,11 @@ private:
         if (revAuth > 0.0f) {
             const float baseDecay = sabineDecaySeconds(out.base.probe);
             const float dirDecay = dir.sabineDecaySeconds;
-            const float sppDecay = spp.valid ? spp.decaySeconds : 0.0f;
+            // RT Audio (Beta) takes the geometry-measured decay when the probe produced
+            // real spans; otherwise this is identical to spp.decaySeconds.
+            const float sppDecay = spp.valid
+                ? (useMeasuredRoomGeometry_ ? spp.decaySecondsMeasured : spp.decaySeconds)
+                : 0.0f;
 
             if (effectiveKind == AcousticSpaceKind::LargeCavern &&
                 out.base.probe.enclosure < 0.55f) {
@@ -753,6 +765,7 @@ private:
     }
 
     SoundPhysicsConfig config_{};
+    bool useMeasuredRoomGeometry_ = false;
     RoomAcousticSnapshot snapshot_{};
     bool hasState_ = false;
     bool hasTiming_ = false;
