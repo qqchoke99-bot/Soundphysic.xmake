@@ -109,6 +109,41 @@ int main() {
     std::printf("[rt-audio] restored: gain=%.3f delay=%.4fs\n",
                 static_cast<double>(restoredGain), static_cast<double>(restoredDelay));
 
+    // --- Port chamber: returns arriving from the space beyond the doorway. ----------
+    //
+    // This is the moving-through-a-room cue. It must honour the measured travel distance
+    // of the far return, stay silent when the listener's own room is all there is, and be
+    // completely inert when RT Audio is off.
+    const ALuint portEffect = fx.portSlot() != 0 ? fx.echoEffect() : 0;
+    (void)portEffect;
+    expect(fx.portSlot() != 0, "a port-chamber effect slot must exist");
+    expect(fx.portFilter() != 0, "a port-chamber send filter must exist");
+
+    // A sealed 6 m room: nothing reflects from beyond 17 m, so there is no port. The
+    // listener's own four reverb bands already voice this space; voicing it twice would
+    // thicken every small room.
+    fx.applyPortChamber(true, 4.0f, 0.0f);
+    expect(!fx.portChamberActive(),
+           "no port chamber is engaged when the only returns are the listener's own walls");
+
+    // A doorway 40 m away: the far return must engage.
+    fx.applyPortChamber(true, 40.0f, 0.6f);
+    expect(fx.portChamberActive(),
+           "a measured far return engages the port chamber");
+
+    // Distance below the 3 m floor is the listener's own room again, not a port.
+    fx.applyPortChamber(true, 1.5f, 0.9f);
+    expect(!fx.portChamberActive(),
+           "port chamber stays off for near-field returns that belong to the home room");
+
+    // Disabled must be inert regardless of what geometry is offered.
+    fx.applyPortChamber(false, 40.0f, 0.6f);
+    expect(!fx.portChamberActive(), "disabled RT Audio leaves the port chamber off");
+    fx.applyPortChamber(true, 40.0f, 0.6f);
+    fx.applyPortChamber(false, 40.0f, 0.6f);
+    expect(!fx.portChamberActive(),
+           "turning RT Audio off mid-return closes the port chamber again");
+
     fx.restoreCurrent(prev);
     fx.shutdown();
 

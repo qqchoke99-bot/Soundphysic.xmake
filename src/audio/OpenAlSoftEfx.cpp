@@ -354,6 +354,67 @@ bool OpenAlSoftEfx::applyReflectionShape(bool enabled, float earlyVisibility,
     return alGetError() == AL_NO_ERROR;
 }
 
+// Ray Tracing Audio (beta) port chamber.
+//
+// The four listener reverb bands answer "what does my own room sound like". This answers
+// a different question: when sound leaves a chamber through a doorway, corridor or cave
+// mouth and comes back from the space beyond, when does that return arrive and how loud
+// is it. The geometry is per-source (measured from the source, not the listener), so it
+// lives on its own effect and slot fed by send 5 rather than being folded into the
+// listener bands.
+//
+// EAX reverb is used purely as a delay mechanism: only the early-reflection cluster is
+// audible (late-reverb gain is zero). `REFLECTIONS_DELAY` shifts OpenAL Soft's four
+// fixed early taps, so the audible result is a return cluster arriving at the measured
+// flight time instead of at zero. It does not synthesise one discrete tap per wall -
+// EFX cannot express that - but it does make the return start when the sound would
+// actually get back, which is the moving-through-a-doorway cue.
+//
+// enabled=false leaves the send gain at zero, so this is fully inert when RT Audio is off
+// and the mix stays bit-identical to the pre-feature build.
+bool OpenAlSoftEfx::applyPortChamber(bool enabled, float portDistanceMetres,
+                                     float visibility) noexcept {
+    if (!ready() || alcGetCurrentContext() != context_) return false;
+    if (port_ == 0 || portSlot_ == 0 || portFilter_ == 0) return false;
+
+    if (!enabled) {
+        if (!portChamberOn_ && portChamberGain_ <= 0.0f) return true;
+        portChamberOn_ = false;
+        portChamberGain_ = 0.0f;
+        portDistance_ = -1.0f;
+        portVisibility_ = -1.0f;
+        return true;
+    }
+
+    const float metres = std::isfinite(portDistanceMetres)
+        ? std::clamp(portDistanceMetres, 0.0f, 200.0f) : 0.0f;
+    const float vis = std::isfinite(visibility) ? std::clamp(visibility, 0.0f, 1.0f) : 0.0f;
+    // A port that returns essentially instantly is the listener's own room, which the
+    // four bands already voice. Requiring a real travel distance keeps this from
+    // double-voicing the space the listener is standing in.
+    const bool hasPort = metres >= 3.0f && vis > 1.0e-3f;
+    const float delay = std::clamp(metres / 343.0f, 0.0f,
+                                   AL_EAXREVERB_MAX_REFLECTIONS_DELAY);
+    // Keep the port return clearly below the direct sound and beneath the reverb the
+    // listener's own room produces; it is a cue, not a second room.
+    const float gain = hasPort ? std::clamp(0.30f * vis, 0.0f, 0.30f) : 0.0f;
+
+    if (portChamberOn_ && std::abs(delay - portDistance_) < 0.002f &&
+        std::abs(gain - portVisibility_) < 0.005f) {
+        return true;
+    }
+
+    while (alGetError() != AL_NO_ERROR) {}
+    alEffectf(port_, AL_EAXREVERB_REFLECTIONS_DELAY, delay);
+    alEffectf(port_, AL_EAXREVERB_REFLECTIONS_GAIN, gain);
+    alAuxiliaryEffectSloti(portSlot_, AL_EFFECTSLOT_EFFECT, static_cast<ALint>(port_));
+    portChamberOn_ = hasPort;
+    portDistance_ = delay;
+    portVisibility_ = gain;
+    portChamberGain_ = hasPort ? vis : 0.0f;
+    return alGetError() == AL_NO_ERROR;
+}
+
 // Echo parameters live on the effect; the send gain rides on a dedicated filter so
 // the dry path is never touched.
 void OpenAlSoftEfx::alsource_setEcho(ALuint source, const spr::AcousticResult& e) noexcept {
@@ -463,6 +524,16 @@ bool OpenAlSoftEfx::applySource(ALuint source, const spr::AcousticResult& e) noe
         alFilterf(sendFilters_[2], AL_LOWPASS_GAINHF, std::clamp(cutoff, 0.0f, 1.0f));
         alSource3i(source, AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(slots_[2]), 3,
                    static_cast<ALint>(sendFilters_[2]));
+    }
+    // RT Audio port chamber (send 5). Fed by the measured connected-space reflections,
+    // scaled by the same send gain as reverb band 0 so it tracks audibility rather than
+    // adding a fixed wash.
+    if (sends >= 6 && portSlot_ != 0 && portChamberOn_) {
+        const float portGain = std::clamp(e.sendGain[0] * portChamberGain_, 0.0f, 1.0f);
+        alFilterf(portFilter_, AL_LOWPASS_GAIN, portGain);
+        alFilterf(portFilter_, AL_LOWPASS_GAINHF, 1.0f);
+        alSource3i(source, AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(portSlot_),
+                   static_cast<ALint>(kPortSend), static_cast<ALint>(portFilter_));
     }
     return alGetError() == AL_NO_ERROR;
 }
@@ -760,6 +831,9 @@ bool OpenAlSoftEfx::createEfxResources() noexcept {
     alGenEffects(1, &echo_);
     alGenAuxiliaryEffectSlots(1, &echoSlot_);
     alGenFilters(1, &echoFilter_);
+    alGenEffects(1, &port_);
+    alGenAuxiliaryEffectSlots(1, &portSlot_);
+    alGenFilters(1, &portFilter_);
     if (alGetError() != AL_NO_ERROR || !reverbs_[0] || !slots_[0] ||
         !directFilter_ || !sendFilters_[0] || !echo_ || !echoSlot_ || !echoFilter_)
         return false;
@@ -767,6 +841,26 @@ bool OpenAlSoftEfx::createEfxResources() noexcept {
     alAuxiliaryEffectSloti(echoSlot_, AL_EFFECTSLOT_EFFECT, static_cast<ALint>(echo_));
     alAuxiliaryEffectSloti(echoSlot_, AL_EFFECTSLOT_AUXILIARY_SEND_AUTO, AL_TRUE);
     alFilteri(echoFilter_, AL_FILTER_TYPE, AL_FILTER_LOWPASS);
+
+    // Port chamber. EAX reverb (not Echo) on purpose: an Echo tap is capped at
+    // AL_ECHO_MAX_DELAY = 0.207 s, which cannot express a reflection that leaves a
+    // chamber and returns from an adjacent one at a realistic distance. Only the
+    // early-reflection cluster is used; the late tail is muted so this adds arrival
+    // geometry without adding a second reverb wash.
+    if (port_ != 0 && portSlot_ != 0 && portFilter_ != 0) {
+        alEffecti(port_, AL_EFFECT_TYPE, AL_EFFECT_EAXREVERB);
+        alEffectf(port_, AL_EAXREVERB_REFLECTIONS_GAIN, 0.0f);
+        alEffectf(port_, AL_EAXREVERB_REFLECTIONS_DELAY, 0.0f);
+        alEffectf(port_, AL_EAXREVERB_LATE_REVERB_GAIN, 0.0f);
+        alEffectf(port_, AL_EAXREVERB_DECAY_TIME, 0.20f);
+        alEffectf(port_, AL_EAXREVERB_DIFFUSION, 1.0f);
+        alEffectf(port_, AL_EAXREVERB_GAIN, 1.0f);
+        alEffectf(port_, AL_EAXREVERB_GAINHF, 0.60f);
+        alEffectf(port_, AL_EAXREVERB_AIR_ABSORPTION_GAINHF, 0.990f);
+        alAuxiliaryEffectSloti(portSlot_, AL_EFFECTSLOT_EFFECT, static_cast<ALint>(port_));
+        alAuxiliaryEffectSloti(portSlot_, AL_EFFECTSLOT_AUXILIARY_SEND_AUTO, AL_TRUE);
+        alFilteri(portFilter_, AL_FILTER_TYPE, AL_FILTER_LOWPASS);
+    }
 
     for (std::size_t i = 0; i < kReverbBands; ++i) {
         alEffecti(reverbs_[i], AL_EFFECT_TYPE, AL_EFFECT_EAXREVERB);

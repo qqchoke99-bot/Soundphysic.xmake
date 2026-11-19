@@ -1298,7 +1298,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
             } else {
                 // No room yet: parking the reflection shape off also clears any cluster
                 // left over from the previous world before the next measurement lands.
-                audio::FmodMasterEfxBridge::publishReflectionShape(false, 0.0f, 0.0f);
+                audio::FmodMasterEfxBridge::publishReflectionShape(false, 0.0f, 0.0f, 0.0f, 0.0f);
                 audio::FmodMasterEfxBridge::clearAcoustics();
                 audio::FmodMasterEfxBridge::tick(
                     fmodSystem, features.reverb, features.echo, 0.0f);
@@ -1314,7 +1314,8 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
             // the mix is bit-identical to before the feature existed.
             audio::FmodMasterEfxBridge::publishReflectionShape(
                 features.rtAudio, snap.spp.earlyVisibility,
-                snap.spp.meanVisibleDistance);
+                snap.spp.meanVisibleDistance, snap.spp.portDistanceMeters,
+                snap.spp.portVisibility);
             audio::FmodMasterEfxBridge::publishAcoustics(snap.acoustics);
             // The per-source OpenAL renderer only forwards a channel's audio once that
             // channel has a published acoustic result. Nothing in the tree ever called

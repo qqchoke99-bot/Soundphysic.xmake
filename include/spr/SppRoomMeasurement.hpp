@@ -21,6 +21,12 @@ struct SppRoomMeasurement {
     unsigned visibleReturns = 0;
     float earlyVisibility = 0.0f;    // fraction of < 50 ms arrivals visible to listener
     float lateVisibility = 0.0f;     // fraction of >= 50 ms arrivals visible to listener
+    // RT Audio port chamber: mean path length of returns that travel *away* past the
+    // first bounce boundary before coming back (> 50 ms, i.e. >= ~17 m of extra path).
+    // These are the returns from a connected space rather than from the listener's own
+    // walls, and their flight time is what the port chamber's arrival delay is set from.
+    float portDistanceMeters = 0.0f;
+    float portVisibility = 0.0f;
     float meanVisibleDistance = 0.0f;
     float decaySeconds = 0.0f;
 };
@@ -52,6 +58,8 @@ inline SppRoomMeasurement measureSppRoom(
     unsigned early = 0, earlyVisible = 0;
     unsigned late = 0, lateVisible = 0;
     unsigned upwardHits = 0, lateralHits = 0;
+    double portDistanceSum = 0.0;
+    unsigned portVisible = 0;
 
     // SPP casts from the listener, reflects across hit normals, and tests return
     // visibility back to the listener. Bounded to 24 Fibonacci-sphere primary paths
@@ -100,6 +108,14 @@ inline SppRoomMeasurement measureSppRoom(
                 ++out.visibleReturns;
                 distanceSum += travelled;
             }
+            // A return that comes from further than the first bounce boundary, from a
+            // direction that is not simply the listener's own nearby wall, is the
+            // sound of the connected space beyond the doorway. Travel beyond ~17 m of
+            // extra path is > 50 ms of flight and cannot be the listener's own room.
+            if (visible && bounce >= 1 && !groundOnlyBounce && travelled >= 17.0) {
+                ++portVisible;
+                portDistanceSum += travelled;
+            }
             dir = dir - normal * (2.0 * dir.dot(normal));
             origin = start;
         }
@@ -115,6 +131,16 @@ inline SppRoomMeasurement measureSppRoom(
         ? static_cast<float>(earlyVisible) / static_cast<float>(early) : 0.0f;
     out.lateVisibility = late > 0
         ? static_cast<float>(lateVisible) / static_cast<float>(late) : 0.0f;
+    // Port returns are scored against every late return, so `portVisibility` reads as
+    // "how much of the far-field sound arrives through a connected space" and stays 0
+    // in a small sealed room where nothing reflects from beyond 17 m.
+    if (portVisible > 0) {
+        out.portDistanceMeters = static_cast<float>(
+            std::clamp(portDistanceSum / static_cast<double>(portVisible), 0.0, 200.0));
+        const unsigned denom = late > 0 ? late : 1u;
+        out.portVisibility =
+            std::clamp(static_cast<float>(portVisible) / static_cast<float>(denom), 0.0f, 1.0f);
+    }
 
     if (out.visibleReturns == 0 || (upwardHits == 0 && lateralHits == 0)) return out;
 

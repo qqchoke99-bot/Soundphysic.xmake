@@ -17,9 +17,15 @@ public:
 
     // Auxiliary send layout: 0 = reverb band 0, 1 = dedicated Echo, 2 = reverb
     // band 1, 3 = reverb band 2, 4 = reverb band 3 (falls back to combined 2/3 on
-    // send 3 if a device grants only 4 sends). OpenAL Soft supports up to 6 sends.
+    // send 3 if a device grants only 4 sends), 5 = RT Audio port chamber.
+    //
+    // OpenAL Soft hard-caps sends at MaxSendCount = 6 (core/voice.h), so 6 is the
+    // ceiling - there is no spare send beyond this one. Effect *slots* are not so
+    // limited (AuxiliaryEffectSlotMax = 64), so extra effects are cheap to add as
+    // long as each one gets one of the six sends.
     static constexpr std::size_t kEchoSlot = 1;
-    static constexpr std::size_t kAuxSends = 5;
+    static constexpr std::size_t kPortSend = 5;
+    static constexpr std::size_t kAuxSends = 6;
 
     OpenAlSoftEfx() = default;
     ~OpenAlSoftEfx();
@@ -121,6 +127,13 @@ public:
     ALuint echoEffect() const noexcept { return echo_; }
     ALuint echoSlot() const noexcept { return echoSlot_; }
     ALuint echoFilter() const noexcept { return echoFilter_; }
+    ALuint portSlot() const noexcept { return portSlot_; }
+    ALuint portFilter() const noexcept { return portFilter_; }
+    // Distance, in metres, that measured reflections travelled into the connected space.
+    // Zero means no connected space was found, which silences the port chamber.
+    bool applyPortChamber(bool enabled, float portDistanceMetres,
+                          float visibility) noexcept;
+    bool portChamberActive() const noexcept { return portChamberOn_; }
     const std::array<ALuint, kReverbBands>& sendFilters() const noexcept { return sendFilters_; }
 
 private:
@@ -149,6 +162,16 @@ private:
     float committedEchoFeedback_ = -1.0f;
     float committedEchoSpread_ = -99.0f;
     ALuint echoFilter_ = 0;
+    // RT Audio port chamber: reflections that leave the sounding space and travel into a
+    // connected one. Separate effect + slot from the four listener reverb bands, because
+    // its arrival time is per-source geometry, not the listener's room.
+    ALuint port_ = 0;
+    ALuint portSlot_ = 0;
+    ALuint portFilter_ = 0;
+    bool portChamberOn_ = false;
+    float portDistance_ = -1.0f;
+    float portVisibility_ = -1.0f;
+    float portChamberGain_ = 0.0f;
     std::array<ALuint, kReverbBands> sendFilters_{};
     float reverbSendGain_ = -1.0f;
     float echoSendGain_ = -1.0f;

@@ -70,7 +70,8 @@ public:
     // mixer thread can drive the EAX early-reflection cluster from it. `enabled=false`
     // restores the pre-feature voicing exactly.
     static void publishReflectionShape(bool enabled, float earlyVisibility,
-                                       float earlyArrivalMeters) noexcept;
+                                       float earlyArrivalMeters, float portDistanceMeters,
+                                       float portVisibility) noexcept;
     static void stop() noexcept;
     static bool attached() noexcept;
     static FmodMasterEfxStatus status() noexcept;
