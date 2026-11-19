@@ -246,15 +246,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: OG 1.26.52 - 43 tests
+          - label: OG 1.26.52 - 46 tests
             newer_support: "OFF"
-          - label: Newer Support 1.26.60+ - 45 tests
+          - label: Newer Support 1.26.60+ - 46 tests
             newer_support: "ON"
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Configure, build & run 45 host tests (SPZR_NEWER_SUPPORT=${{ matrix.newer_support }})
+      - name: Configure, build & run 46 host tests (SPZR_NEWER_SUPPORT=${{ matrix.newer_support }})
         env:
           ALSOFT_DRIVERS: "null"
         run: |

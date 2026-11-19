@@ -197,7 +197,8 @@ void testThirtySecondEngineDecayAndSlope() {
     }
 
     // Render full 31.0 s impulse response for T60 = 30.0 s and T60 = 18.0 s!
-    auto renderLongTail = [&](float decaySeconds, double totalSeconds) -> std::vector<float> {
+    auto renderLongTail = [&](float decaySeconds, double totalSeconds,
+                              float sendCutoff = 0.86f) -> std::vector<float> {
         audio::OpenAlSoftEfx efx;
         efx.initializeLoopback(kRate);
         ALCcontext* prev = efx.makeCurrent();
@@ -216,7 +217,7 @@ void testThirtySecondEngineDecayAndSlope() {
         AcousticResult a{};
         a.evaluated = true;
         a.sendGain = {0.20f, 0.42f, 0.68f, 0.78f};
-        a.sendCutoff = {0.90f, 0.88f, 0.86f, 0.84f};
+        a.sendCutoff = {sendCutoff, sendCutoff, sendCutoff, sendCutoff};
         a.echoSendGain = 0.0f;
         expect(efx.applyLoopbackAcoustics(src, a, 0.72f), "applyLoopbackAcoustics long tail");
         alSourcei(src, AL_DIRECT_FILTER, static_cast<ALint>(mute));
@@ -296,6 +297,52 @@ void testThirtySecondEngineDecayAndSlope() {
            "30.0 s reverb FDN follows true physical -2.0 dB/s Sabine decay slope (~40 dB / 20 s)");
     expect((d15 - s15) >= 10.0 && (d25 - s25) >= 20.0,
            "30.0 s decay sustains dramatically longer than the former 14 s cap");
+
+    // The cavern tail must DARKEN, not just fade.
+    //
+    // A real cave's HF dies far sooner than its LF - air absorption rises with frequency
+    // over long paths and rough rock absorbs HF preferentially - which is why a cavern
+    // tail reads as falling in pitch. EAX reverb has no pitch control, so the audible
+    // effect has to be spectral, and it has to be applied to the HF entering the
+    // reverberator: per-band DECAY_HFRATIO was tried first and measured dead here (an 80%
+    // swing moved the HF/LF balance by 0.5 dB), so the send filter is the lever.
+    //
+    // Calibration of tail brightness against send cutoff, on the same rendered tail:
+    //   0.40 -> +0.3 dB   0.25 -> +0.7 dB   0.15 -> +1.6 dB
+    //   0.10 -> +2.7 dB   0.08 -> +3.5 dB   0.05 -> +5.6 dB
+    // RoomAcousticController applies down to 0.10 for the longest caverns, so ~+3 dB is
+    // the shipped effect and this asserts half of it, with margin.
+    if (auto bandDb = [&](const std::vector<float>& pcm, double lo, double hi) {
+            double e = 0.0;
+            const std::size_t a0 = static_cast<std::size_t>(3.0 * kRate);
+            const std::size_t b0 = std::min<std::size_t>(
+                pcm.size() / 2, static_cast<std::size_t>(15.0 * kRate));
+            for (double f = lo; f <= hi; f *= 1.3) {
+                const double w = 2.0 * 3.14159265358979323846 * f / kRate;
+                double re = 0.0, im = 0.0;
+                for (std::size_t n = a0; n < b0; n += 2) {
+                    const double x = pcm[n * 2];
+                    re += x * std::cos(w * static_cast<double>(n));
+                    im += x * std::sin(w * static_cast<double>(n));
+                }
+                e += re * re + im * im;
+            }
+            return 10.0 * std::log10(std::max(e, 1e-30));
+        }; true) {
+        const auto openTail = renderLongTail(30.0f, 18.0, 1.0f);
+        const auto darkTail = renderLongTail(30.0f, 18.0, 0.10f);
+        const auto brightness = [&](const std::vector<float>& pcm) {
+            return bandDb(pcm, 1100.0, 2600.0) - bandDb(pcm, 70.0, 260.0);
+        };
+        const double openBright = brightness(openTail);
+        const double darkBright = brightness(darkTail);
+        std::fprintf(stderr,
+                     "[reverb-30s] tail brightness: send filter open=%.1f dB, cavern "
+                     "roll-off (0.10)=%.1f dB, darkening=%.1f dB\n",
+                     openBright, darkBright, openBright - darkBright);
+        expect(openBright - darkBright > 1.5,
+               "cavern send roll-off darkens the tail by an audible margin");
+    }
 }
 
 // 2. Verify RoomAcousticController reaches 25..30 s in colossal caverns (both stone and

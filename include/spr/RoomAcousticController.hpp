@@ -339,6 +339,35 @@ private:
                 ? 0.15f
                 : std::clamp(1.0f - dir.meanAbsorption * 0.55f - distHfLoss, 0.22f, 0.96f);
 
+            // Cavern HF roll-off: make long tails darken instead of ringing broadband.
+            //
+            // Reported as "in a big cave the reverb keeps its pitch; other mods bring the
+            // pitch down". EAX reverb has no pitch control, so the audible effect in those
+            // mods is spectral: their wet is much darker than the dry, so the tail reads as
+            // a lower register. This mod had almost none of it - the send-filter cutoff
+            // reaching the reverberator measured 0.55*1.0 + 0.45*targetGainHF ~ 0.92 in a
+            // stone cavern, i.e. transparent, and the decay was broadband so the tail kept
+            // the tone of whatever was hit.
+            //
+            // Measured on the rendered 30 s tail, rolling the send filter down changes tail
+            // brightness by: 0.40 -> +0.3 dB, 0.25 -> +0.7 dB, 0.15 -> +1.6 dB, 0.08 ->
+            // +3.5 dB, 0.05 -> +5.6 dB. Note the lever is the INPUT filter - per-band
+            // DECAY_HFRATIO was tried first and measured dead here (an 80% swing moved the
+            // balance 0.5 dB) - so the darkening is applied where the energy enters.
+            //
+            // Gated on measured decay, which is what keeps it safe: inert below 2 s, ramps
+            // over 2..10 s, and bottoms out at 0.10 in the longest caverns (~+3 dB of
+            // darkening). Houses, tunnels and ordinary rooms keep byte-identical sends.
+            const float cavernDarken =
+                detail::smoothstep01(2.0f, 10.0f, targetDecay);
+            if (cavernDarken > 0.0f) {
+                const float darkCutoff = 1.0f - 0.90f * cavernDarken;
+                for (std::size_t b = 0; b < 4; ++b) {
+                    targetCutoff[b] = std::min(targetCutoff[b],
+                                               std::max(targetCutoff[b] * darkCutoff, 0.06f));
+                }
+            }
+
             // Start from original SPR 4-band gains, modulated by directional & SPP geometry.
             const float reverbScale = std::clamp(config_.reverbGain, 0.0f, 2.0f);
             for (std::size_t b = 0; b < 4; ++b) {
