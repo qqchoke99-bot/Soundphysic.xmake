@@ -37,7 +37,38 @@ set(ALSOFT_TESTS OFF CACHE BOOL "" FORCE)
 set(ALSOFT_INSTALL OFF CACHE BOOL "" FORCE)
 set(ALSOFT_BACKEND_OBOE OFF CACHE BOOL "" FORCE)
 set(ALSOFT_BACKEND_OPENSL OFF CACHE BOOL "" FORCE)
+
+# Never let the vendored tree opt into `import std;`. fmt.cc guards it behind
+# FMT_IMPORT_STD and OpenAL behind ALSOFT_ENABLE_MODULES; belt-and-braces here so
+# a future vendor bump cannot silently enable it.
+set(FMT_IMPORT_STD OFF CACHE BOOL "" FORCE)
+
+# Belt-and-braces against CMake synthesizing a target that compiles the *host*
+# libstdc++ `std` module during a cross-compile. When CXX_MODULE_STD is enabled
+# CMake builds an internal `@cmake_cxx_std@` target from the build machine's own
+# headers (e.g. /usr/include/c++/15/bits/std.compat.cc); under the NDK that scans
+# host glibc headers, and on a runner whose glibc is older than its GCC it dies on
+# `fatal error: 'stdbit.h' file not found`. Nothing we build imports std, so keep
+# it off for every target.
+set(CMAKE_CXX_MODULE_STD OFF CACHE BOOL "" FORCE)
 add_subdirectory(vendor/openal-soft-full EXCLUDE_FROM_ALL)
+
+# Some vendored targets (notably fmt's module function) turn scanning off with
+# `set_target_properties(<t> PROPERTIES CXX_SCAN_FOR_MODULES OFF)`. CMake honours
+# the target property but still scans file sets explicitly declared as
+# CXX_MODULES, so make the intent explicit across the whole vendored tree.
+function(spzr_disable_module_scanning _dir)
+  get_property(_targets DIRECTORY "${_dir}" PROPERTY BUILDSYSTEM_TARGETS)
+  foreach(_t IN LISTS _targets)
+    set_target_properties(${_t}
+      PROPERTIES CXX_SCAN_FOR_MODULES OFF CXX_MODULE_STD OFF)
+  endforeach()
+  get_property(_subdirs DIRECTORY "${_dir}" PROPERTY SUBDIRECTORIES)
+  foreach(_d IN LISTS _subdirs)
+    spzr_disable_module_scanning("${_d}")
+  endforeach()
+endfunction()
+spzr_disable_module_scanning("${CMAKE_CURRENT_SOURCE_DIR}/vendor/openal-soft-full")
 
 # ---------------------------------------------------------------------------
 # Mod sources
