@@ -400,21 +400,22 @@ private:
                     // +9 dB were both described as "still too soft".
                     //
                     // Now size drives how much of the base cutoff is removed:
-                    //   amount     = 0.965 + 0.010 * deepDarken      (96.5% .. 97.5%)
+                    //   amount     = 0.900 + 0.015 * deepDarken      (90% .. 91.5%)
                     //   darkCutoff = 1 - amount * cavernDarken       (multiplier, monotonic)
                     // Against the ~0.90 base cutoff that is roughly:
-                    //   3.2 s -> 0.032 (+8.5 dB)   4.2 s -> 0.031 (+8.6 dB)
-                    //   5.2 s -> 0.029 (+8.9 dB)   6.2 s -> 0.028 (+9.3 dB)
-                    //   8.0 s -> 0.026 (+9.7 dB)   13 s+  -> 0.023 (+10 dB)
+                    //   3.2 s -> 0.090 (+3.2 dB)     8.0 s -> 0.079 (+3.6 dB)
+                    //   5.2 s -> 0.086 (+3.3 dB)    13 s+  -> 0.076 (+3.7 dB)
                     //
-                    // The deep term is deliberately weak. An earlier pass used 0.025 and
-                    // drove 13 s caves to 0.009 (~+17 dB), which measured as "the pitch
-                    // goes down but far too much" - the tail stopped reading as a cave and
-                    // started reading as a muffled room. Size still adds darkening, but
-                    // the range from the smallest to the largest cave is now ~1.5 dB
-                    // instead of ~10 dB. The 0.004 clamp below is a safety net only.
+                    // Intentionally SUBTLE. Four earlier settings bracket the usable
+                    // window from both sides: +2.4 dB was "too soft" against SPR-like
+                    // darkness, while +17 dB then +9 dB were both "the pitch goes down but
+                    // far too much". A single global tail filter cannot be dark enough to
+                    // satisfy the first complaint and mild enough to satisfy the second, so
+                    // this sits where the cave still settles darker than a house without
+                    // changing its tone. Real per-source tone is the per-source work.
+                    // The 0.004 clamp below is a safety net only.
                     const float deepDarken = detail::smoothstep01(3.5f, 9.0f, targetDecay);
-                    const float amount = 0.965f + 0.010f * deepDarken;
+                    const float amount = 0.900f + 0.015f * deepDarken;
                     const float darkCutoff = 1.0f - amount * cavernDarken;
                     for (std::size_t b = 0; b < 4; ++b) {
                         targetCutoff[b] = std::max(targetCutoff[b] * darkCutoff, 0.004f);
