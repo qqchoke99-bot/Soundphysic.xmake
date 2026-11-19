@@ -353,75 +353,22 @@ private:
                     0.55f * eval.sendCutoff[b] + 0.45f * targetGainHF, 0.15f, 1.0f);
             }
 
-            // Cavern HF roll-off: make long tails darken instead of ringing broadband.
+            // Cavern darkening now lives in DECAY_HFRATIO, not here.
             //
-            // Reported as "in a big cave the reverb keeps its pitch; other mods bring the
-            // pitch down". EAX reverb has no pitch control, so the audible effect in those
-            // mods is spectral: their wet is much darker than the dry, so the tail reads as
-            // a lower register. This mod had none of it - the send cutoff reaching the
-            // reverberator measured 0.55*1.0 + 0.45*targetGainHF ~ 0.92 in a stone cavern,
-            // i.e. transparent, and the decay was broadband, so the tail kept the tone of
-            // whatever was hit.
+            // This block used to multiply the send cutoff down for large caverns. That is
+            // a lowpass applied BEFORE the reverb, so the tail was uniformly dark from the
+            // first millisecond: no bright attack, no settling. Measured against the real
+            // mechanism it was also self-defeating - with the send cutoff at 0.03 the
+            // DECAY_HFRATIO lever only produced 0.8 dB of separation instead of 6.1 dB,
+            // because there was no high-frequency energy left to decay at a different rate.
             //
-            // MUST run after the loop above assigns targetCutoff; it is a min(), not a
-            // replacement, so the band-to-band shape is preserved and only the ceiling
-            // comes down. (This was first written BEFORE that loop and silently
-            // overwritten on the next statement, which is why the shipped build measured
-            // no darkening at all - see the 08:06 device log where hf stayed 0.65-0.81.)
+            // The physical control (OpenAlSoftEfx::applyReverbShape now drives
+            // AL_EAXREVERB_DECAY_HFRATIO from decay depth) gives the behaviour that was
+            // actually being asked for: an ordinary, present attack whose tail warms down
+            // into the low end as it rings out. Houses and tunnels keep a nearly flat HF
+            // decay because the ratio scales with decay depth.
             //
-            // Gated on space kind, not just decay. Tunnels and rooms are therefore
-            // untouched by construction, not by a threshold that a long stone hall might
-            // sneak past. Only LargeCavern darkens.
-            //
-            // Calibrated on the rendered tail by measuring brightness (HF minus LF energy)
-            // against send cutoff: 0.40 -> +0.3 dB, 0.25 -> +0.7 dB, 0.15 -> +1.6 dB,
-            // 0.10 -> +2.4 dB, 0.06 -> +4.7 dB, 0.04 -> +6.3 dB, 0.025 -> +9.4 dB,
-            // 0.012 -> +15.3 dB. The lever is the INPUT filter: per-band DECAY_HFRATIO was
-            // tried first and measured dead here (an 80% swing moved the balance 0.5 dB).
-            //
-            // Two ramps, because the requirement grows with the cave:
-            //   * cavernDarken (1.2..3.2 s) reaches the roll-off. The old 1.6..4.5 s ramp
-            //     was still only 29% open at the 25th-percentile cave in the 08:06 log
-            //     (t60 2.63 s), so a quarter of real caves barely darkened at all.
-            //   * deepDarken (3.5..9.0 s) takes the floor deeper afterwards. This is what
-            //     "still too soft in very big caves" was: the 0.04 clamp saturated the
-            //     lever at t60 >= 5.0 s, so every cave from 5.0 s to the largest logged
-            //     13.1 s got the identical +5.8 dB while subjective need kept climbing.
-            //     Now 4.0 s -> ~0.037, 5.1 s -> ~0.025, 8 s -> ~0.013, 13 s -> 0.012.
-            if (effectiveKind == AcousticSpaceKind::LargeCavern) {
-                const float cavernDarken = detail::smoothstep01(1.2f, 3.2f, targetDecay);
-                if (cavernDarken > 0.0f) {
-                    // The darkening has to come from the MULTIPLIER. An earlier version put
-                    // the deep ramp in a max() floor, which cannot work: max() raises the
-                    // value, i.e. it is a safety minimum that CAPS how dark the tail may
-                    // get. Driving the floor from decay therefore made big caves LIGHTER,
-                    // and the multiply result (~0.036) sat above the whole floor range
-                    // (0.012..0.028) so it never even bound. Both bugs are why +6 dB and
-                    // +9 dB were both described as "still too soft".
-                    //
-                    // Now size drives how much of the base cutoff is removed:
-                    //   amount     = 0.900 + 0.015 * deepDarken      (90% .. 91.5%)
-                    //   darkCutoff = 1 - amount * cavernDarken       (multiplier, monotonic)
-                    // Against the ~0.90 base cutoff that is roughly:
-                    //   3.2 s -> 0.090 (+3.2 dB)     8.0 s -> 0.079 (+3.6 dB)
-                    //   5.2 s -> 0.086 (+3.3 dB)    13 s+  -> 0.076 (+3.7 dB)
-                    //
-                    // Intentionally SUBTLE. Four earlier settings bracket the usable
-                    // window from both sides: +2.4 dB was "too soft" against SPR-like
-                    // darkness, while +17 dB then +9 dB were both "the pitch goes down but
-                    // far too much". A single global tail filter cannot be dark enough to
-                    // satisfy the first complaint and mild enough to satisfy the second, so
-                    // this sits where the cave still settles darker than a house without
-                    // changing its tone. Real per-source tone is the per-source work.
-                    // The 0.004 clamp below is a safety net only.
-                    const float deepDarken = detail::smoothstep01(3.5f, 9.0f, targetDecay);
-                    const float amount = 0.900f + 0.015f * deepDarken;
-                    const float darkCutoff = 1.0f - amount * cavernDarken;
-                    for (std::size_t b = 0; b < 4; ++b) {
-                        targetCutoff[b] = std::max(targetCutoff[b] * darkCutoff, 0.004f);
-                    }
-                }
-            }
+            // Kept byte-identical on purpose: no cavern-specific cutoff change at all.
 
             // Additive geometric floor across bands so:
             //   * huge caverns (> 48 m) drive long reverb bands 2 & 3 smoothly,

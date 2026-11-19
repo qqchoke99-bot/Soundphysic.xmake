@@ -2,6 +2,7 @@
 #include "audio/FmodSourceTap.hpp"
 #include "audio/FmodMasterEfxBridge.hpp"
 #include "audio/FmodChannelTap.hpp"
+#include "audio/PushSourceRenderer.hpp"
 #include "audio/FmodLookup.hpp"
 #include "audio/FmodSourceOcclusion.hpp"
 #include "bedrock/FeatureState.hpp"
@@ -31,6 +32,18 @@
 
 namespace sprbedrock::bedrock {
 namespace {
+// Current room acoustic result, published to per-source slots each update.
+static spr::AcousticResult g_publishedRoomAcoustics{};
+
+// Visitor for FmodChannelTap::forEachActiveChannel: hands the current room acoustic
+// result to every live tapped channel's renderer slot.
+void publishRoomToChannel(void* channel) noexcept {
+    const std::uint32_t tapId = audio::FmodChannelTap::tapIdForChannel(channel);
+    if (tapId != 0) {
+        audio::PushSourceRenderer::publishChannelAcoustics(tapId, g_publishedRoomAcoustics);
+    }
+}
+
 #if defined(SPZR_NEWER_SUPPORT)
 // 1.26.60 / 1.26.62+: `virtual bool ClientInstance::update(bool isInitFinished,
 // bool allowGameUpdate)`. Exact AAPCS64 forwarding of (x0, x1, x2) and the full
@@ -1275,6 +1288,21 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                     snap.decaySeconds, snap.density, snap.gainHF);
             }
             audio::FmodMasterEfxBridge::publishAcoustics(snap.acoustics);
+            // The per-source OpenAL renderer only forwards a channel's audio once that
+            // channel has a published acoustic result. Nothing in the tree ever called
+            // publishChannelAcoustics, so every per-source block was refused
+            // (perSourceRendered=0, suppressed=13410 in the 12:08 device log) and the
+            // whole path sat dead while the shared master bus did all the work.
+            //
+            // SPZR already evaluates the room continuously; this publishes that result to
+            // each live channel so the path can run. It is deliberately the ROOM result,
+            // not a per-source one: it keeps SPZR's own behaviour and carries no new
+            // architecture. Consequence, stated plainly: every source shares one acoustic
+            // result, so this does not yet give each sound its own tone. Per-source
+            // evaluation would need the occlusion pass to publish instead, and that is a
+            // larger change than this.
+            g_publishedRoomAcoustics = snap.acoustics;
+            audio::FmodChannelTap::forEachActiveChannel(&publishRoomToChannel);
             audio::FmodMasterEfxBridge::tick(
                 fmodSystem, features.reverb, features.echo, snap.environmentWet);
 

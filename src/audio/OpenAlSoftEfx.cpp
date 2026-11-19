@@ -516,9 +516,32 @@ bool OpenAlSoftEfx::applyReverbShape(float decaySeconds, float density,
             ? std::clamp(std::max(dens, 0.38f), 0.0f, 1.0f)
             : std::clamp(dens * kDensMult[i], 0.0f, 1.0f);
         const float bandHf = i == 3 ? std::clamp(hf * 0.94f, 0.0f, 1.0f) : hf;
+        // Decay-dependent HF damping: this is how a cave actually darkens.
+        //
+        // High frequencies decay faster than low ones in a real room, so a long tail
+        // settles into lows on its own - bright attack, warm body - without any filter
+        // placed before the reverb. AL_EAXREVERB_DECAY_HFRATIO is exactly that control
+        // (HF decay time = decayTime * ratio), and it is measured working here: at a
+        // fixed 6 s decay, lowering the ratio from 1.00 to 0.35 took the HF slope from
+        // -9.0 to -12.4 dB/s while LF moved only -7.8 to -6.3, i.e. HF-LF separation
+        // went from -1.2 to -6.1 dB. An earlier note in this file claimed the parameter
+        // was dead; that was a measurement error (the wrong window was being compared),
+        // not a limitation of OpenAL.
+        //
+        // The ratio is tied to decay depth, so a 1 s house keeps a nearly flat HF decay
+        // and a 10 s cavern gets a much steeper one. That is the difference between "the
+        // cave is darker" and "a lowpass was applied to the reverb input".
+        const float caveDepth = smoothstep01(1.2f, 9.0f, decay);
+        const float hfRatioScale = 1.0f - 0.55f * caveDepth;
+        const float bandHfRatio = std::clamp(
+            std::clamp(kLoopbackDecayHfRatio[i] * hfRatioScale,
+                       AL_EAXREVERB_MIN_DECAY_HFRATIO, AL_EAXREVERB_MAX_DECAY_HFRATIO)
+                * std::clamp(hf, 0.35f, 1.0f),
+            AL_EAXREVERB_MIN_DECAY_HFRATIO, AL_EAXREVERB_MAX_DECAY_HFRATIO);
         alEffectf(reverbs_[i], AL_EAXREVERB_DECAY_TIME, bandDecay);
         alEffectf(reverbs_[i], AL_EAXREVERB_DENSITY, bandDens);
         alEffectf(reverbs_[i], AL_EAXREVERB_GAINHF, bandHf);
+        alEffectf(reverbs_[i], AL_EAXREVERB_DECAY_HFRATIO, bandHfRatio);
         if (loopbackVoiced_ && i >= 1) {
             const float longTailLift =
                 1.0f + 0.34f * smoothstep01(4.5f, 30.0f, bandDecay);

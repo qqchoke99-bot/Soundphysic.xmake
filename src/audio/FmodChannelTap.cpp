@@ -375,6 +375,18 @@ void FmodChannelTap::stop() noexcept {
     g_lastActiveAudioNs.store(0, std::memory_order_relaxed);
 }
 
+std::uint32_t FmodChannelTap::tapIdForChannel(void* channel) noexcept {
+    if (channel == nullptr) return 0;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (const auto& tap : g_taps) {
+        if (tap.channel.load(std::memory_order_relaxed) == channel &&
+            tap.active.load(std::memory_order_relaxed)) {
+            return tap.channelId.load(std::memory_order_relaxed);
+        }
+    }
+    return 0;
+}
+
 void FmodChannelTap::forEachActiveChannel(
     void (*visitor)(void* channel) noexcept) noexcept {
     if (visitor == nullptr) return;

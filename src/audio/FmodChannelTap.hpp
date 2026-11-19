@@ -34,6 +34,11 @@ public:
     // (invoked on world exit / runtime disable so menus never retain world state).
     static void stop() noexcept;
 
+    // Tap id for a raw FMOD channel handle, or 0 if that channel has no active tap.
+    // Purely a lookup: it lets a caller that already holds a channel pointer reach the
+    // renderer's per-channel slot without threading ids through the playSound hook.
+    static std::uint32_t tapIdForChannel(void* channel) noexcept;
+
     // Visits every currently active 3D channel handle (invoked outside the tap lock)
     // so FmodSourceOcclusion can adopt already-streaming sounds such as music discs.
     static void forEachActiveChannel(void (*visitor)(void* channel) noexcept) noexcept;
