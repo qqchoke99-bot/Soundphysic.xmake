@@ -241,6 +241,10 @@ AcousticResult AcousticEvaluator::evaluate(const IBlockWorld& world,
         }
         double pathReflectivity = std::clamp(
             static_cast<double>(world.reflectivity(hit.block)), 0.0, 1.0);
+        // Whether the last bounce of this path has a clear line back to the listener. The
+        // reverb send is only deposited for bounces that actually return to the listener;
+        // see the gate below for why this matters.
+        bool lastReturnVisible = firstReturnVisible;
 
         for (std::uint32_t j = 0; j < bounces; ++j) {
             const Vec3 nextDirection = reflect(lastDirection, lastNormal).normalized();
@@ -265,12 +269,28 @@ AcousticResult AcousticEvaluator::evaluate(const IBlockWorld& world,
                 lastBlock = next.block;
                 const bool returnVisible = sharesAirspace(
                     world, next.point + next.normal * 0.001, in.listener, shared, out);
+                lastReturnVisible = returnVisible;
                 if (returnVisible) {
                     directions.addShared(shared, totalDistance, maxSharedLength);
                     addEchoReturn(next.point, totalDistance, pathReflectivity);
                 }
             }
 
+            // A reflection only reaches the listener if its last bounce can see them.
+            //
+            // This gate used to be absent, and that was a real leak: a ray that bounced
+            // inside a sealed room and then terminated in the wall facing the listener
+            // still deposited reverb energy, so a source behind a solid wall sent ~50-60%
+            // of an unoccluded path's reverb to the listener even though its direct sound
+            // was cut to 0.549. Measured through a 2-block wall with no opening:
+            //   occl 2.00  directGain 0.549  reverb sends 0.503 0.503 0.503
+            // The repeat was audible exactly where the direct sound was muffled, which is
+            // the "sometimes the sound leaks out when the repeat plays" report.
+            //
+            // Echo already required a visible return; the reverb bands did not. Gating them
+            // is the same rule, and it stays cheap because the visibility test for this
+            // bounce has already been performed above.
+            if (!lastReturnVisible) continue;
             if (totalDistance < c.reverbAttenuationDistance) continue;
             const float delay = static_cast<float>(std::max(totalDistance, 0.0) *
                                                    0.12 * reflectivity);

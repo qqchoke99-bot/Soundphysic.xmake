@@ -139,6 +139,47 @@ int main() {
            "without a hole the source must be more occluded than through it - otherwise "
            "the measurement is not reacting to the opening at all");
 
+    // --- The wet path must respect the same wall the dry path does. -----------------
+    //
+    // This is the "sound leaks out when the repeat plays" bug. A ray that bounces inside
+    // the source's sealed room and dies in the wall facing the listener used to still
+    // deposit reverb energy, so a source behind a solid wall sent about half of an
+    // unoccluded path's reverb even though its direct sound was cut. Measured before the
+    // fix: occl 2.00, directGain 0.549, reverb sends 0.503 0.503 0.503.
+    {
+        const auto behindWall = measure(sealed, Vec3{11.5, 2.5, 2.5});
+        const auto sameRoom = measure(sealed, Vec3{5.5, 2.5, 2.5});
+        std::printf("[aperture] behind solid wall: directGain=%.3f sends=%.3f %.3f %.3f %.3f "
+                    "echo=%.3f\n",
+                    static_cast<double>(behindWall.directGain),
+                    static_cast<double>(behindWall.sendGain[0]),
+                    static_cast<double>(behindWall.sendGain[1]),
+                    static_cast<double>(behindWall.sendGain[2]),
+                    static_cast<double>(behindWall.sendGain[3]),
+                    static_cast<double>(behindWall.echoSendGain));
+        expect(sameRoom.sendGain[1] > 0.5f,
+               "an unobstructed source must still drive the reverb - the leak fix must not "
+               "silence legitimate reflections");
+        for (int i = 0; i < 4; ++i) {
+            expect(behindWall.sendGain[i] < 0.02f,
+                   "a source behind a solid wall must not send reverb energy to the "
+                   "listener in a different room - that is the audible leak");
+        }
+        expect(behindWall.echoSendGain < 0.02f,
+               "a source behind a solid wall must not send echo to the listener either");
+
+        // An opening must still let some wet energy through: it is a hole, not a wall.
+        const auto throughHole = measure(holed, Vec3{11.5, 2.5, 2.5});
+        std::printf("[aperture] through 1x1 hole: sends=%.3f %.3f %.3f %.3f\n",
+                    static_cast<double>(throughHole.sendGain[0]),
+                    static_cast<double>(throughHole.sendGain[1]),
+                    static_cast<double>(throughHole.sendGain[2]),
+                    static_cast<double>(throughHole.sendGain[3]));
+        expect(throughHole.sendGain[1] > 0.05f,
+               "an opening must still pass reflected energy, otherwise the gate is too "
+               "aggressive and every doorway would go silent");
+    }
+
     // --- Inside the source's own room nothing is occluded. --------------------------
     const auto inside = measure(holed, Vec3{5.5, 2.5, 2.5});
     expect(inside.occlusion < 1.0e-6 && inside.directGain > 0.999f,
