@@ -36,6 +36,13 @@ struct FmodMasterEfxStatus {
     int wiredSends = 0;
     bool echoWired = false;
     bool reverbWired = false;
+    // RT Audio may consult this. The port chamber needs a 6th auxiliary send, and OpenAL
+    // Soft hard-caps sends at MaxSendCount = 6, so a device that grants 5 or fewer silently
+    // drops it. Without these two fields there is no way to tell "no connected space was
+    // measured" apart from "this device cannot carry the send".
+    bool rtAudioEnabled = false;
+    bool portChamberWired = false;
+    bool portChamberActive = false;
     bool perSourceEnabled = false;
     std::uint32_t perSourceLive = 0;
     std::uint64_t perSourceRendered = 0;

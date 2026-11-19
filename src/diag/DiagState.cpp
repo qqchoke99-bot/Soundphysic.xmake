@@ -157,6 +157,12 @@ void dumpState(const char* reason) {
     logPrint("I", line("reverbSendWired", efx.reverbWired ? 1 : 0).c_str());
     logPrint("I", line("echoSendWired", efx.echoWired ? 1 : 0).c_str());
     logPrint("I", line("wiredSends", static_cast<long long>(efx.wiredSends)).c_str());
+    // RT Audio (Beta) diagnostics. portChamberWired tells you whether the device granted
+    // all six auxiliary sends; if it did not, the port chamber cannot be heard at all and
+    // portChamberActive will stay 0 no matter where you stand.
+    logPrint("I", line("rtAudioEnabled", efx.rtAudioEnabled ? 1 : 0).c_str());
+    logPrint("I", line("portChamberWired", efx.portChamberWired ? 1 : 0).c_str());
+    logPrint("I", line("portChamberActive", efx.portChamberActive ? 1 : 0).c_str());
     logPrint("I", line("acousticUpdates", static_cast<long long>(efx.acousticUpdates)).c_str());
     logPrint("I", line("acousticsAgeMs", static_cast<long long>(efx.acousticsAgeMs)).c_str());
     logPrint("I", line("failClosedBlocks", static_cast<long long>(efx.failClosedBlocks)).c_str());

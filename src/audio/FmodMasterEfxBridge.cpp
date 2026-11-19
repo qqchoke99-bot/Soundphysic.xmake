@@ -158,6 +158,7 @@ std::atomic<float> g_reflectionMeters{0.0f};
 // connected one. Measured per room update, applied on the mixer thread.
 std::atomic<float> g_portMeters{0.0f};
 std::atomic<float> g_portVisibility{0.0f};
+std::atomic<bool> g_portChamberActive{false};
 std::atomic<std::uint64_t> g_roomShapes{0};
 std::atomic<float> g_appliedRoomDecay{0.0f};
 std::atomic<float> g_appliedRoomDensity{0.0f};
@@ -519,6 +520,7 @@ void workerLoop() noexcept {
                     g_portMeters.load(std::memory_order_relaxed),
                     g_portVisibility.load(std::memory_order_relaxed));
             }
+            g_portChamberActive.store(efx.portChamberActive(), std::memory_order_relaxed);
         }
         if (pendingShapeDeferred && reverbAllowed) {
             if (efx.applyReverbShape(deferredDecay, deferredDensity, deferredGainHF)) {
@@ -1142,6 +1144,12 @@ FmodMasterEfxStatus FmodMasterEfxBridge::status() noexcept {
     out.lastReverbSend = g_lastReverbSend.load(std::memory_order_relaxed);
     out.lastEchoSend = g_lastEchoSend.load(std::memory_order_relaxed);
     out.wiredSends = g_wiredSends.load(std::memory_order_relaxed);
+    out.rtAudioEnabled = g_reflectionEnabled.load(std::memory_order_relaxed);
+    // The port chamber lives on send 5 (index 5 of 0..5), so it needs a device that grants
+    // all six sends. Reported separately from "active" so a device limitation is not
+    // mistaken for "no connected space nearby".
+    out.portChamberWired = g_wiredSends.load(std::memory_order_relaxed) >= 6;
+    out.portChamberActive = g_portChamberActive.load(std::memory_order_relaxed);
     if (PushSourceRenderer::running()) {
         const auto perSource = PushSourceRenderer::status();
         out.perSourceEnabled = perSource.enabled;

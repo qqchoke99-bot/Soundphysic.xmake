@@ -10,6 +10,16 @@ constexpr float kPhi = 1.618033988F;
 constexpr double kRayDistance = 256.0;
 constexpr double kEpsilon = 1.0e-9;
 
+// How much of one wall's obstruction a one-block opening is worth. Half means a listener
+// lined up through a small hole hears the source attenuated as though 0.5 walls stood in
+// the way: audible through the gap, clearly not an open doorway. See the aperture block in
+// evaluateDirectOcclusion for why this exists at all.
+constexpr double kApertureFraction = 0.5;
+// How far off the primary sightline the aperture probe looks. One block: wide enough that
+// a one-block hole cannot let it through, small enough to stay a property of the opening
+// rather than of the whole wall.
+constexpr double kApertureSwingMetres = 1.0;
+
 BlockPos containing(Vec3 p) noexcept {
     return {static_cast<int>(std::floor(p.x)), static_cast<int>(std::floor(p.y)),
             static_cast<int>(std::floor(p.z))};
@@ -64,6 +74,41 @@ double calculateOcclusion(const IBlockWorld& world, const SoundPhysicsConfig& c,
                                                in.listener + offset, result));
         }
     }
+
+    // Aperture attenuation.
+    //
+    // `best` is a minimum over the offset sightlines, so a listener lined up through a
+    // one-block hole reads as occlusion 0.0 - a perfectly clear path, as if the wall were
+    // not there at all. Measured against a 1x1 hole through a 2-block wall, an on-axis
+    // listener got gain 1.000 and cutoff 1.000. Real sound squeezing through a small
+    // opening is quieter and duller even on axis, because only a fraction of the wavefront
+    // fits through.
+    //
+    // The primary sightline decides: it returns 0 only when the centre line genuinely
+    // clears every wall. When it does, probe a wide swing around it. A sightline a full
+    // block off still hitting a wall means the opening is narrower than a block, so the
+    // path earns a sub-wall occlusion value instead of a free pass.
+    //
+    // The swing must be much wider than `occlusionVariation` (0.35 m by default): through a
+    // one-block hole 8 m away, 0.35 m is only ~2 degrees and also clears the hole, so it
+    // detects nothing. Only the blocking direction matters, so the probe stops at the first
+    // hit. `strictOcclusion` returns above and never reaches this.
+    if (best <= 1.0e-6 && variation > 0.0) {
+        const double swing = std::max(variation, kApertureSwingMetres);
+        double restricted = std::numeric_limits<double>::infinity();
+        for (int x : {-1, 1}) for (int y : {-1, 1}) for (int z : {-1, 1}) {
+            const Vec3 offset{swing * x, swing * y, swing * z};
+            restricted = std::min(restricted, runOcclusion(world, c, in.source + offset,
+                                                           in.listener + offset, result));
+            if (restricted <= 1.0e-6) break;
+        }
+        if (std::isfinite(restricted) && restricted > 1.0e-6) {
+            // Half a wall reads as an opening rather than a doorway: loud enough to hear the
+            // sound coming through, dull enough to hear the gap.
+            best = std::min(restricted, static_cast<double>(c.maxOcclusion)) * kApertureFraction;
+        }
+    }
+
     return std::min(best, static_cast<double>(c.maxOcclusion));
 }
 
