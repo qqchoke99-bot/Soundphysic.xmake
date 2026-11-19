@@ -1307,7 +1307,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                     "base(enc={:.2f},dist={:.1f}m) "
                     "spp(vis={}/{},e={:.2f},l={:.2f},t60={:.2f}s) "
                     "shape(t60={:.2f}s,dens={:.3f},hf={:.2f}) "
-                    "send=({:.3f},{:.3f},{:.3f},{:.3f}) "
+                    "send=({:.3f},{:.3f},{:.3f},{:.3f}) cut={:.3f} "
                     "echo(g={:.3f},d={:.3f}s,fb={:.2f}) wet={:.3f} rays={}",
                     spr::spaceKindName(dir.spaceKind),
                     snap.inputAuthorized, snap.reverbAuthorized, snap.echoAuthorized,
@@ -1332,6 +1332,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                     snap.decaySeconds, snap.density, snap.gainHF,
                     snap.acoustics.sendGain[0], snap.acoustics.sendGain[1],
                     snap.acoustics.sendGain[2], snap.acoustics.sendGain[3],
+                    roomController_.lastSendCutoff(),
                     snap.acoustics.echoSendGain, snap.acoustics.echoDelay,
                     snap.acoustics.echoFeedback, snap.environmentWet,
                     snap.totalRaysCast);

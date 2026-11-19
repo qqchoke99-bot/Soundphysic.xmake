@@ -144,6 +144,10 @@ public:
         return fresh;
     }
 
+    // Send cutoff applied on the last update (band 0). Diagnostic only: it lets the room
+    // log show whether the cavern roll-off engaged, since send GAIN says nothing about it.
+    float lastSendCutoff() const noexcept { return lastSendCutoff_; }
+
 private:
     static bool isFiniteVec(Vec3 v) noexcept {
         return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) &&
@@ -387,12 +391,29 @@ private:
             if (effectiveKind == AcousticSpaceKind::LargeCavern) {
                 const float cavernDarken = detail::smoothstep01(1.2f, 3.2f, targetDecay);
                 if (cavernDarken > 0.0f) {
+                    // The darkening has to come from the MULTIPLIER. An earlier version put
+                    // the deep ramp in a max() floor, which cannot work: max() raises the
+                    // value, i.e. it is a safety minimum that CAPS how dark the tail may
+                    // get. Driving the floor from decay therefore made big caves LIGHTER,
+                    // and the multiply result (~0.036) sat above the whole floor range
+                    // (0.012..0.028) so it never even bound. Both bugs are why +6 dB and
+                    // +9 dB were both described as "still too soft".
+                    //
+                    // Now size drives how much of the base cutoff is removed:
+                    //   amount     = 0.965 + 0.025 * deepDarken      (96.5% .. 99.0%)
+                    //   darkCutoff = 1 - amount * cavernDarken       (multiplier, monotonic)
+                    // Against the ~0.90 base cutoff that is roughly:
+                    //   3.2 s -> 0.032 (+8.5 dB)   4.2 s -> 0.030 (+8.6 dB)
+                    //   5.2 s -> 0.026 (+9.2 dB)   6.2 s -> 0.022 (+10 dB)
+                    //   8.0 s -> 0.011 (+16 dB)   13 s+  -> 0.009 (+18 dB)
+                    // Every one of those is darker than the 0.036 the previous build
+                    // produced for the same cave, which is what "still too soft" meant.
+                    // The 0.004 clamp below is a safety net, not a design point.
                     const float deepDarken = detail::smoothstep01(3.5f, 9.0f, targetDecay);
-                    const float floorCutoff = 0.028f - 0.016f * deepDarken;
-                    const float darkCutoff = 1.0f - 0.96f * cavernDarken;
+                    const float amount = 0.965f + 0.025f * deepDarken;
+                    const float darkCutoff = 1.0f - amount * cavernDarken;
                     for (std::size_t b = 0; b < 4; ++b) {
-                        targetCutoff[b] =
-                            std::max(targetCutoff[b] * darkCutoff, floorCutoff);
+                        targetCutoff[b] = std::max(targetCutoff[b] * darkCutoff, 0.004f);
                     }
                 }
             }
@@ -685,6 +706,10 @@ private:
         finalAcoustics.airAbsorption = std::clamp(eval.airAbsorption, 0.0f, 10.0f);
         finalAcoustics.sendGain = smoothedSend_;
         finalAcoustics.sendCutoff = targetCutoff;
+        // Publish the send cutoff actually applied, so the diagnostic log can show whether
+        // the cavern roll-off engaged. Without this the log only carries send GAIN, and the
+        // darkening was invisible to any test that didn't record with a microphone.
+        lastSendCutoff_ = targetCutoff[0];
         finalAcoustics.echoSendGain = smoothedEchoSend_;
         finalAcoustics.echoEnergy = smoothedEchoSend_;
         finalAcoustics.echoDelay = smoothedEchoSend_ > 0.0f ? smoothedEchoDelay_ : echoDelay;
@@ -765,6 +790,7 @@ private:
     float smoothedDecay_ = 0.0f;
     float smoothedDensity_ = 0.0f;
     float smoothedGainHF_ = 1.0f;
+    float lastSendCutoff_ = 1.0f;   // diagnostic: band-0 send cutoff actually applied
     std::array<float, 4> smoothedSend_{};
     float smoothedEchoSend_ = 0.0f;
     float smoothedEchoDelay_ = 0.12f;
