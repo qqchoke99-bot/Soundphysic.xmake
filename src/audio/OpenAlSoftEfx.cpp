@@ -248,6 +248,109 @@ bool OpenAlSoftEfx::configureLoopbackVoicing(const spr::SoundPhysicsConfig& conf
         // keeping diffuse cave reverb comfortably ahead and preserving zero clipping.
         alAuxiliaryEffectSlotf(echoSlot_, AL_EFFECTSLOT_GAIN, kLoopbackEchoSlotGain);
     }
+    // Record what OpenAL actually holds for the early cluster, so RT Audio can restore
+    // it exactly rather than assuming the value it wrote survived intact.
+    if (reverbs_[0] != 0) {
+        float g = -1.0f, d = -1.0f;
+        alGetEffectf(reverbs_[0], AL_EAXREVERB_REFLECTIONS_GAIN, &g);
+        alGetEffectf(reverbs_[0], AL_EAXREVERB_REFLECTIONS_DELAY, &d);
+        if (std::isfinite(g) && std::isfinite(d)) {
+            reflectionBaselineGain_ = g;
+            reflectionBaselineDelay_ = d;
+        }
+        while (alGetError() != AL_NO_ERROR) {}
+    }
+    return alGetError() == AL_NO_ERROR;
+}
+
+// Ray Tracing Audio (beta): drive the EAX early-reflection cluster from a measured
+// reflection pattern.
+//
+// This is the part of Sound Physics Perfected that actually makes traced rays audible.
+// Its reverb-seeking rays (RaycastingHelper.castBlueRay) fire from each bounce point
+// back at the listener, sort the returns by flight time into early (< 50 ms) and late
+// (>= 50 ms), and keep a visibility-weighted strength per group. Those strengths then
+// drive the reverb's reflection parameters rather than only its decay.
+//
+// We do the same with the measurements SPZR already produces: SppRoomMeasurement
+// reports earlyVisibility / lateVisibility / meanVisibleDistance from three-bounce rays
+// with a real return-path visibility test.
+//
+// Two details matter for this to be audible rather than decorative:
+//
+//   1. REFLECTIONS_DELAY is what makes the cluster late. OpenAL Soft's early taps are
+//      fixed at 0, 1.0, 2.1 and 3.4 ms; ReflectionsDelay shifts all of them, so feeding
+//      it the measured early flight time moves the first reflection out to where the
+//      wall actually is. Without this the cluster stays at ~0 ms and the change is
+//      inaudible no matter how the gain is set.
+//   2. REFLECTIONS_GAIN is bounded well below the loopback constants. Early reflections
+//      sum with the dry signal, so excessive gain combs (hollow, metallic). The ceiling
+//      here is 0.55 against the existing 1.18 on band 0 - deliberately conservative,
+//      because "too much early energy" is the failure mode that sounds worse than none.
+//
+// `enabled == false` restores the exact loopback constants, so the toggle is a true A/B
+// rather than a slow drift.
+bool OpenAlSoftEfx::applyReflectionShape(bool enabled, float earlyVisibility,
+                                         float earlyArrivalMeters) noexcept {
+    if (!ready() || alcGetCurrentContext() != context_) return false;
+
+    // Restore the pre-feature voicing exactly and skip the AL calls when nothing changed.
+    if (!enabled) {
+        if (!reflectionShapeOn_ && reflectionGain_ < 0.0f) return true;
+        while (alGetError() != AL_NO_ERROR) {}
+        // If the baseline was never captured (no usable loopback device), fall back to
+        // the documented EFX default rather than pretending the parameter is 0.
+        const float baseDelay = (reflectionBaselineDelay_ >= 0.0f)
+            ? reflectionBaselineDelay_ : AL_EAXREVERB_DEFAULT_REFLECTIONS_DELAY;
+        for (std::size_t i = 0; i < kReverbBands; ++i) {
+            if (reverbs_[i] == 0) continue;
+            // Band 0 gets the captured pre-feature value; the other bands never held one
+            // because the loopback voicing only writes gain per band.
+            const float baseGain = (i == 0 && reflectionBaselineGain_ >= 0.0f)
+                ? reflectionBaselineGain_ : kLoopbackEarlyGain[i];
+            alEffectf(reverbs_[i], AL_EAXREVERB_REFLECTIONS_GAIN, baseGain);
+            alEffectf(reverbs_[i], AL_EAXREVERB_REFLECTIONS_DELAY, baseDelay);
+        }
+        reflectionShapeOn_ = false;
+        reflectionGain_ = -1.0f;
+        reflectionDelay_ = -1.0f;
+        return alGetError() == AL_NO_ERROR;
+    }
+
+    const float visibility =
+        std::isfinite(earlyVisibility) ? std::clamp(earlyVisibility, 0.0f, 1.0f) : 0.0f;
+    const float metres = std::isfinite(earlyArrivalMeters)
+        ? std::clamp(earlyArrivalMeters, 0.0f, 120.0f) : 0.0f;
+
+    // Flight time for the mean early path at 343 m/s, then the first reflection is that
+    // far behind the source. Capped at ReverbMaxReflectionsDelay territory (OpenAL clamps
+    // to AL_EAXREVERB_MAX_REFLECTIONS_DELAY = 0.3 s; 120 m is ~0.35 s so clamp first).
+    const float delay = std::clamp(metres / 343.0f, 0.0f,
+                                   AL_EAXREVERB_MAX_REFLECTIONS_DELAY);
+
+    // No visible early returns means no early cluster: collapse the reflections to
+    // near-silence instead of leaving a stale bright cluster from the previous room.
+    const float band0Gain = 0.55f * visibility;
+
+    if (reflectionShapeOn_ &&
+        std::abs(band0Gain - reflectionGain_) < 0.005f &&
+        std::abs(delay - reflectionDelay_) < 0.002f) {
+        return true;
+    }
+
+    while (alGetError() != AL_NO_ERROR) {}
+    for (std::size_t i = 0; i < kReverbBands; ++i) {
+        if (reverbs_[i] == 0) continue;
+        // Keep the measured cluster's relative band balance (later bands carry the
+        // longer, dimmer part of it) but scale it by visibility.
+        alEffectf(reverbs_[i], AL_EAXREVERB_REFLECTIONS_GAIN,
+                  std::clamp(kLoopbackEarlyGain[i] * (band0Gain / 1.18f), 0.0f,
+                             AL_EAXREVERB_MAX_REFLECTIONS_GAIN));
+        alEffectf(reverbs_[i], AL_EAXREVERB_REFLECTIONS_DELAY, delay);
+    }
+    reflectionShapeOn_ = true;
+    reflectionGain_ = band0Gain;
+    reflectionDelay_ = delay;
     return alGetError() == AL_NO_ERROR;
 }
 

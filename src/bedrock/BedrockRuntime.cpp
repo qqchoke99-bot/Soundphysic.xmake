@@ -1296,6 +1296,9 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                     fmodSystem, features.reverb, features.echo,
                     lastPublishedWet_);
             } else {
+                // No room yet: parking the reflection shape off also clears any cluster
+                // left over from the previous world before the next measurement lands.
+                audio::FmodMasterEfxBridge::publishReflectionShape(false, 0.0f, 0.0f);
                 audio::FmodMasterEfxBridge::clearAcoustics();
                 audio::FmodMasterEfxBridge::tick(
                     fmodSystem, features.reverb, features.echo, 0.0f);
@@ -1305,6 +1308,13 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                 audio::FmodMasterEfxBridge::publishRoomShape(
                     snap.decaySeconds, snap.density, snap.gainHF);
             }
+            // Ray Tracing Audio (Beta): drive the EAX early-reflection cluster from the
+            // measured reflection pattern. Off by default; while off this publishes
+            // enabled=false, which restores the loopback voicing constants exactly, so
+            // the mix is bit-identical to before the feature existed.
+            audio::FmodMasterEfxBridge::publishReflectionShape(
+                features.rtAudio, snap.spp.earlyVisibility,
+                snap.spp.meanVisibleDistance);
             audio::FmodMasterEfxBridge::publishAcoustics(snap.acoustics);
             // The per-source OpenAL renderer only forwards a channel's audio once that
             // channel has a published acoustic result. Nothing in the tree ever called

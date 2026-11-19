@@ -148,6 +148,12 @@ std::atomic<float> g_roomDecay{0.0f};
 std::atomic<float> g_roomDensity{0.0f};
 std::atomic<float> g_roomGainHF{1.0f};
 std::atomic<bool> g_roomShapePending{false};
+// Ray Tracing Audio (beta) reflection shape, published from the room measurement and
+// applied on the mixer thread alongside the room shape.
+std::atomic<bool> g_reflectionShapePending{false};
+std::atomic<bool> g_reflectionEnabled{false};
+std::atomic<float> g_reflectionVisibility{0.0f};
+std::atomic<float> g_reflectionMeters{0.0f};
 std::atomic<std::uint64_t> g_roomShapes{0};
 std::atomic<float> g_appliedRoomDecay{0.0f};
 std::atomic<float> g_appliedRoomDensity{0.0f};
@@ -485,6 +491,21 @@ void workerLoop() noexcept {
             if (!pendingShapeDeferred) {
                 g_appliedRoomDecay.store(0.0f, std::memory_order_relaxed);
                 g_appliedRoomDensity.store(0.0f, std::memory_order_relaxed);
+            }
+        }
+        // Ray Tracing Audio (beta): reflection cluster shape follows the measured
+        // early-return pattern. Applied on the same mixer thread and the same
+        // reverbAllowed gate as the room shape, so a paused or gated bridge never
+        // reshapes a tail that is already decaying.
+        {
+            const bool rtOn = g_reflectionEnabled.load(std::memory_order_relaxed);
+            const bool pending =
+                g_reflectionShapePending.exchange(false, std::memory_order_acq_rel);
+            if (pending || rtOn != efx.reflectionShapeActive()) {
+                efx.applyReflectionShape(
+                    rtOn && reverbAllowed,
+                    g_reflectionVisibility.load(std::memory_order_relaxed),
+                    g_reflectionMeters.load(std::memory_order_relaxed));
             }
         }
         if (pendingShapeDeferred && reverbAllowed) {
@@ -991,6 +1012,17 @@ void FmodMasterEfxBridge::clearAcoustics() noexcept {
 void FmodMasterEfxBridge::setUiGateWindowMs(std::uint32_t milliseconds) noexcept {
     g_uiGateWindowNs.store(static_cast<std::uint64_t>(milliseconds) * 1'000'000ULL,
                            std::memory_order_relaxed);
+}
+
+void FmodMasterEfxBridge::publishReflectionShape(bool enabled, float earlyVisibility,
+                                                 float earlyArrivalMeters) noexcept {
+    const bool finite = std::isfinite(earlyVisibility) && std::isfinite(earlyArrivalMeters);
+    g_reflectionEnabled.store(enabled, std::memory_order_relaxed);
+    g_reflectionVisibility.store(finite ? std::clamp(earlyVisibility, 0.0f, 1.0f) : 0.0f,
+                                 std::memory_order_relaxed);
+    g_reflectionMeters.store(finite ? std::clamp(earlyArrivalMeters, 0.0f, 120.0f) : 0.0f,
+                             std::memory_order_relaxed);
+    g_reflectionShapePending.store(true, std::memory_order_release);
 }
 
 void FmodMasterEfxBridge::publishRoomShape(float decaySeconds, float density,

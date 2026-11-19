@@ -51,6 +51,25 @@ public:
     bool configureLoopbackVoicing(const spr::SoundPhysicsConfig& config) noexcept;
     bool applySource(ALuint source, const spr::AcousticResult& environment) noexcept;
 
+    // Ray Tracing Audio (beta): map a measured reflection pattern onto the EAX reverb's
+    // early-reflection controls, the way Sound Physics Perfected drives them from its
+    // reverb-seeking rays. `earlyVisibility` is the fraction of sub-50 ms returns that
+    // reach the listener; `earlyArrivalMeters` is the mean path length of those returns.
+    //
+    // `ReflectionsDelay` shifts OpenAL Soft's four fixed early taps (0, 1.0, 2.1 and
+    // 3.4 ms in alc/effects/reverb.cpp), so this moves the whole cluster later in time
+    // by the measured flight time instead of leaving it at ~0 ms. That delayed cluster
+    // is the audible difference: reverb starts when the first reflection arrives rather
+    // than the instant the sound does.
+    //
+    // Disabled state restores the loopback voicing constants exactly, so turning the
+    // toggle off leaves the mix bit-identical to before this feature existed.
+    bool applyReflectionShape(bool enabled, float earlyVisibility,
+                              float earlyArrivalMeters) noexcept;
+    // Whether the reflection cluster is currently driven by measurement rather than by
+    // the loopback constants. Diagnostic.
+    bool reflectionShapeActive() const noexcept { return reflectionShapeOn_; }
+
     // Connects the loopback source to the effect slots. This is the step that makes a
     // slot audible at all: OpenAL only computes a wet send for a slot the source is
     // actually connected to (alc/alu.cpp: `if(sendslots[i])`). Without it the source
@@ -133,6 +152,16 @@ private:
     std::array<ALuint, kReverbBands> sendFilters_{};
     float reverbSendGain_ = -1.0f;
     float echoSendGain_ = -1.0f;
+    // Last ray-traced reflection shape written, for redundant-update suppression.
+    bool reflectionShapeOn_ = false;
+    float reflectionGain_ = -1.0f;
+    float reflectionDelay_ = -1.0f;
+    // Exact pre-feature band-0 values, read back from OpenAL after the loopback voicing is
+    // written. Restoring these rather than an assumed constant is what makes "off" a true
+    // A/B: OpenAL Soft does not keep 0.007f as a readable value, so a guessed restore
+    // value silently shifts the early cluster.
+    float reflectionBaselineGain_ = -1.0f;
+    float reflectionBaselineDelay_ = -1.0f;
 };
 
 } // namespace sprbedrock::audio

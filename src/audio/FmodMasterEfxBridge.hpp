@@ -65,6 +65,12 @@ public:
 
     // Publishes measured room shape (T60 decay, modal density, HF damping).
     static void publishRoomShape(float decaySeconds, float density, float gainHF) noexcept;
+
+    // Ray Tracing Audio (beta). Publishes the measured early-reflection pattern so the
+    // mixer thread can drive the EAX early-reflection cluster from it. `enabled=false`
+    // restores the pre-feature voicing exactly.
+    static void publishReflectionShape(bool enabled, float earlyVisibility,
+                                       float earlyArrivalMeters) noexcept;
     static void stop() noexcept;
     static bool attached() noexcept;
     static FmodMasterEfxStatus status() noexcept;
