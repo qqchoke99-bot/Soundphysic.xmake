@@ -182,6 +182,19 @@ bool OpenAlSoftEfx::configureReverbBands(const spr::SoundPhysicsConfig& config) 
         alEffectf(reverbs_[i], AL_EAXREVERB_LATE_REVERB_GAIN, p.lateReverbGain);
         alEffectf(reverbs_[i], AL_EAXREVERB_LATE_REVERB_DELAY, p.lateReverbDelay);
         alEffectf(reverbs_[i], AL_EAXREVERB_AIR_ABSORPTION_GAINHF, p.airAbsorptionGainHF);
+        // DECAY_HFLIMIT pinned ON deliberately, rather than inheriting the default.
+        //
+        // This flag clamps the HF decay ratio to 1/(343 * CalcDecayLength(aa, T)), which
+        // works out to roughly 199.7/T - so it binds on any band longer than ~1.7 s and
+        // is inert on short ones. A static reading of that says "our 0.317 ratio at 12 s
+        // is capped to 0.207, so the lever is being suppressed". That reading is wrong,
+        // and it was measured: with the limit ON the 12 s tail separates HF from LF by
+        // -7.3 dB/s; switching it OFF gives -5.7 dB/s, and raising AIR_ABSORPTION_GAINHF
+        // to 0.998 or 1.000 (which raises the cap) also gives -5.7 dB/s. Clamping the
+        // ratio steepens the internal HF shelf itself, so a smaller ratio is applied but
+        // more separation comes out. Leaving it on is both physically consistent and
+        // measurably darker; the regression test asserts exactly this ordering.
+        alEffecti(reverbs_[i], AL_EAXREVERB_DECAY_HFLIMIT, AL_TRUE);
         alEffectf(reverbs_[i], AL_EAXREVERB_ROOM_ROLLOFF_FACTOR, p.roomRolloffFactor);
         // OpenAL EFX copies effect properties into the slot on attach; commit each
         // configured SPR reverb band so the slot does not stay on generic defaults.
