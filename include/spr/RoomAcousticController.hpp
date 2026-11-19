@@ -365,20 +365,35 @@ private:
             // overwritten on the next statement, which is why the shipped build measured
             // no darkening at all - see the 08:06 device log where hf stayed 0.65-0.81.)
             //
+            // Gated on space kind, not just decay. Tunnels and rooms are therefore
+            // untouched by construction, not by a threshold that a long stone hall might
+            // sneak past. Only LargeCavern darkens.
+            //
             // Calibrated on the rendered tail by measuring brightness (HF minus LF energy)
             // against send cutoff: 0.40 -> +0.3 dB, 0.25 -> +0.7 dB, 0.15 -> +1.6 dB,
-            // 0.10 -> +2.4 dB, 0.06 -> +4.7 dB, 0.04 -> +6.8 dB, 0.02 -> +11.7 dB.
-            // The lever is the INPUT filter: per-band DECAY_HFRATIO was tried first and
-            // measured dead here (an 80% swing moved the balance 0.5 dB).
+            // 0.10 -> +2.4 dB, 0.06 -> +4.7 dB, 0.04 -> +6.3 dB, 0.025 -> +9.4 dB,
+            // 0.012 -> +15.3 dB. The lever is the INPUT filter: per-band DECAY_HFRATIO was
+            // tried first and measured dead here (an 80% swing moved the balance 0.5 dB).
             //
-            // Bottom is 0.04 (~+7 dB), which reads clearly as a dark low-dominant cavern
-            // tail. Gated on measured decay: inert below 1.6 s, full by 4.5 s, so houses
-            // (~0.5-1.6 s) and tunnels keep byte-identical sends.
-            const float cavernDarken = detail::smoothstep01(1.6f, 4.5f, targetDecay);
-            if (cavernDarken > 0.0f) {
-                const float darkCutoff = 1.0f - 0.95f * cavernDarken;
-                for (std::size_t b = 0; b < 4; ++b) {
-                    targetCutoff[b] = std::max(targetCutoff[b] * darkCutoff, 0.04f);
+            // Two ramps, because the requirement grows with the cave:
+            //   * cavernDarken (1.2..3.2 s) reaches the roll-off. The old 1.6..4.5 s ramp
+            //     was still only 29% open at the 25th-percentile cave in the 08:06 log
+            //     (t60 2.63 s), so a quarter of real caves barely darkened at all.
+            //   * deepDarken (3.5..9.0 s) takes the floor deeper afterwards. This is what
+            //     "still too soft in very big caves" was: the 0.04 clamp saturated the
+            //     lever at t60 >= 5.0 s, so every cave from 5.0 s to the largest logged
+            //     13.1 s got the identical +5.8 dB while subjective need kept climbing.
+            //     Now 4.0 s -> ~0.037, 5.1 s -> ~0.025, 8 s -> ~0.013, 13 s -> 0.012.
+            if (effectiveKind == AcousticSpaceKind::LargeCavern) {
+                const float cavernDarken = detail::smoothstep01(1.2f, 3.2f, targetDecay);
+                if (cavernDarken > 0.0f) {
+                    const float deepDarken = detail::smoothstep01(3.5f, 9.0f, targetDecay);
+                    const float floorCutoff = 0.028f - 0.016f * deepDarken;
+                    const float darkCutoff = 1.0f - 0.96f * cavernDarken;
+                    for (std::size_t b = 0; b < 4; ++b) {
+                        targetCutoff[b] =
+                            std::max(targetCutoff[b] * darkCutoff, floorCutoff);
+                    }
                 }
             }
 
