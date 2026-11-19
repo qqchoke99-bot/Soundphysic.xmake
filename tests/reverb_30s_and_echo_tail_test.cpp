@@ -330,7 +330,7 @@ void testThirtySecondEngineDecayAndSlope() {
             return 10.0 * std::log10(std::max(e, 1e-30));
         }; true) {
         const auto openTail = renderLongTail(30.0f, 18.0, 1.0f);
-        const auto darkTail = renderLongTail(30.0f, 18.0, 0.10f);
+        const auto darkTail = renderLongTail(30.0f, 18.0, 0.04f);
         const auto brightness = [&](const std::vector<float>& pcm) {
             return bandDb(pcm, 1100.0, 2600.0) - bandDb(pcm, 70.0, 260.0);
         };
@@ -338,10 +338,11 @@ void testThirtySecondEngineDecayAndSlope() {
         const double darkBright = brightness(darkTail);
         std::fprintf(stderr,
                      "[reverb-30s] tail brightness: send filter open=%.1f dB, cavern "
-                     "roll-off (0.10)=%.1f dB, darkening=%.1f dB\n",
+                     "roll-off (0.04)=%.1f dB, darkening=%.1f dB\n",
                      openBright, darkBright, openBright - darkBright);
-        expect(openBright - darkBright > 1.5,
-               "cavern send roll-off darkens the tail by an audible margin");
+
+        expect(openBright - darkBright > 5.0,
+               "cavern send roll-off darkens the tail by a clearly audible margin");
     }
 }
 
