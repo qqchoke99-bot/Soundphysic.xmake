@@ -17,8 +17,9 @@ struct SoundPhysicsConfig {
     float reverbBrightness = 1.0f;
     float reverbDistance = 1.5f;
     float blockAbsorption = 1.0f;
-    // Occlusion Volume is the remaining direct loudness at full obstruction:
-    // 1 preserves upstream gain behavior; 0 suppresses fully blocked sound.
+    // Additional direct-level scale for obstructed sound, applied in proportion to
+    // material blocking; 1 leaves the material transmission model unchanged, 0 adds
+    // maximum attenuation. Clear paths are unaffected.
     float occlusionVolume = 1.0f;
     bool soundOcclusion = true;
     bool occlusionLowpass = true;

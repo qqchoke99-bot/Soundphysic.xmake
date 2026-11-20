@@ -144,8 +144,9 @@ int main() {
     // This is the "sound leaks out when the repeat plays" bug. A ray that bounces inside
     // the source's sealed room and dies in the wall facing the listener used to still
     // deposit reverb energy, so a source behind a solid wall sent about half of an
-    // unoccluded path's reverb even though its direct sound was cut. Measured before the
-    // fix: occl 2.00, directGain 0.549, reverb sends 0.503 0.503 0.503.
+    // unoccluded path's reverb even though its direct sound was cut. Before the wet-return
+    // gate, this measured occl 2.00, directGain 0.549, reverb sends 0.503 0.503 0.503.
+    // The current dry-path transmission regression is asserted below separately.
     {
         const auto behindWall = measure(sealed, Vec3{11.5, 2.5, 2.5});
         const auto sameRoom = measure(sealed, Vec3{5.5, 2.5, 2.5});
@@ -160,6 +161,23 @@ int main() {
         expect(sameRoom.sendGain[1] > 0.5f,
                "an unobstructed source must still drive the reverb - the leak fix must not "
                "silence legitimate reflections");
+        expect(behindWall.directGain < 0.02f,
+               "two solid wall blocks must not leave the dry source at half loudness");
+
+        // Reverse the source/listener roles: path transmission is reciprocal, so a source
+        // outside and listener sealed inside must receive the same wall attenuation.
+        sprbedrock::spr::SoundInput reverse;
+        reverse.source = Vec3{11.5, 2.5, 2.5};
+        reverse.listener = Vec3{3.5, 2.5, 2.5};
+        reverse.sourceMaxDistance = 64.0f;
+        const auto reverseWall = sprbedrock::spr::AcousticEvaluator::evaluate(
+            sealed, sprbedrock::spr::SoundPhysicsConfig{}, reverse);
+        expect(reverseWall.directGain < 0.02f,
+               "solid-wall attenuation must work in either source/listener direction");
+        for (int i = 0; i < 4; ++i) {
+            expect(reverseWall.sendGain[i] < 0.02f,
+                   "reversing source/listener across a solid wall must not create a wet leak");
+        }
         for (int i = 0; i < 4; ++i) {
             expect(behindWall.sendGain[i] < 0.02f,
                    "a source behind a solid wall must not send reverb energy to the "

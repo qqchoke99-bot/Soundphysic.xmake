@@ -340,8 +340,20 @@ AcousticResult AcousticEvaluator::evaluate(const IBlockWorld& world,
         ? clamp01(1.0f - wallCutoff) : 0.0f;
     const float occlusionVolumeScale =
         1.0f - blockedAmount * (1.0f - c.occlusionVolume);
+    // `directCutoff` is a high-frequency filter setting, not broadband transmission.
+    // Raising it to 0.1 made a fully solid block almost transparent at the source level:
+    // with the default absorption, one block yields cutoff 0.050 but gain 0.741 (-2.6 dB).
+    // Model the broadband wall transmission from the accumulated material obstruction
+    // instead. At the default scale, one full block is -17.4 dB and two are -34.7 dB;
+    // a half-block aperture remains audible at -8.7 dB. Keep underwater loudness at its
+    // previous mild level change; underwater filtering is separate from wall transmission.
+    const float wallTransmission = static_cast<float>(
+        std::exp(-2.0 * occlusion * c.blockAbsorption));
+    const float underwaterGain = (in.listenerUnderwater || sourceUnderwater)
+        ? static_cast<float>(std::pow(std::max(0.0f, 1.0f - c.underwaterFilter), 0.1))
+        : 1.0f;
     const float directGain = in.directGainScale * occlusionVolumeScale *
-        static_cast<float>(std::pow(std::max(0.0f, directCutoff), 0.1));
+        wallTransmission * underwaterGain;
 
     if (bounces > 1) sendGain[1] *= bounceReflectivity[1];
     if (bounces > 2) sendGain[2] *= std::pow(bounceReflectivity[2], 3.0);
