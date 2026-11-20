@@ -18,6 +18,7 @@
 #include "spr/EnvironmentProbe.hpp"
 #include "spr/EnvironmentRaycaster.hpp"
 #include "spr/SoundPhysicsConfig.hpp"
+#include "spr/ChordMeanFreePath.hpp"
 #include "spr/SppRoomMeasurement.hpp"
 
 #include <algorithm>
@@ -75,6 +76,10 @@ public:
     bool useMeasuredRoomGeometry() const noexcept { return useMeasuredRoomGeometry_; }
     const RoomAcousticSnapshot& lastSnapshot() const noexcept { return snapshot_; }
 
+    // RT Audio (Beta): the measured mean free path (4V/S) from the diffuse chord walk.
+    // 0 until the walk has produced something.
+    float measuredMeanFreePath() const noexcept { return chordPaths_.meanFreePath(); }
+
     void reset() noexcept {
         hasState_ = false;
         hasTiming_ = false;
@@ -91,6 +96,13 @@ public:
         smoothedEchoLrDelay_ = 0.08f;
         openReverbStreak_ = 0;
         openEchoStreak_ = 0;
+        // The chord walk is measured geometry: it belongs to the region that produced it.
+        // Keeping it across a dimension change would voice the new place with the old one's
+        // volume until the samples happened to wash out.
+        chordPaths_.reset();
+        chordAnchorValid_ = false;
+        chordFastTicksLeft_ = 0;
+        lastChordDecay_ = 0.0f;
         snapshot_ = RoomAcousticSnapshot{};
     }
 
@@ -234,6 +246,33 @@ private:
         }
         emptyWorldStreak_ = 0;
 
+        // RT Audio (Beta): measure 4V/S by walking diffuse paths. A local "distance to the
+        // first surface" reads a pit in a cave floor as a 3 m box; the mean chord length is
+        // the quantity Sabine actually assumes, and it stays put when only a small pocket
+        // is added. Sampling is spread over ticks: a burst when the listener moves or the
+        // number of receivers changes, then a trickle to keep converging - so standing in
+        // a pit keeps improving the estimate instead of freezing one noisy walk.
+        if (useMeasuredRoomGeometry_) {
+            const bool moved =
+                !chordAnchorValid_ || (listener - chordAnchor_).length() >= kChordResetDistance;
+            if (moved) {
+                // Retain most of the history so the estimate stays continuous; the burst of
+                // extra rays below then pulls it towards the new position within a second.
+                chordPaths_.forget(0.6);
+                chordAnchor_ = listener;
+                chordAnchorValid_ = true;
+                chordFastTicksLeft_ = kChordFastTicks;
+            }
+            const bool fast = moved || chordFastTicksLeft_ > 0;
+            if (chordFastTicksLeft_ > 0) --chordFastTicksLeft_;
+            accumulateChordPaths(world, listener, chordPaths_,
+                                 fast ? kChordFastRayCount : kChordIdleRayCount,
+                                 fast ? kChordFastBounces : kChordIdleBounces);
+        } else {
+            chordPaths_.reset();
+            chordAnchorValid_ = false;
+        }
+
         // Cross-validate irregular underground cave enclosures against the 32-ray 3D
         // spherical probe and 24-ray SPP visibility. Requires verified structural walls
         // AND structural upper rims (so forests/foliage stay strictly 0) plus sealed 3D
@@ -286,11 +325,39 @@ private:
         if (revAuth > 0.0f) {
             const float baseDecay = sabineDecaySeconds(out.base.probe);
             const float dirDecay = dir.sabineDecaySeconds;
-            // RT Audio (Beta) takes the geometry-measured decay when the probe produced
-            // real spans; otherwise this is identical to spp.decaySeconds.
-            const float sppDecay = spp.valid
-                ? (useMeasuredRoomGeometry_ ? spp.decaySecondsMeasured : spp.decaySeconds)
-                : 0.0f;
+            float sppDecay = spp.valid ? spp.decaySeconds : 0.0f;
+            // RT Audio (Beta): Sabine from the measured mean free path, V/S = mfp/4, so the
+            // geometry guesswork drops out and the only inputs left are the measured path
+            // length and the measured absorption. This is what stops a pit in a cave floor
+            // being voiced as a small room - every other estimator is local, this one
+            // averages the whole reachable volume.
+            //
+            // It REPLACES the blend below rather than joining it: averaging a correct number
+            // with two local ones just makes it local again, which is the bug being fixed.
+            bool chordDecayAvailable = false;
+            float chordDecay = 0.0f;
+            if (useMeasuredRoomGeometry_) {
+                const float measuredMfp = chordPaths_.meanFreePath();
+                const float alpha = std::clamp(dir.effectiveAbsorption, 0.02f, 0.98f);
+                if (measuredMfp > 0.5f) {
+                    // T60 = 0.161 * (V/S) / alpha, with V/S = mfp / 4.
+                    const float candidate = 0.161f * (measuredMfp * 0.25f) / alpha;
+                    if (std::isfinite(candidate) && candidate > 0.02f) {
+                        chordDecay = std::clamp(candidate, 0.0f, kMaxReverbDecaySeconds);
+                        chordDecayAvailable = true;
+                        lastChordDecay_ = chordDecay;
+                        sppDecay = chordDecay;
+                    }
+                }
+                // No walk yet (first tick after enabling): hold the last chord decay rather
+                // than handing the decision back to the local estimators this toggle exists
+                // to work around.
+                if (!chordDecayAvailable && lastChordDecay_ > 0.02f) {
+                    chordDecay = lastChordDecay_;
+                    chordDecayAvailable = true;
+                    sppDecay = chordDecay;
+                }
+            }
 
             if (effectiveKind == AcousticSpaceKind::LargeCavern &&
                 out.base.probe.enclosure < 0.55f) {
@@ -303,6 +370,16 @@ private:
                     targetDecay = 0.72f * dirDecay + 0.28f * std::max(spanSpp, dirDecay);
                 } else {
                     targetDecay = std::max(dirDecay, sppDecay);
+                }
+            } else if (chordDecayAvailable) {
+                targetDecay = chordDecay;
+                // An open-sided Shelter/ Canyon has no enclosing surfaces to sustain a tail,
+                // and EFX is modal density - the decay is an artifact there, not a
+                // measurement. Full enclosures keep the measured value untouched.
+                if (effectiveKind == AcousticSpaceKind::Shelter) {
+                    targetDecay = std::min(targetDecay, 1.0f);
+                } else if (effectiveKind == AcousticSpaceKind::Canyon) {
+                    targetDecay = std::min(targetDecay, 2.5f);
                 }
             } else {
                 float num = 0.0f, den = 0.0f;
@@ -766,6 +843,19 @@ private:
 
     SoundPhysicsConfig config_{};
     bool useMeasuredRoomGeometry_ = false;
+    // RT Audio (Beta): diffuse chord walk that measures 4V/S, so a small pocket inside a
+    // big cave is not read as a small room.
+    ChordPathState chordPaths_{};
+    Vec3 chordAnchor_{};
+    bool chordAnchorValid_ = false;
+    std::uint16_t chordFastTicksLeft_ = 0;
+    float lastChordDecay_ = 0.0f;  // held across ticks that have no fresh walk
+    static constexpr double kChordResetDistance = 3.0;
+    static constexpr unsigned kChordFastRayCount = 32;
+    static constexpr unsigned kChordFastBounces = 48;
+    static constexpr unsigned kChordIdleRayCount = 4;
+    static constexpr unsigned kChordIdleBounces = 48;
+    static constexpr std::uint16_t kChordFastTicks = 6;  // ~3 s of convergence
     RoomAcousticSnapshot snapshot_{};
     bool hasState_ = false;
     bool hasTiming_ = false;

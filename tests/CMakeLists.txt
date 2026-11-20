@@ -115,7 +115,7 @@ foreach(al_test fmod_openal_efx_bridge_test fmod_source_occlusion_test
                 reverb_pitch_tracking_test
                 rt_audio_reflection_test
                 aperture_occlusion_test
-                room_geometry_test
+                chord_room_geometry_test
                 decay_hf_limit_test
                 streaming_disc_toggle_test
                 core_stability_test)

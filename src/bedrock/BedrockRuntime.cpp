@@ -1370,6 +1370,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                     "base(enc={:.2f},dist={:.1f}m) "
                     "spp(vis={}/{},e={:.2f},l={:.2f},t60={:.2f}s) "
                     "shape(t60={:.2f}s,dens={:.3f},hf={:.2f}) "
+                    "chord(mfp={:.1f}m) "
                     "send=({:.3f},{:.3f},{:.3f},{:.3f}) cut={:.3f} "
                     "echo(g={:.3f},d={:.3f}s,fb={:.2f}) wet={:.3f} rays={}",
                     spr::spaceKindName(dir.spaceKind),
@@ -1393,6 +1394,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                     spp.visibleReturns, spp.hits,
                     spp.earlyVisibility, spp.lateVisibility, spp.decaySeconds,
                     snap.decaySeconds, snap.density, snap.gainHF,
+                    roomController_.measuredMeanFreePath(),
                     snap.acoustics.sendGain[0], snap.acoustics.sendGain[1],
                     snap.acoustics.sendGain[2], snap.acoustics.sendGain[3],
                     roomController_.lastSendCutoff(),
