@@ -1,13 +1,17 @@
 #include "audio/FmodSourceTap.hpp"
 #include "audio/FmodChannelTap.hpp"
+#include "audio/FmodLookup.hpp"
+#include "audio/FmodSourceOcclusion.hpp"
 #include "audio/OpenAlEchoEligibility.hpp"
 
 #include "bedrock/InlineHook.hpp"
-#include "sprz/Log.hpp"
+#include "spzr/Log.hpp"
 
 #include <dlfcn.h>
 #include <link.h>
 
+#include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -36,6 +40,8 @@ constexpr char kSetListener3DName[] =
     "_ZN4FMOD6System23set3DListenerAttributesEiPK11FMOD_VECTORS3_S3_S3_";
 
 std::mutex g_installMutex;
+// Held while our detours live inside libfmod.so so the mapping cannot be unmapped
+// underneath them. Released in uninstall().
 void* g_library = nullptr;
 void* g_playTarget = nullptr;
 void* g_sourceTarget = nullptr;
@@ -55,13 +61,75 @@ std::atomic<std::uint64_t> g_listenerUpdates{0};
 std::atomic<std::uintptr_t> g_lastChannel{0};
 std::atomic<float> g_sourceX{0.0f}, g_sourceY{0.0f}, g_sourceZ{0.0f};
 std::atomic<float> g_listenerX{0.0f}, g_listenerY{0.0f}, g_listenerZ{0.0f};
+std::atomic<float> g_listenerVx{0.0f}, g_listenerVy{0.0f}, g_listenerVz{0.0f};
 std::atomic<std::uint64_t> g_uiSoundCalls{0};
 std::atomic<std::uint64_t> g_world3DCandidates{0};
 std::atomic<std::uint64_t> g_unknownModeCalls{0};
 std::atomic<std::uint64_t> g_lastUiSoundNs{0};
+std::atomic<std::uint64_t> g_lastWorld3DSoundNs{0};
 std::atomic<std::uint32_t> g_lastChannelMode{0};
 std::atomic<bool> g_modeQueryAvailable{false};
 std::atomic<bool> g_soundNameQueryAvailable{false};
+
+// Lock-free seqlock ring of newly spawned explicit 3D channels so multi-sound bursts
+// in the same game tick never overwrite each other before game-thread adoption.
+constexpr std::size_t kPendingChannelRing = 64;
+struct PendingChannelEntry {
+    std::atomic<std::uint64_t> stamp{0};
+    std::atomic<std::uintptr_t> channel{0};
+};
+std::array<PendingChannelEntry, kPendingChannelRing> g_pendingChannels{};
+std::atomic<std::uint64_t> g_pendingChannelSeq{0};
+std::atomic<std::uint64_t> g_lastDrainedChannelSeq{0};
+
+void recordPendingChannel(std::uintptr_t ch) noexcept {
+    if (ch == 0) return;
+    const std::uint64_t seq =
+        g_pendingChannelSeq.fetch_add(1, std::memory_order_relaxed) + 1u;
+    PendingChannelEntry& e = g_pendingChannels[seq % kPendingChannelRing];
+    e.stamp.store(seq * 2u - 1u, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    e.channel.store(ch, std::memory_order_relaxed);
+    e.stamp.store(seq * 2u, std::memory_order_release);
+}
+
+// Lock-free recent per-channel 3D kinematics cache populated in set3DAttributesDetour
+// (zero allocation, zero locks) and consumed on the game thread for occlusion + Doppler.
+constexpr std::size_t kChannelPosRing = 64;
+struct ChannelPosEntry {
+    std::atomic<std::uint64_t> stamp{0}; // odd while writing, even (seq*2) when committed
+    std::atomic<std::uintptr_t> channel{0};
+    std::atomic<float> x{0.0f};
+    std::atomic<float> y{0.0f};
+    std::atomic<float> z{0.0f};
+    std::atomic<float> vx{0.0f};
+    std::atomic<float> vy{0.0f};
+    std::atomic<float> vz{0.0f};
+    std::atomic<bool> hasVel{false};
+    std::atomic<double> timeSec{0.0};
+};
+std::array<ChannelPosEntry, kChannelPosRing> g_channelPos{};
+std::atomic<std::uint64_t> g_lastDrainedSeq{0};
+
+void recordChannelKinematics(std::uintptr_t ch, float x, float y, float z,
+                             float vx, float vy, float vz, bool hasVel,
+                             double timeSec, std::uint64_t seq) noexcept {
+    ChannelPosEntry& e = g_channelPos[seq % kChannelPosRing];
+    const std::uint64_t odd = seq * 2u - 1u;
+    const std::uint64_t even = seq * 2u;
+    e.stamp.store(odd, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    e.channel.store(ch, std::memory_order_relaxed);
+    e.x.store(x, std::memory_order_relaxed);
+    e.y.store(y, std::memory_order_relaxed);
+    e.z.store(z, std::memory_order_relaxed);
+    e.vx.store(vx, std::memory_order_relaxed);
+    e.vy.store(vy, std::memory_order_relaxed);
+    e.vz.store(vz, std::memory_order_relaxed);
+    e.hasVel.store(hasVel, std::memory_order_relaxed);
+    e.timeSec.store(timeSec, std::memory_order_relaxed);
+    e.stamp.store(even, std::memory_order_release);
+}
 
 // Diagnostics: kept in plain memory instead of being formatted inside install(),
 // because install() can run on whichever thread first notices FMOD.
@@ -97,10 +165,23 @@ std::uint64_t monotonicNs() noexcept {
            static_cast<std::uint64_t>(now.tv_nsec);
 }
 
+void* waitOriginalPtr(void* const* slot) noexcept {
+    void* fn = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (fn != nullptr) return fn;
+    for (int spin = 0; spin < 4096; ++spin) {
+#if defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
+#endif
+        fn = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+        if (fn != nullptr) return fn;
+    }
+    return nullptr;
+}
+
 Result playSoundDetour(void* system, void* sound, void* group, bool paused,
                        void** channelOut) noexcept {
-    const auto original = reinterpret_cast<PlaySoundFn>(
-        __atomic_load_n(&g_playOriginalRaw, __ATOMIC_ACQUIRE));
+    const auto original =
+        reinterpret_cast<PlaySoundFn>(waitOriginalPtr(&g_playOriginalRaw));
     if (!original) {
         if (channelOut) *channelOut = nullptr;
         return 1;
@@ -134,16 +215,26 @@ Result playSoundDetour(void* system, void* sound, void* group, bool paused,
         // Only explicit 3D world channels may receive per-channel taps or occlusion;
         // 2D, menu, music, and unclassified streams remain untouched.
         if (explicit3D) {
-            g_lastChannel.store(reinterpret_cast<std::uintptr_t>(channel),
-                                std::memory_order_relaxed);
-            FmodChannelTap::attach(system, channel, nullptr);
+            const auto chBits = reinterpret_cast<std::uintptr_t>(channel);
+            g_lastChannel.store(chBits, std::memory_order_relaxed);
+            recordPendingChannel(chBits);
+            FmodChannelTap::attachFresh(system, channel);
+            // Attach source occlusion/Doppler DSP immediately while the new 3D channel
+            // is still paused so sample zero flows through it and short one-shot sounds
+            // never finish before the next game tick.
+            FmodSourceOcclusion::attachIfArmed(system, channel);
         }
 
         if (ui2D || uiName) {
+            // Defensive guard: if FMOD ever reuses a channel handle from an earlier
+            // finished 3D sound for a 2D UI/menu sound, ensure zero 3D taps remain.
+            FmodChannelTap::detachChannel(channel);
+            FmodSourceOcclusion::detach(channel);
             g_uiSoundCalls.fetch_add(1, std::memory_order_relaxed);
             g_lastUiSoundNs.store(monotonicNs(), std::memory_order_relaxed);
         } else if (explicit3D) {
             g_world3DCandidates.fetch_add(1, std::memory_order_relaxed);
+            g_lastWorld3DSoundNs.store(monotonicNs(), std::memory_order_relaxed);
         } else {
             g_unknownModeCalls.fetch_add(1, std::memory_order_relaxed);
         }
@@ -153,8 +244,8 @@ Result playSoundDetour(void* system, void* sound, void* group, bool paused,
 
 Result set3DAttributesDetour(void* control, const FmodVector* position,
                              const FmodVector* velocity) noexcept {
-    const auto original = reinterpret_cast<Set3DAttributesFn>(
-        __atomic_load_n(&g_sourceOriginalRaw, __ATOMIC_ACQUIRE));
+    const auto original =
+        reinterpret_cast<Set3DAttributesFn>(waitOriginalPtr(&g_sourceOriginalRaw));
     if (!original) return 0;
     const Result result = original(control, position, velocity);
     if (!g_installed.load(std::memory_order_acquire)) return result;
@@ -162,7 +253,23 @@ Result set3DAttributesDetour(void* control, const FmodVector* position,
         g_sourceX.store(position->x, std::memory_order_relaxed);
         g_sourceY.store(position->y, std::memory_order_relaxed);
         g_sourceZ.store(position->z, std::memory_order_relaxed);
-        g_sourceUpdates.fetch_add(1, std::memory_order_relaxed);
+        const std::uint64_t seq = g_sourceUpdates.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (control != nullptr && std::isfinite(position->x) &&
+            std::isfinite(position->y) && std::isfinite(position->z)) {
+            float vx = 0.0f, vy = 0.0f, vz = 0.0f;
+            bool hasVel = false;
+            if (velocity != nullptr && std::isfinite(velocity->x) &&
+                std::isfinite(velocity->y) && std::isfinite(velocity->z)) {
+                vx = velocity->x;
+                vy = velocity->y;
+                vz = velocity->z;
+                hasVel = true;
+            }
+            const double nowSec = static_cast<double>(monotonicNs()) * 1.0e-9;
+            recordChannelKinematics(reinterpret_cast<std::uintptr_t>(control),
+                                    position->x, position->y, position->z,
+                                    vx, vy, vz, hasVel, nowSec, seq);
+        }
     }
     return result;
 }
@@ -170,18 +277,32 @@ Result set3DAttributesDetour(void* control, const FmodVector* position,
 Result set3DListenerDetour(void* system, int listener,
                            const FmodVector* position, const FmodVector* velocity,
                            const FmodVector* forward, const FmodVector* up) noexcept {
-    const auto original = reinterpret_cast<Set3DListenerFn>(
-        __atomic_load_n(&g_listenerOriginalRaw, __ATOMIC_ACQUIRE));
+    const auto original =
+        reinterpret_cast<Set3DListenerFn>(waitOriginalPtr(&g_listenerOriginalRaw));
     if (!original) return 0;
     if (system != nullptr) {
         g_latestSystem.store(system, std::memory_order_release);
     }
     const Result result = original(system, listener, position, velocity, forward, up);
     if (!g_installed.load(std::memory_order_acquire)) return result;
-    if (result == 0 && position && listener == 0) {
+    if (result == 0 && position && listener == 0 &&
+        std::isfinite(position->x) && std::isfinite(position->y) &&
+        std::isfinite(position->z) &&
+        std::abs(position->x) < 3.0e7f && std::abs(position->y) < 3.0e7f &&
+        std::abs(position->z) < 3.0e7f) {
         g_listenerX.store(position->x, std::memory_order_relaxed);
         g_listenerY.store(position->y, std::memory_order_relaxed);
         g_listenerZ.store(position->z, std::memory_order_relaxed);
+        if (velocity != nullptr && std::isfinite(velocity->x) &&
+            std::isfinite(velocity->y) && std::isfinite(velocity->z)) {
+            g_listenerVx.store(velocity->x, std::memory_order_relaxed);
+            g_listenerVy.store(velocity->y, std::memory_order_relaxed);
+            g_listenerVz.store(velocity->z, std::memory_order_relaxed);
+        } else {
+            g_listenerVx.store(0.0f, std::memory_order_relaxed);
+            g_listenerVy.store(0.0f, std::memory_order_relaxed);
+            g_listenerVz.store(0.0f, std::memory_order_relaxed);
+        }
         g_listenerUpdates.fetch_add(1, std::memory_order_relaxed);
     }
     return result;
@@ -198,9 +319,20 @@ bool FmodSourceTap::install() noexcept {
     std::lock_guard<std::mutex> lock(g_installMutex);
     if (g_installed.load(std::memory_order_acquire)) return true;
 
-    void* library = dlopen("libfmod.so", RTLD_NOW | RTLD_NOLOAD);
-    if (!library) return false;
-    auto resolve = [library](const char* name) -> void* { return dlsym(library, name); };
+    // Newer Support (1.26.60+): resolve through `FmodLookup`, which falls back to a
+    // full-path `dlopen` and finally to a direct read-only ELF `PT_DYNAMIC` lookup so a
+    // linker-namespace change (e.g. `nativeLoadMinecraftRuntime` in 1.26.70+) cannot
+    // hide the already-mapped `libfmod.so` from `RTLD_NOLOAD`.
+    if (!spzr::audio::fmod_lookup::isModuleLoaded("libfmod.so")) {
+        recordFailure("libfmod.so not mapped yet (will retry)");
+        return false;
+    }
+    // Take (not create) a linker reference: `retainModule` only ever opens the module
+    // that is already mapped, so this cannot introduce a load-order dependency.
+    g_library = spzr::audio::fmod_lookup::retainModule("libfmod.so");
+    auto resolve = [](const char* name) -> void* {
+        return spzr::audio::fmod_lookup::resolveModuleSymbol(name, "libfmod.so");
+    };
     void* play = resolve(kPlaySoundName);
     void* source3D = resolve(kSetSource3DName);
     void* listener3D = resolve(kSetListener3DName);
@@ -211,11 +343,10 @@ bool FmodSourceTap::install() noexcept {
         // not be resolved" impossible to act on. Name the missing symbols: a bare
         // version bump usually renames one or two of them, and knowing which is the
         // difference between a one-line fix and another round of guessing.
-        SPRZ_LOGW("FMOD tap: missing exported wrapper(s) playSound={} set3DAttributes={} "
+        SPZR_LOGW("FMOD tap: missing exported wrapper(s) playSound={} set3DAttributes={} "
                   "set3DListenerAttributes={} (libfmod.so is mapped, so this is a symbol "
                   "name/version mismatch, not a load-order problem)",
                   play != nullptr, source3D != nullptr, listener3D != nullptr);
-        dlclose(library);
         return false;
     }
 
@@ -237,33 +368,29 @@ bool FmodSourceTap::install() noexcept {
 
     if (!installOne(play, reinterpret_cast<void*>(&playSoundDetour), &g_playOriginalRaw)) {
         recordFailure("playSound detour refused");
-        SPRZ_LOGW("FMOD tap: detour install failed on playSound at {} (see prologue words)",
+        SPZR_LOGW("FMOD tap: detour install failed on playSound at {} (see prologue words)",
                   play);
-        dlclose(library);
         return false;
     }
     if (!installOne(source3D, reinterpret_cast<void*>(&set3DAttributesDetour), &g_sourceOriginalRaw)) {
         recordFailure("set3DAttributes detour refused");
-        SPRZ_LOGW("FMOD tap: detour install failed on set3DAttributes at {} (see prologue words)",
+        SPZR_LOGW("FMOD tap: detour install failed on set3DAttributes at {} (see prologue words)",
                   source3D);
         sprbedrock::memory::unhook(play, reinterpret_cast<void*>(&playSoundDetour));
         __atomic_store_n(&g_playOriginalRaw, nullptr, __ATOMIC_RELEASE);
-        dlclose(library);
         return false;
     }
     if (!installOne(listener3D, reinterpret_cast<void*>(&set3DListenerDetour), &g_listenerOriginalRaw)) {
         recordFailure("set3DListenerAttributes detour refused");
-        SPRZ_LOGW("FMOD tap: detour install failed on set3DListenerAttributes at {} "
+        SPZR_LOGW("FMOD tap: detour install failed on set3DListenerAttributes at {} "
                   "(see prologue words)", listener3D);
         sprbedrock::memory::unhook(source3D, reinterpret_cast<void*>(&set3DAttributesDetour));
         sprbedrock::memory::unhook(play, reinterpret_cast<void*>(&playSoundDetour));
         __atomic_store_n(&g_sourceOriginalRaw, nullptr, __ATOMIC_RELEASE);
         __atomic_store_n(&g_playOriginalRaw, nullptr, __ATOMIC_RELEASE);
-        dlclose(library);
         return false;
     }
 
-    g_library = library;
     g_playTarget = play;
     g_sourceTarget = source3D;
     g_listenerTarget = listener3D;
@@ -283,16 +410,68 @@ void FmodSourceTap::uninstall() noexcept {
     __atomic_store_n(&g_sourceOriginalRaw, nullptr, __ATOMIC_RELEASE);
     __atomic_store_n(&g_playOriginalRaw, nullptr, __ATOMIC_RELEASE);
     g_lastChannel.store(0, std::memory_order_relaxed);
+    g_lastDrainedChannelSeq.store(
+        g_pendingChannelSeq.load(std::memory_order_relaxed), std::memory_order_relaxed);
     g_getChannelMode.store(nullptr, std::memory_order_release);
     g_getSoundName.store(nullptr, std::memory_order_release);
     g_modeQueryAvailable.store(false, std::memory_order_relaxed);
     g_soundNameQueryAvailable.store(false, std::memory_order_relaxed);
-    if (g_library) dlclose(g_library);
-    g_library = nullptr;
+    if (g_library != nullptr) {
+        dlclose(g_library);
+        g_library = nullptr;
+    }
 }
 
 void* FmodSourceTap::latestChannel() noexcept {
     return reinterpret_cast<void*>(g_lastChannel.load(std::memory_order_relaxed));
+}
+
+void* FmodSourceTap::consumePendingChannel() noexcept {
+    const std::uint64_t latest = g_pendingChannelSeq.load(std::memory_order_acquire);
+    std::uint64_t last = g_lastDrainedChannelSeq.load(std::memory_order_relaxed);
+    if (latest <= last) return nullptr;
+    const std::uint64_t first = (latest - last > kPendingChannelRing)
+        ? (latest - kPendingChannelRing + 1u)
+        : (last + 1u);
+    for (std::uint64_t seq = first; seq <= latest; ++seq) {
+        const PendingChannelEntry& e = g_pendingChannels[seq % kPendingChannelRing];
+        const std::uint64_t expected = seq * 2u;
+        const std::uint64_t s1 = e.stamp.load(std::memory_order_acquire);
+        if (s1 != expected) continue;
+        const std::uintptr_t ch = e.channel.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const std::uint64_t s2 = e.stamp.load(std::memory_order_relaxed);
+        if (s2 == expected && ch != 0) {
+            g_lastDrainedChannelSeq.store(seq, std::memory_order_release);
+            return reinterpret_cast<void*>(ch);
+        }
+    }
+    g_lastDrainedChannelSeq.store(latest, std::memory_order_release);
+    return nullptr;
+}
+
+void FmodSourceTap::drainPendingChannels(
+    void (*visitor)(void* channel) noexcept) noexcept {
+    if (visitor == nullptr) return;
+    const std::uint64_t latest = g_pendingChannelSeq.load(std::memory_order_acquire);
+    const std::uint64_t last = g_lastDrainedChannelSeq.load(std::memory_order_relaxed);
+    if (latest <= last) return;
+    const std::uint64_t first = (latest - last > kPendingChannelRing)
+        ? (latest - kPendingChannelRing + 1u)
+        : (last + 1u);
+    for (std::uint64_t seq = first; seq <= latest; ++seq) {
+        const PendingChannelEntry& e = g_pendingChannels[seq % kPendingChannelRing];
+        const std::uint64_t expected = seq * 2u;
+        const std::uint64_t s1 = e.stamp.load(std::memory_order_acquire);
+        if (s1 != expected) continue;
+        const std::uintptr_t ch = e.channel.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const std::uint64_t s2 = e.stamp.load(std::memory_order_relaxed);
+        if (s2 == expected && ch != 0) {
+            visitor(reinterpret_cast<void*>(ch));
+        }
+    }
+    g_lastDrainedChannelSeq.store(latest, std::memory_order_release);
 }
 
 void* FmodSourceTap::latestSystem() noexcept {
@@ -313,15 +492,164 @@ std::uint64_t FmodSourceTap::lastUiSoundNs() noexcept {
     return g_lastUiSoundNs.load(std::memory_order_relaxed);
 }
 
-#if defined(SPRZ_HOST_TEST)
+std::uint64_t FmodSourceTap::lastWorld3DSoundNs() noexcept {
+    return g_lastWorld3DSoundNs.load(std::memory_order_relaxed);
+}
+
+void FmodSourceTap::clearWorldActivity() noexcept {
+    g_lastWorld3DSoundNs.store(0, std::memory_order_relaxed);
+    g_lastChannel.store(0, std::memory_order_relaxed);
+    g_lastDrainedChannelSeq.store(
+        g_pendingChannelSeq.load(std::memory_order_acquire), std::memory_order_release);
+    g_lastDrainedSeq.store(
+        g_sourceUpdates.load(std::memory_order_acquire), std::memory_order_release);
+}
+
+#if defined(SPZR_HOST_TEST)
 void FmodSourceTap::noteUiSoundForTest() noexcept {
     g_uiSoundCalls.fetch_add(1, std::memory_order_relaxed);
     g_lastUiSoundNs.store(monotonicNs(), std::memory_order_relaxed);
+}
+
+void FmodSourceTap::noteWorld3DSoundForTest() noexcept {
+    g_world3DCandidates.fetch_add(1, std::memory_order_relaxed);
+    g_lastWorld3DSoundNs.store(monotonicNs(), std::memory_order_relaxed);
+}
+
+void FmodSourceTap::resetUiGateForTest() noexcept {
+    g_lastUiSoundNs.store(0, std::memory_order_relaxed);
+    g_lastWorld3DSoundNs.store(0, std::memory_order_relaxed);
+    FmodChannelTap::resetActiveAudioForTest();
+}
+
+void FmodSourceTap::recordWorld3DChannelForTest(void* channel) noexcept {
+    const auto bits = reinterpret_cast<std::uintptr_t>(channel);
+    if (bits == 0) return;
+    g_lastChannel.store(bits, std::memory_order_relaxed);
+    recordPendingChannel(bits);
+    g_world3DCandidates.fetch_add(1, std::memory_order_relaxed);
+    g_lastWorld3DSoundNs.store(monotonicNs(), std::memory_order_relaxed);
+}
+
+void FmodSourceTap::recordChannel3DForTest(void* channel, float x, float y, float z,
+                                           float vx, float vy, float vz, bool hasVel,
+                                           double timeSec) noexcept {
+    const auto bits = reinterpret_cast<std::uintptr_t>(channel);
+    if (bits == 0) return;
+    g_sourceX.store(x, std::memory_order_relaxed);
+    g_sourceY.store(y, std::memory_order_relaxed);
+    g_sourceZ.store(z, std::memory_order_relaxed);
+    const std::uint64_t seq = g_sourceUpdates.fetch_add(1, std::memory_order_relaxed) + 1u;
+    recordChannelKinematics(bits, x, y, z, vx, vy, vz, hasVel, timeSec, seq);
+}
+
+void FmodSourceTap::resetChannelRingsForTest() noexcept {
+    g_lastDrainedChannelSeq.store(
+        g_pendingChannelSeq.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    g_lastDrainedSeq.store(
+        g_sourceUpdates.load(std::memory_order_relaxed), std::memory_order_relaxed);
 }
 #endif
 
 bool FmodSourceTap::installed() noexcept {
     return g_installed.load(std::memory_order_acquire);
+}
+
+bool FmodSourceTap::findChannelKinematics(void* channel,
+                                          FmodChannelKinematics& out) noexcept {
+    if (channel == nullptr) return false;
+    const auto target = reinterpret_cast<std::uintptr_t>(channel);
+    std::uint64_t bestStamp = 0;
+    bool found = false;
+    for (const ChannelPosEntry& e : g_channelPos) {
+        const std::uint64_t s1 = e.stamp.load(std::memory_order_acquire);
+        if (s1 == 0 || (s1 & 1u) != 0u || s1 <= bestStamp) continue;
+        const std::uintptr_t ch = e.channel.load(std::memory_order_relaxed);
+        FmodChannelKinematics cand{};
+        cand.x = e.x.load(std::memory_order_relaxed);
+        cand.y = e.y.load(std::memory_order_relaxed);
+        cand.z = e.z.load(std::memory_order_relaxed);
+        cand.vx = e.vx.load(std::memory_order_relaxed);
+        cand.vy = e.vy.load(std::memory_order_relaxed);
+        cand.vz = e.vz.load(std::memory_order_relaxed);
+        cand.hasVelocity = e.hasVel.load(std::memory_order_relaxed);
+        cand.timeSeconds = e.timeSec.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const std::uint64_t s2 = e.stamp.load(std::memory_order_relaxed);
+        if (s1 == s2 && ch == target) {
+            bestStamp = s1;
+            out = cand;
+            found = true;
+        }
+    }
+    return found;
+}
+
+bool FmodSourceTap::findChannelPosition(void* channel, float& x, float& y, float& z) noexcept {
+    FmodChannelKinematics kin{};
+    if (!findChannelKinematics(channel, kin)) return false;
+    x = kin.x;
+    y = kin.y;
+    z = kin.z;
+    return true;
+}
+
+void FmodSourceTap::drainChannelKinematics(
+    void (*visitor)(void* channel, const FmodChannelKinematics& kin) noexcept) noexcept {
+    if (visitor == nullptr) return;
+    const std::uint64_t latest = g_sourceUpdates.load(std::memory_order_acquire);
+    const std::uint64_t last = g_lastDrainedSeq.load(std::memory_order_relaxed);
+    if (latest <= last) return;
+    const std::uint64_t first =
+        (latest - last > kChannelPosRing) ? (latest - kChannelPosRing + 1u) : (last + 1u);
+    for (std::uint64_t seq = first; seq <= latest; ++seq) {
+        const ChannelPosEntry& e = g_channelPos[seq % kChannelPosRing];
+        const std::uint64_t expected = seq * 2u;
+        const std::uint64_t s1 = e.stamp.load(std::memory_order_acquire);
+        if (s1 != expected) continue;
+        const std::uintptr_t ch = e.channel.load(std::memory_order_relaxed);
+        FmodChannelKinematics kin{};
+        kin.x = e.x.load(std::memory_order_relaxed);
+        kin.y = e.y.load(std::memory_order_relaxed);
+        kin.z = e.z.load(std::memory_order_relaxed);
+        kin.vx = e.vx.load(std::memory_order_relaxed);
+        kin.vy = e.vy.load(std::memory_order_relaxed);
+        kin.vz = e.vz.load(std::memory_order_relaxed);
+        kin.hasVelocity = e.hasVel.load(std::memory_order_relaxed);
+        kin.timeSeconds = e.timeSec.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const std::uint64_t s2 = e.stamp.load(std::memory_order_relaxed);
+        if (s2 == expected && ch != 0) {
+            visitor(reinterpret_cast<void*>(ch), kin);
+        }
+    }
+    g_lastDrainedSeq.store(latest, std::memory_order_release);
+}
+
+void FmodSourceTap::drainChannelPositions(
+    void (*visitor)(void* channel, float x, float y, float z) noexcept) noexcept {
+    if (visitor == nullptr) return;
+    const std::uint64_t latest = g_sourceUpdates.load(std::memory_order_acquire);
+    const std::uint64_t last = g_lastDrainedSeq.load(std::memory_order_relaxed);
+    if (latest <= last) return;
+    const std::uint64_t first =
+        (latest - last > kChannelPosRing) ? (latest - kChannelPosRing + 1u) : (last + 1u);
+    for (std::uint64_t seq = first; seq <= latest; ++seq) {
+        const ChannelPosEntry& e = g_channelPos[seq % kChannelPosRing];
+        const std::uint64_t expected = seq * 2u;
+        const std::uint64_t s1 = e.stamp.load(std::memory_order_acquire);
+        if (s1 != expected) continue;
+        const std::uintptr_t ch = e.channel.load(std::memory_order_relaxed);
+        const float px = e.x.load(std::memory_order_relaxed);
+        const float py = e.y.load(std::memory_order_relaxed);
+        const float pz = e.z.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const std::uint64_t s2 = e.stamp.load(std::memory_order_relaxed);
+        if (s2 == expected && ch != 0) {
+            visitor(reinterpret_cast<void*>(ch), px, py, pz);
+        }
+    }
+    g_lastDrainedSeq.store(latest, std::memory_order_release);
 }
 
 FmodSourceTapSnapshot FmodSourceTap::snapshot() noexcept {
@@ -336,6 +664,9 @@ FmodSourceTapSnapshot FmodSourceTap::snapshot() noexcept {
     snapshot.listenerX = g_listenerX.load(std::memory_order_relaxed);
     snapshot.listenerY = g_listenerY.load(std::memory_order_relaxed);
     snapshot.listenerZ = g_listenerZ.load(std::memory_order_relaxed);
+    snapshot.listenerVx = g_listenerVx.load(std::memory_order_relaxed);
+    snapshot.listenerVy = g_listenerVy.load(std::memory_order_relaxed);
+    snapshot.listenerVz = g_listenerVz.load(std::memory_order_relaxed);
     snapshot.uiSoundCalls = g_uiSoundCalls.load(std::memory_order_relaxed);
     snapshot.explicit3DWorldCandidates = g_world3DCandidates.load(std::memory_order_relaxed);
     snapshot.unknownModeCalls = g_unknownModeCalls.load(std::memory_order_relaxed);

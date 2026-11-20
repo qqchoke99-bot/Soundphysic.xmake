@@ -6,14 +6,14 @@
 #include <cstdint>
 #include <string>
 
-namespace sprz::diag {
+namespace spzr::diag {
 
 // Automatic diagnostic log, written next to the mod so it can be read on the device
-// without a cable: <modRoot>/sprz-log.txt, with the previous run kept as
-// sprz-log.prev.txt.
+// without a cable: <modRoot>/spzr-log.txt, with the previous run kept as
+// spzr-log.prev.txt.
 //
 // Design rules, all learned the hard way:
-//  * Every SPRZ_LOG* line is teed here, so nothing depends on a logcat filter or a
+//  * Every SPZR_LOG* line is teed here, so nothing depends on a logcat filter or a
 //    cable. Lines are formatted with fmt semantics ({}), the same as the preloader
 //    logger.
 //  * Nothing in this file may fail the mod. Any file problem disables only the file
@@ -33,7 +33,7 @@ void shutdown();
 // actually running in. Called once from the mod's load().
 void openSession(const char* version, const char* targetMinecraft);
 
-// The tee target behind SPRZ_LOG*.
+// The tee target behind SPZR_LOG*.
 void logPrint(const char* level, const char* message);
 
 // Drains the buffer to disk when the flush interval has elapsed. Cheap and safe to
@@ -44,4 +44,4 @@ void flushIfDue() noexcept;
 // buffer counters. Safe from any thread (reads atomics only).
 void dumpState(const char* reason);
 
-} // namespace sprz::diag
+} // namespace spzr::diag

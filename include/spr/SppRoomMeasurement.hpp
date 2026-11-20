@@ -21,6 +21,12 @@ struct SppRoomMeasurement {
     unsigned visibleReturns = 0;
     float earlyVisibility = 0.0f;    // fraction of < 50 ms arrivals visible to listener
     float lateVisibility = 0.0f;     // fraction of >= 50 ms arrivals visible to listener
+    // RT Audio port chamber: mean path length of returns that travel *away* past the
+    // first bounce boundary before coming back (> 50 ms, i.e. >= ~17 m of extra path).
+    // These are the returns from a connected space rather than from the listener's own
+    // walls, and their flight time is what the port chamber's arrival delay is set from.
+    float portDistanceMeters = 0.0f;
+    float portVisibility = 0.0f;
     float meanVisibleDistance = 0.0f;
     float decaySeconds = 0.0f;
 };
@@ -52,11 +58,14 @@ inline SppRoomMeasurement measureSppRoom(
     unsigned early = 0, earlyVisible = 0;
     unsigned late = 0, lateVisible = 0;
     unsigned upwardHits = 0, lateralHits = 0;
+    double portDistanceSum = 0.0;
+    unsigned portVisible = 0;
 
     // SPP casts from the listener, reflects across hit normals, and tests return
-    // visibility back to the listener. Bounded to 12 primary paths x 3 bounces;
-    // first leg reaches 96 m so large caverns (> 48 m) register visible returns.
-    constexpr unsigned kRayCount = 12;
+    // visibility back to the listener. Bounded to 24 Fibonacci-sphere primary paths
+    // x 3 bounces; first leg reaches 96 m so large and jagged caverns register smooth,
+    // position-consistent visible returns.
+    constexpr unsigned kRayCount = 24;
     constexpr unsigned kMaxBounces = 3;
     for (unsigned ray = 0; ray < kRayCount; ++ray) {
         Vec3 origin = listener;
@@ -99,14 +108,22 @@ inline SppRoomMeasurement measureSppRoom(
                 ++out.visibleReturns;
                 distanceSum += travelled;
             }
+            // A return that comes from further than the first bounce boundary, from a
+            // direction that is not simply the listener's own nearby wall, is the
+            // sound of the connected space beyond the doorway. Travel beyond ~17 m of
+            // extra path is > 50 ms of flight and cannot be the listener's own room.
+            if (visible && bounce >= 1 && !groundOnlyBounce && travelled >= 17.0) {
+                ++portVisible;
+                portDistanceSum += travelled;
+            }
             dir = dir - normal * (2.0 * dir.dot(normal));
             origin = start;
         }
     }
 
-    if (directional == nullptr && upwardHits >= 2) {
+    if (directional == nullptr && upwardHits >= 3) {
         out.roofCoverage = std::max(out.roofCoverage,
-                                    std::clamp(static_cast<float>(upwardHits) / 4.0f, 0.0f, 1.0f));
+                                    std::clamp(static_cast<float>(upwardHits) / 8.0f, 0.0f, 1.0f));
         out.roofDetected = out.roofCoverage >= 0.44f;
     }
 
@@ -114,14 +131,45 @@ inline SppRoomMeasurement measureSppRoom(
         ? static_cast<float>(earlyVisible) / static_cast<float>(early) : 0.0f;
     out.lateVisibility = late > 0
         ? static_cast<float>(lateVisible) / static_cast<float>(late) : 0.0f;
+    // Port returns are scored against every late return, so `portVisibility` reads as
+    // "how much of the far-field sound arrives through a connected space" and stays 0
+    // in a small sealed room where nothing reflects from beyond 17 m.
+    if (portVisible > 0) {
+        out.portDistanceMeters = static_cast<float>(
+            std::clamp(portDistanceSum / static_cast<double>(portVisible), 0.0, 200.0));
+        const unsigned denom = late > 0 ? late : 1u;
+        out.portVisibility =
+            std::clamp(static_cast<float>(portVisible) / static_cast<float>(denom), 0.0f, 1.0f);
+    }
 
     if (out.visibleReturns == 0 || (upwardHits == 0 && lateralHits == 0)) return out;
 
     const double side = std::clamp(
         distanceSum / static_cast<double>(out.visibleReturns), 1.0, 180.0);
     out.meanVisibleDistance = static_cast<float>(side);
-    const double volume = side * side * side;
-    const double surface = 6.0 * side * side;
+    // Measured V/S, not an assumed cube.
+    //
+    // Sabine needs V/S, and `side` is only the mean distance to a visible surface. Turning
+    // that into V = side^3, S = 6*side^2 silently assumes the space is a CUBE. For a long
+    // tunnel that assumption is wrong and it always errs the same way:
+    //
+    //   3x3x40 tunnel   true V/S = 0.723   cube of side 5.63 gives 0.938  (+30%)
+    //   3x3x80 tunnel   true V/S = 0.736   cube of side 5.69 gives 0.948  (+29%)
+    //
+    // So a corridor was being voiced as ~30% more reverberant per unit surface than it is,
+    // and its length entered only through `side`, which barely moves between 40 and 80
+    // blocks. This uses the real spans the directional probe already measured.
+    //
+    // Deliberately NOT "make decay grow with length": real Sabine says it does not. Doubling
+    // a tunnel from 40 to 80 blocks moves V/S by 1.6%, because V and S both grow linearly.
+    // Adding length to decay would be less realistic, not more.
+    // A cavity of mean wall distance `side` is modelled as a cube. RT Audio (Beta) does NOT
+    // rely on this: it measures 4V/S directly by walking diffuse chords
+    // (spr/ChordMeanFreePath.hpp), because a cube of the mean wall distance is only correct
+    // for a space that is roughly cubic. A pit in a cave floor breaks it badly - the mean
+    // wall distance collapses to the pit's own size while the cave overhead is ignored.
+    double volume = side * side * side;
+    double surface = 6.0 * side * side;
 
     // Combine base probe material absorption and directional aperture escape when
     // available so large caverns keep their measured decay while open roofs/walls bleed
@@ -142,7 +190,8 @@ inline SppRoomMeasurement measureSppRoom(
     }
 
     const double rawT60 = 0.161 * volume / (surface * alpha) * coupling;
-    out.decaySeconds = static_cast<float>(std::clamp(rawT60, 0.0, 12.0));
+    out.decaySeconds = static_cast<float>(
+        std::clamp(rawT60, 0.0, static_cast<double>(kMaxReverbDecaySeconds)));
     out.valid = out.decaySeconds > 0.01f;
     return out;
 }

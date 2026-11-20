@@ -36,8 +36,8 @@ private:
 
     std::atomic<void*> region_{nullptr};
     std::atomic<SolidFn> solidFunction_{nullptr};
-    std::thread::id gameThread_{}; // written/read only at game-frame boundary
-    float defaultReflectivity_ = 0.5f;
+    std::atomic<std::thread::id> gameThread_{};
+    std::atomic<float> defaultReflectivity_{0.5f};
 };
 
 } // namespace sprbedrock::bedrock

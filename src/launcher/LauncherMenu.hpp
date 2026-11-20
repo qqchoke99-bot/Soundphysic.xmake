@@ -8,12 +8,19 @@
 
 #include <string_view>
 
-namespace sprz::launcher {
+namespace spzr::launcher {
 
-// Registers the five SPRZ cards with the launcher's mod menu.
+// Registers the SPZR cards with the launcher's mod menu.
 // Returns false if the launcher's registerModule could not be resolved; the
 // caller treats that as a soft failure (audio toggles stay at their defaults).
 bool registerLauncherMenu() noexcept;
+
+#if defined(SPZR_NEWER_SUPPORT)
+// Binds the runtime mod id reported by LeviLauncher's ModContext (falling back
+// to spzr::version::Name = "SPZR Newer Support") before card registration so
+// ModuleInfo::modId always matches the active manifest identity.
+void setRuntimeModId(std::string_view modId) noexcept;
+#endif
 
 // The exact mangled symbols looked up with dlsym, exposed so a host test can pin them
 // against the compiler's mangling. A wrong string cannot fail at compile time; it only
@@ -27,4 +34,4 @@ void unregisterLauncherMenu() noexcept;
 // `fallback` when the launcher cannot be queried.
 bool configValue(std::string_view moduleId, std::string_view key, bool fallback) noexcept;
 
-} // namespace sprz::launcher
+} // namespace spzr::launcher

@@ -1,4 +1,5 @@
 #include "OpenAlSoftEfx.hpp"
+#include "spr/EnvironmentProbe.hpp"
 
 #include <AL/alext.h>
 #include <AL/efx.h>
@@ -10,6 +11,24 @@ namespace {
 using LoopbackOpenFn = ALCdevice* (*)(const ALCchar*);
 using RenderFormatFn = ALCboolean (*)(ALCdevice*, ALCsizei, ALCenum, ALCenum);
 using RenderSamplesFn = void (*)(ALCdevice*, ALCvoid*, ALCsizei);
+
+constexpr std::array<float, OpenAlSoftEfx::kReverbBands> kLoopbackSlotGain{
+    0.47f, 0.57f, 0.70f, 0.72f};
+constexpr std::array<float, OpenAlSoftEfx::kReverbBands> kLoopbackEarlyGain{
+    1.18f, 0.52f, 0.20f, 0.08f};
+constexpr std::array<float, OpenAlSoftEfx::kReverbBands> kLoopbackLateGain{
+    1.78f, 2.26f, 2.96f, 3.20f};
+constexpr std::array<float, OpenAlSoftEfx::kReverbBands> kLoopbackDecayHfRatio{
+    0.66f, 0.76f, 0.82f, 0.80f};
+constexpr std::array<float, OpenAlSoftEfx::kReverbBands> kLoopbackDecayLfRatio{
+    1.00f, 1.01f, 1.04f, 1.06f};
+constexpr float kLoopbackEchoSlotGain = 0.85f;
+
+float smoothstep01(float edge0, float edge1, float x) noexcept {
+    if (!(edge1 > edge0) || !std::isfinite(x)) return x >= edge1 ? 1.0f : 0.0f;
+    const float t = std::clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
 }
 
 OpenAlSoftEfx::~OpenAlSoftEfx() { shutdown(); }
@@ -163,6 +182,19 @@ bool OpenAlSoftEfx::configureReverbBands(const spr::SoundPhysicsConfig& config) 
         alEffectf(reverbs_[i], AL_EAXREVERB_LATE_REVERB_GAIN, p.lateReverbGain);
         alEffectf(reverbs_[i], AL_EAXREVERB_LATE_REVERB_DELAY, p.lateReverbDelay);
         alEffectf(reverbs_[i], AL_EAXREVERB_AIR_ABSORPTION_GAINHF, p.airAbsorptionGainHF);
+        // DECAY_HFLIMIT pinned ON deliberately, rather than inheriting the default.
+        //
+        // This flag clamps the HF decay ratio to 1/(343 * CalcDecayLength(aa, T)), which
+        // works out to roughly 199.7/T - so it binds on any band longer than ~1.7 s and
+        // is inert on short ones. A static reading of that says "our 0.317 ratio at 12 s
+        // is capped to 0.207, so the lever is being suppressed". That reading is wrong,
+        // and it was measured: with the limit ON the 12 s tail separates HF from LF by
+        // -7.3 dB/s; switching it OFF gives -5.7 dB/s, and raising AIR_ABSORPTION_GAINHF
+        // to 0.998 or 1.000 (which raises the cap) also gives -5.7 dB/s. Clamping the
+        // ratio steepens the internal HF shelf itself, so a smaller ratio is applied but
+        // more separation comes out. Leaving it on is both physically consistent and
+        // measurably darker; the regression test asserts exactly this ordering.
+        alEffecti(reverbs_[i], AL_EAXREVERB_DECAY_HFLIMIT, AL_TRUE);
         alEffectf(reverbs_[i], AL_EAXREVERB_ROOM_ROLLOFF_FACTOR, p.roomRolloffFactor);
         // OpenAL EFX copies effect properties into the slot on attach; commit each
         // configured SPR reverb band so the slot does not stay on generic defaults.
@@ -170,9 +202,216 @@ bool OpenAlSoftEfx::configureReverbBands(const spr::SoundPhysicsConfig& config) 
             alAuxiliaryEffectSloti(slots_[i], AL_EFFECTSLOT_EFFECT,
                                    static_cast<ALint>(reverbs_[i]));
     }
+    loopbackVoiced_ = false;
     roomDecay_ = 0.0f;
     roomDensity_ = 0.0f;
     roomGainHF_ = -1.0f;
+    return alGetError() == AL_NO_ERROR;
+}
+
+bool OpenAlSoftEfx::configureLoopbackVoicing(const spr::SoundPhysicsConfig& config) noexcept {
+    if (!configureReverbBands(config)) return false;
+    while (alGetError() != AL_NO_ERROR) {}
+    const auto c = spr::validated(config);
+    const float scale = std::clamp(c.reverbGain, 0.1f, 1.35f);
+    const float brightness = std::clamp(c.reverbBrightness, 0.2f, 1.6f);
+    // Calibrate the 4 parallel EAX reverb bands so late reverberation tails ring out
+    // with rich, warm, clearly audible body all the way across multi-second and 30 s
+    // decays, while early reflections stay compact and controlled (preventing close
+    // transient bloat) and discrete Echo sits clearly noticeable right beneath diffuse
+    // cavern reverb.
+    for (std::size_t i = 0; i < kReverbBands; ++i) {
+        if (reverbs_[i] == 0) continue;
+        alEffectf(reverbs_[i], AL_EAXREVERB_GAIN,
+                  std::clamp(kLoopbackSlotGain[i] * scale, 0.0f, 1.0f));
+        alEffectf(reverbs_[i], AL_EAXREVERB_REFLECTIONS_GAIN, kLoopbackEarlyGain[i]);
+        alEffectf(reverbs_[i], AL_EAXREVERB_LATE_REVERB_GAIN, kLoopbackLateGain[i]);
+        alEffectf(reverbs_[i], AL_EAXREVERB_DECAY_HFRATIO,
+                  std::clamp(kLoopbackDecayHfRatio[i] * brightness,
+                             AL_EAXREVERB_MIN_DECAY_HFRATIO,
+                             AL_EAXREVERB_MAX_DECAY_HFRATIO));
+        alEffectf(reverbs_[i], AL_EAXREVERB_DECAY_LFRATIO,
+                  std::clamp(kLoopbackDecayLfRatio[i],
+                             AL_EAXREVERB_MIN_DECAY_LFRATIO,
+                             AL_EAXREVERB_MAX_DECAY_LFRATIO));
+        alEffectf(reverbs_[i], AL_EAXREVERB_DIFFUSION, 1.0f);
+        if (slots_[i] != 0) {
+            alAuxiliaryEffectSloti(slots_[i], AL_EFFECTSLOT_EFFECT,
+                                   static_cast<ALint>(reverbs_[i]));
+            alAuxiliaryEffectSlotf(slots_[i], AL_EFFECTSLOT_GAIN, 1.0f);
+        }
+    }
+    loopbackVoiced_ = true;
+    if (echoSlot_ != 0) {
+        // Slightly elevated Echo slot gain (0.90f vs 0.72f) makes discrete canyon,
+        // cliff, gallery, and distant cave-wall echoes immediately easy to notice while
+        // keeping diffuse cave reverb comfortably ahead and preserving zero clipping.
+        alAuxiliaryEffectSlotf(echoSlot_, AL_EFFECTSLOT_GAIN, kLoopbackEchoSlotGain);
+    }
+    // Record what OpenAL actually holds for the early cluster, so RT Audio can restore
+    // it exactly rather than assuming the value it wrote survived intact.
+    if (reverbs_[0] != 0) {
+        float g = -1.0f, d = -1.0f;
+        alGetEffectf(reverbs_[0], AL_EAXREVERB_REFLECTIONS_GAIN, &g);
+        alGetEffectf(reverbs_[0], AL_EAXREVERB_REFLECTIONS_DELAY, &d);
+        if (std::isfinite(g) && std::isfinite(d)) {
+            reflectionBaselineGain_ = g;
+            reflectionBaselineDelay_ = d;
+        }
+        while (alGetError() != AL_NO_ERROR) {}
+    }
+    return alGetError() == AL_NO_ERROR;
+}
+
+// Ray Tracing Audio (beta): drive the EAX early-reflection cluster from a measured
+// reflection pattern.
+//
+// This is the part of Sound Physics Perfected that actually makes traced rays audible.
+// Its reverb-seeking rays (RaycastingHelper.castBlueRay) fire from each bounce point
+// back at the listener, sort the returns by flight time into early (< 50 ms) and late
+// (>= 50 ms), and keep a visibility-weighted strength per group. Those strengths then
+// drive the reverb's reflection parameters rather than only its decay.
+//
+// We do the same with the measurements SPZR already produces: SppRoomMeasurement
+// reports earlyVisibility / lateVisibility / meanVisibleDistance from three-bounce rays
+// with a real return-path visibility test.
+//
+// Two details matter for this to be audible rather than decorative:
+//
+//   1. REFLECTIONS_DELAY is what makes the cluster late. OpenAL Soft's early taps are
+//      fixed at 0, 1.0, 2.1 and 3.4 ms; ReflectionsDelay shifts all of them, so feeding
+//      it the measured early flight time moves the first reflection out to where the
+//      wall actually is. Without this the cluster stays at ~0 ms and the change is
+//      inaudible no matter how the gain is set.
+//   2. REFLECTIONS_GAIN is bounded well below the loopback constants. Early reflections
+//      sum with the dry signal, so excessive gain combs (hollow, metallic). The ceiling
+//      here is 0.55 against the existing 1.18 on band 0 - deliberately conservative,
+//      because "too much early energy" is the failure mode that sounds worse than none.
+//
+// `enabled == false` restores the exact loopback constants, so the toggle is a true A/B
+// rather than a slow drift.
+bool OpenAlSoftEfx::applyReflectionShape(bool enabled, float earlyVisibility,
+                                         float earlyArrivalMeters) noexcept {
+    if (!ready() || alcGetCurrentContext() != context_) return false;
+
+    // Restore the pre-feature voicing exactly and skip the AL calls when nothing changed.
+    if (!enabled) {
+        if (!reflectionShapeOn_ && reflectionGain_ < 0.0f) return true;
+        while (alGetError() != AL_NO_ERROR) {}
+        // If the baseline was never captured (no usable loopback device), fall back to
+        // the documented EFX default rather than pretending the parameter is 0.
+        const float baseDelay = (reflectionBaselineDelay_ >= 0.0f)
+            ? reflectionBaselineDelay_ : AL_EAXREVERB_DEFAULT_REFLECTIONS_DELAY;
+        for (std::size_t i = 0; i < kReverbBands; ++i) {
+            if (reverbs_[i] == 0) continue;
+            // Band 0 gets the captured pre-feature value; the other bands never held one
+            // because the loopback voicing only writes gain per band.
+            const float baseGain = (i == 0 && reflectionBaselineGain_ >= 0.0f)
+                ? reflectionBaselineGain_ : kLoopbackEarlyGain[i];
+            alEffectf(reverbs_[i], AL_EAXREVERB_REFLECTIONS_GAIN, baseGain);
+            alEffectf(reverbs_[i], AL_EAXREVERB_REFLECTIONS_DELAY, baseDelay);
+        }
+        reflectionShapeOn_ = false;
+        reflectionGain_ = -1.0f;
+        reflectionDelay_ = -1.0f;
+        return alGetError() == AL_NO_ERROR;
+    }
+
+    const float visibility =
+        std::isfinite(earlyVisibility) ? std::clamp(earlyVisibility, 0.0f, 1.0f) : 0.0f;
+    const float metres = std::isfinite(earlyArrivalMeters)
+        ? std::clamp(earlyArrivalMeters, 0.0f, 120.0f) : 0.0f;
+
+    // Flight time for the mean early path at 343 m/s, then the first reflection is that
+    // far behind the source. Capped at ReverbMaxReflectionsDelay territory (OpenAL clamps
+    // to AL_EAXREVERB_MAX_REFLECTIONS_DELAY = 0.3 s; 120 m is ~0.35 s so clamp first).
+    const float delay = std::clamp(metres / 343.0f, 0.0f,
+                                   AL_EAXREVERB_MAX_REFLECTIONS_DELAY);
+
+    // No visible early returns means no early cluster: collapse the reflections to
+    // near-silence instead of leaving a stale bright cluster from the previous room.
+    const float band0Gain = 0.55f * visibility;
+
+    if (reflectionShapeOn_ &&
+        std::abs(band0Gain - reflectionGain_) < 0.005f &&
+        std::abs(delay - reflectionDelay_) < 0.002f) {
+        return true;
+    }
+
+    while (alGetError() != AL_NO_ERROR) {}
+    for (std::size_t i = 0; i < kReverbBands; ++i) {
+        if (reverbs_[i] == 0) continue;
+        // Keep the measured cluster's relative band balance (later bands carry the
+        // longer, dimmer part of it) but scale it by visibility.
+        alEffectf(reverbs_[i], AL_EAXREVERB_REFLECTIONS_GAIN,
+                  std::clamp(kLoopbackEarlyGain[i] * (band0Gain / 1.18f), 0.0f,
+                             AL_EAXREVERB_MAX_REFLECTIONS_GAIN));
+        alEffectf(reverbs_[i], AL_EAXREVERB_REFLECTIONS_DELAY, delay);
+    }
+    reflectionShapeOn_ = true;
+    reflectionGain_ = band0Gain;
+    reflectionDelay_ = delay;
+    return alGetError() == AL_NO_ERROR;
+}
+
+// Ray Tracing Audio (beta) port chamber.
+//
+// The four listener reverb bands answer "what does my own room sound like". This answers
+// a different question: when sound leaves a chamber through a doorway, corridor or cave
+// mouth and comes back from the space beyond, when does that return arrive and how loud
+// is it. The geometry is per-source (measured from the source, not the listener), so it
+// lives on its own effect and slot fed by send 5 rather than being folded into the
+// listener bands.
+//
+// EAX reverb is used purely as a delay mechanism: only the early-reflection cluster is
+// audible (late-reverb gain is zero). `REFLECTIONS_DELAY` shifts OpenAL Soft's four
+// fixed early taps, so the audible result is a return cluster arriving at the measured
+// flight time instead of at zero. It does not synthesise one discrete tap per wall -
+// EFX cannot express that - but it does make the return start when the sound would
+// actually get back, which is the moving-through-a-doorway cue.
+//
+// enabled=false leaves the send gain at zero, so this is fully inert when RT Audio is off
+// and the mix stays bit-identical to the pre-feature build.
+bool OpenAlSoftEfx::applyPortChamber(bool enabled, float portDistanceMetres,
+                                     float visibility) noexcept {
+    if (!ready() || alcGetCurrentContext() != context_) return false;
+    if (port_ == 0 || portSlot_ == 0 || portFilter_ == 0) return false;
+
+    if (!enabled) {
+        if (!portChamberOn_ && portChamberGain_ <= 0.0f) return true;
+        portChamberOn_ = false;
+        portChamberGain_ = 0.0f;
+        portDistance_ = -1.0f;
+        portVisibility_ = -1.0f;
+        return true;
+    }
+
+    const float metres = std::isfinite(portDistanceMetres)
+        ? std::clamp(portDistanceMetres, 0.0f, 200.0f) : 0.0f;
+    const float vis = std::isfinite(visibility) ? std::clamp(visibility, 0.0f, 1.0f) : 0.0f;
+    // A port that returns essentially instantly is the listener's own room, which the
+    // four bands already voice. Requiring a real travel distance keeps this from
+    // double-voicing the space the listener is standing in.
+    const bool hasPort = metres >= 3.0f && vis > 1.0e-3f;
+    const float delay = std::clamp(metres / 343.0f, 0.0f,
+                                   AL_EAXREVERB_MAX_REFLECTIONS_DELAY);
+    // Keep the port return clearly below the direct sound and beneath the reverb the
+    // listener's own room produces; it is a cue, not a second room.
+    const float gain = hasPort ? std::clamp(0.30f * vis, 0.0f, 0.30f) : 0.0f;
+
+    if (portChamberOn_ && std::abs(delay - portDistance_) < 0.002f &&
+        std::abs(gain - portVisibility_) < 0.005f) {
+        return true;
+    }
+
+    while (alGetError() != AL_NO_ERROR) {}
+    alEffectf(port_, AL_EAXREVERB_REFLECTIONS_DELAY, delay);
+    alEffectf(port_, AL_EAXREVERB_REFLECTIONS_GAIN, gain);
+    alAuxiliaryEffectSloti(portSlot_, AL_EFFECTSLOT_EFFECT, static_cast<ALint>(port_));
+    portChamberOn_ = hasPort;
+    portDistance_ = delay;
+    portVisibility_ = gain;
+    portChamberGain_ = hasPort ? vis : 0.0f;
     return alGetError() == AL_NO_ERROR;
 }
 
@@ -181,26 +420,33 @@ bool OpenAlSoftEfx::configureReverbBands(const spr::SoundPhysicsConfig& config) 
 void OpenAlSoftEfx::alsource_setEcho(ALuint source, const spr::AcousticResult& e) noexcept {
     const float sendGain =
         std::isfinite(e.echoSendGain) ? std::clamp(e.echoSendGain, 0.0f, 1.0f) : 0.0f;
-    const float sendHf =
-        std::isfinite(e.sendCutoff[1]) ? std::clamp(e.sendCutoff[1], 0.0f, 1.0f) : 1.0f;
-    // Update the Echo effect slot only when new echo input is active and a measured
-    // parameter actually changed, leaving decaying tails undisturbed on quiet blocks.
+    const float sendHf = std::isfinite(e.sendCutoff[1])
+        ? std::clamp(0.20f + 0.80f * std::clamp(e.sendCutoff[1], 0.0f, 1.0f), 0.30f, 1.0f)
+        : 1.0f;
+    // Update the Echo effect slot only when new echo input is active. While echo is
+    // already sounding (echoSendGain_ > 0), apply an 18 ms hysteresis on tap delays
+    // because OpenAL Soft updates mDelayTap without crossfading, and small 500 ms tap
+    // jumps inside an active feedback buffer cause audible zipper distortion.
     if (sendGain > 1.0e-5f) {
         const float delay =
             std::isfinite(e.echoDelay) ? std::clamp(e.echoDelay, 0.001f, 0.207f) : 0.10f;
         const float lrDelay =
             std::isfinite(e.echoLrDelay) ? std::clamp(e.echoLrDelay, 0.0f, 0.404f) : 0.08f;
         const float damping =
-            std::isfinite(e.echoDamping) ? std::clamp(e.echoDamping, 0.0f, 0.99f) : 0.65f;
+            std::isfinite(e.echoDamping) ? std::clamp(e.echoDamping, 0.0f, 0.99f) : 0.70f;
         const float feedback =
-            std::isfinite(e.echoFeedback) ? std::clamp(e.echoFeedback, 0.0f, 0.95f) : 0.0f;
+            std::isfinite(e.echoFeedback) ? std::clamp(e.echoFeedback, 0.0f, 0.45f) : 0.0f;
         const float spread =
             std::isfinite(e.echoSpread) ? std::clamp(e.echoSpread, -1.0f, 1.0f) : -0.35f;
-        const bool changed = std::abs(delay - committedEchoDelay_) > 1.0e-3f ||
-                             std::abs(lrDelay - committedEchoLrDelay_) > 1.0e-3f ||
-                             std::abs(damping - committedEchoDamping_) > 1.0e-3f ||
-                             std::abs(feedback - committedEchoFeedback_) > 1.0e-3f ||
-                             std::abs(spread - committedEchoSpread_) > 1.0e-3f;
+        const bool initialOrSilent =
+            committedEchoDelay_ < 0.0f || echoSendGain_ <= 1.0e-4f;
+        const float delayTol = initialOrSilent ? 1.0e-3f : 0.018f;
+        const float paramTol = initialOrSilent ? 1.0e-3f : 0.025f;
+        const bool changed = std::abs(delay - committedEchoDelay_) > delayTol ||
+                             std::abs(lrDelay - committedEchoLrDelay_) > delayTol ||
+                             std::abs(damping - committedEchoDamping_) > paramTol ||
+                             std::abs(feedback - committedEchoFeedback_) > paramTol ||
+                             std::abs(spread - committedEchoSpread_) > paramTol;
         if (changed) {
             alEffectf(echo_, AL_ECHO_DELAY, delay);
             alEffectf(echo_, AL_ECHO_LRDELAY, lrDelay);
@@ -239,7 +485,8 @@ bool OpenAlSoftEfx::applySource(ALuint source, const spr::AcousticResult& e) noe
     //   send 0 -> reverb band 0
     //   send 1 -> dedicated Echo slot
     //   send 2 -> reverb band 1
-    //   send 3 -> reverb bands 2/3
+    //   send 3 -> reverb band 2 (or combined 2/3 if device grants only 4 sends)
+    //   send 4 -> reverb band 3 (independent long cavern band when sends >= 5)
     const int sends = maxAuxSends_;
     if (sends >= 1) {
         alFilterf(sendFilters_[0], AL_LOWPASS_GAIN, std::clamp(e.sendGain[0], 0.0f, 1.0f));
@@ -256,7 +503,16 @@ bool OpenAlSoftEfx::applySource(ALuint source, const spr::AcousticResult& e) noe
         alSource3i(source, AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(slots_[1]), 2,
                    static_cast<ALint>(sendFilters_[1]));
     }
-    if (sends >= 4) {
+    if (sends >= 5) {
+        alFilterf(sendFilters_[2], AL_LOWPASS_GAIN, std::clamp(e.sendGain[2], 0.0f, 1.0f));
+        alFilterf(sendFilters_[2], AL_LOWPASS_GAINHF, std::clamp(e.sendCutoff[2], 0.0f, 1.0f));
+        alSource3i(source, AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(slots_[2]), 3,
+                   static_cast<ALint>(sendFilters_[2]));
+        alFilterf(sendFilters_[3], AL_LOWPASS_GAIN, std::clamp(e.sendGain[3], 0.0f, 1.0f));
+        alFilterf(sendFilters_[3], AL_LOWPASS_GAINHF, std::clamp(e.sendCutoff[3], 0.0f, 1.0f));
+        alSource3i(source, AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(slots_[3]), 4,
+                   static_cast<ALint>(sendFilters_[3]));
+    } else if (sends >= 4) {
         const float g2 = std::clamp(e.sendGain[2], 0.0f, 1.0f);
         const float g3 = std::clamp(e.sendGain[3], 0.0f, 1.0f);
         const float combined = std::clamp(std::max(g2, g3) + 0.25f * std::min(g2, g3), 0.0f, 1.0f);
@@ -268,6 +524,16 @@ bool OpenAlSoftEfx::applySource(ALuint source, const spr::AcousticResult& e) noe
         alFilterf(sendFilters_[2], AL_LOWPASS_GAINHF, std::clamp(cutoff, 0.0f, 1.0f));
         alSource3i(source, AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(slots_[2]), 3,
                    static_cast<ALint>(sendFilters_[2]));
+    }
+    // RT Audio port chamber (send 5). Fed by the measured connected-space reflections,
+    // scaled by the same send gain as reverb band 0 so it tracks audibility rather than
+    // adding a fixed wash.
+    if (sends >= 6 && portSlot_ != 0 && portChamberOn_) {
+        const float portGain = std::clamp(e.sendGain[0] * portChamberGain_, 0.0f, 1.0f);
+        alFilterf(portFilter_, AL_LOWPASS_GAIN, portGain);
+        alFilterf(portFilter_, AL_LOWPASS_GAINHF, 1.0f);
+        alSource3i(source, AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(portSlot_),
+                   static_cast<ALint>(kPortSend), static_cast<ALint>(portFilter_));
     }
     return alGetError() == AL_NO_ERROR;
 }
@@ -314,6 +580,12 @@ bool OpenAlSoftEfx::wireLoopbackSource(ALuint source, float reverbGain,
         alFilterf(sendFilters_[2], AL_LOWPASS_GAINHF, 1.0f);
         alSource3i(source, AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(slots_[2]), 3,
                    static_cast<ALint>(sendFilters_[2]));
+    }
+    if (maxAuxSends_ >= 5 && slots_[3] != 0) {
+        alFilterf(sendFilters_[3], AL_LOWPASS_GAIN, 0.0f);
+        alFilterf(sendFilters_[3], AL_LOWPASS_GAINHF, 1.0f);
+        alSource3i(source, AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(slots_[3]), 4,
+                   static_cast<ALint>(sendFilters_[3]));
     }
     reverbSendGain_ = std::clamp(reverbGain, 0.0f, 1.0f);
     echoSendGain_ = std::clamp(echoGain, 0.0f, 1.0f);
@@ -362,9 +634,24 @@ bool OpenAlSoftEfx::applyLoopbackAcoustics(ALuint source, const spr::AcousticRes
                    static_cast<ALint>(sendFilters_[1]));
         maxReverb = std::max(maxReverb, gain);
     }
-    if (sends >= 4 && sendFilters_[2] != 0) {
-        // Send 3 carries SPR's late reverb bands 2 & 3 so large caverns (whose path
-        // lengths route energy into band 3) drive the long reverb slot directly.
+    if (sends >= 5 && sendFilters_[2] != 0 && sendFilters_[3] != 0) {
+        // Independent late reverb (band 2 on send 3) and cavern bloom (band 3 on send 4)
+        // so all 4 SPR EAX reverb buses bloom simultaneously without losing early/late width.
+        const float g2 = std::clamp(e.sendGain[2] * scale, 0.0f, 1.0f);
+        const float g3 = std::clamp(e.sendGain[3] * scale, 0.0f, 1.0f);
+        alFilterf(sendFilters_[2], AL_LOWPASS_GAIN, g2);
+        alFilterf(sendFilters_[2], AL_LOWPASS_GAINHF,
+                  std::clamp(e.sendCutoff[2], 0.0f, 1.0f));
+        alSource3i(source, AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(slots_[2]), 3,
+                   static_cast<ALint>(sendFilters_[2]));
+        alFilterf(sendFilters_[3], AL_LOWPASS_GAIN, g3);
+        alFilterf(sendFilters_[3], AL_LOWPASS_GAINHF,
+                  std::clamp(e.sendCutoff[3], 0.0f, 1.0f));
+        alSource3i(source, AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(slots_[3]), 4,
+                   static_cast<ALint>(sendFilters_[3]));
+        maxReverb = std::max({maxReverb, g2, g3});
+    } else if (sends >= 4 && sendFilters_[2] != 0) {
+        // Fallback when device grants only 4 sends: combine SPR late bands 2 & 3 on send 3.
         const float g2 = std::clamp(e.sendGain[2] * scale, 0.0f, 1.0f);
         const float g3 = std::clamp(e.sendGain[3] * scale, 0.0f, 1.0f);
         const float gain = std::clamp(std::max(g2, g3) + 0.25f * std::min(g2, g3), 0.0f, 1.0f);
@@ -387,7 +674,9 @@ bool OpenAlSoftEfx::applyReverbShape(float decaySeconds, float density,
     if (!ready() || alcGetCurrentContext() != context_) return false;
     if (!std::isfinite(decaySeconds) || !(decaySeconds > 0.0f)) return false;
     while (alGetError() != AL_NO_ERROR) {}
-    const float decay = std::clamp(decaySeconds, 0.1f, 20.0f);
+    const float decay = std::clamp(decaySeconds, AL_EAXREVERB_MIN_DECAY_TIME,
+                                   std::min(spr::kMaxReverbDecaySeconds,
+                                            AL_EAXREVERB_MAX_DECAY_TIME));
     const float dens = std::isfinite(density) ? std::clamp(density, 0.0f, 1.0f) : 0.0f;
     const float hf = std::isfinite(gainHF) ? std::clamp(gainHF, 0.0f, 1.0f) : 1.0f;
     if (std::abs(decay - roomDecay_) < 0.01f &&
@@ -396,22 +685,59 @@ bool OpenAlSoftEfx::applyReverbShape(float decaySeconds, float density,
         return true;
     }
     // Preserve SPR's early -> mid -> late -> cavern band hierarchy around the
-    // measured room T60, and commit each updated effect to its auxiliary slot.
-    // OpenAL Soft updates same-type slot properties in place without clearing tails.
-    constexpr std::array<float, kReverbBands> kDecayMult{0.25f, 0.60f, 1.00f, 1.40f};
+    // measured room T60 all the way up to 30.0 s, and commit each updated effect to
+    // its auxiliary slot. In loopback mode, gently lift LATE_REVERB_GAIN on long
+    // multi-second bands to offset OpenAL Soft's 1/sqrt(T60) DensityGain attenuation
+    // so 10..30 s decay tails remain clearly audible instead of starting too quiet.
+    constexpr std::array<float, kReverbBands> kDecayMult{
+        spr::kBandDecayMult[0], spr::kBandDecayMult[1],
+        spr::kBandDecayMult[2], spr::kBandDecayMult[3]};
     constexpr std::array<float, kReverbBands> kDecayMin{0.10f, 0.12f, 0.15f, 0.20f};
-    constexpr std::array<float, kReverbBands> kDecayMax{4.00f, 10.0f, 20.0f, 20.0f};
+    constexpr std::array<float, kReverbBands> kDecayMax{6.00f, 15.0f, 30.0f, 30.0f};
     constexpr std::array<float, kReverbBands> kDensMult{0.35f, 0.70f, 1.00f, 1.00f};
     for (std::size_t i = 0; i < kReverbBands; ++i) {
         if (reverbs_[i] == 0) continue;
-        const float bandDecay = std::clamp(decay * kDecayMult[i], kDecayMin[i], kDecayMax[i]);
+        const float maxBand = std::min(kDecayMax[i], AL_EAXREVERB_MAX_DECAY_TIME);
+        const float bandDecay = std::clamp(decay * kDecayMult[i], kDecayMin[i], maxBand);
         const float bandDens = i == 3
-            ? std::clamp(std::max(dens, 0.35f), 0.0f, 1.0f)
+            ? std::clamp(std::max(dens, 0.38f), 0.0f, 1.0f)
             : std::clamp(dens * kDensMult[i], 0.0f, 1.0f);
-        const float bandHf = i == 3 ? std::clamp(hf * 0.92f, 0.0f, 1.0f) : hf;
+        const float bandHf = i == 3 ? std::clamp(hf * 0.94f, 0.0f, 1.0f) : hf;
+        // Decay-dependent HF damping: this is how a cave actually darkens.
+        //
+        // High frequencies decay faster than low ones in a real room, so a long tail
+        // settles into lows on its own - bright attack, warm body - without any filter
+        // placed before the reverb. AL_EAXREVERB_DECAY_HFRATIO is exactly that control
+        // (HF decay time = decayTime * ratio), and it is measured working here: at a
+        // fixed 6 s decay, lowering the ratio from 1.00 to 0.35 took the HF slope from
+        // -9.0 to -12.4 dB/s while LF moved only -7.8 to -6.3, i.e. HF-LF separation
+        // went from -1.2 to -6.1 dB. An earlier note in this file claimed the parameter
+        // was dead; that was a measurement error (the wrong window was being compared),
+        // not a limitation of OpenAL.
+        //
+        // The ratio is tied to decay depth, so a 1 s house keeps a nearly flat HF decay
+        // and a 10 s cavern gets a much steeper one. That is the difference between "the
+        // cave is darker" and "a lowpass was applied to the reverb input".
+        const float caveDepth = smoothstep01(1.2f, 9.0f, decay);
+        const float hfRatioScale = 1.0f - 0.55f * caveDepth;
+        const float bandHfRatio = std::clamp(
+            std::clamp(kLoopbackDecayHfRatio[i] * hfRatioScale,
+                       AL_EAXREVERB_MIN_DECAY_HFRATIO, AL_EAXREVERB_MAX_DECAY_HFRATIO)
+                * std::clamp(hf, 0.35f, 1.0f),
+            AL_EAXREVERB_MIN_DECAY_HFRATIO, AL_EAXREVERB_MAX_DECAY_HFRATIO);
         alEffectf(reverbs_[i], AL_EAXREVERB_DECAY_TIME, bandDecay);
         alEffectf(reverbs_[i], AL_EAXREVERB_DENSITY, bandDens);
         alEffectf(reverbs_[i], AL_EAXREVERB_GAINHF, bandHf);
+        alEffectf(reverbs_[i], AL_EAXREVERB_DECAY_HFRATIO, bandHfRatio);
+        if (loopbackVoiced_ && i >= 1) {
+            const float longTailLift =
+                1.0f + 0.34f * smoothstep01(4.5f, 30.0f, bandDecay);
+            const float lateGain = std::clamp(
+                kLoopbackLateGain[i] * longTailLift,
+                AL_EAXREVERB_MIN_LATE_REVERB_GAIN,
+                AL_EAXREVERB_MAX_LATE_REVERB_GAIN);
+            alEffectf(reverbs_[i], AL_EAXREVERB_LATE_REVERB_GAIN, lateGain);
+        }
         if (slots_[i] != 0)
             alAuxiliaryEffectSloti(slots_[i], AL_EFFECTSLOT_EFFECT,
                                    static_cast<ALint>(reverbs_[i]));
@@ -453,6 +779,9 @@ bool OpenAlSoftEfx::applySilentSends(ALuint source) noexcept {
     if (maxAuxSends_ >= 4 && slots_[2] != 0)
         alSource3i(source, AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(slots_[2]), 3,
                    static_cast<ALint>(sendFilters_[2]));
+    if (maxAuxSends_ >= 5 && slots_[3] != 0)
+        alSource3i(source, AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(slots_[3]), 4,
+                   static_cast<ALint>(sendFilters_[3]));
     reverbSendGain_ = 0.0f;
     echoSendGain_ = 0.0f;
     return alGetError() == AL_NO_ERROR;
@@ -502,6 +831,9 @@ bool OpenAlSoftEfx::createEfxResources() noexcept {
     alGenEffects(1, &echo_);
     alGenAuxiliaryEffectSlots(1, &echoSlot_);
     alGenFilters(1, &echoFilter_);
+    alGenEffects(1, &port_);
+    alGenAuxiliaryEffectSlots(1, &portSlot_);
+    alGenFilters(1, &portFilter_);
     if (alGetError() != AL_NO_ERROR || !reverbs_[0] || !slots_[0] ||
         !directFilter_ || !sendFilters_[0] || !echo_ || !echoSlot_ || !echoFilter_)
         return false;
@@ -509,6 +841,26 @@ bool OpenAlSoftEfx::createEfxResources() noexcept {
     alAuxiliaryEffectSloti(echoSlot_, AL_EFFECTSLOT_EFFECT, static_cast<ALint>(echo_));
     alAuxiliaryEffectSloti(echoSlot_, AL_EFFECTSLOT_AUXILIARY_SEND_AUTO, AL_TRUE);
     alFilteri(echoFilter_, AL_FILTER_TYPE, AL_FILTER_LOWPASS);
+
+    // Port chamber. EAX reverb (not Echo) on purpose: an Echo tap is capped at
+    // AL_ECHO_MAX_DELAY = 0.207 s, which cannot express a reflection that leaves a
+    // chamber and returns from an adjacent one at a realistic distance. Only the
+    // early-reflection cluster is used; the late tail is muted so this adds arrival
+    // geometry without adding a second reverb wash.
+    if (port_ != 0 && portSlot_ != 0 && portFilter_ != 0) {
+        alEffecti(port_, AL_EFFECT_TYPE, AL_EFFECT_EAXREVERB);
+        alEffectf(port_, AL_EAXREVERB_REFLECTIONS_GAIN, 0.0f);
+        alEffectf(port_, AL_EAXREVERB_REFLECTIONS_DELAY, 0.0f);
+        alEffectf(port_, AL_EAXREVERB_LATE_REVERB_GAIN, 0.0f);
+        alEffectf(port_, AL_EAXREVERB_DECAY_TIME, 0.20f);
+        alEffectf(port_, AL_EAXREVERB_DIFFUSION, 1.0f);
+        alEffectf(port_, AL_EAXREVERB_GAIN, 1.0f);
+        alEffectf(port_, AL_EAXREVERB_GAINHF, 0.60f);
+        alEffectf(port_, AL_EAXREVERB_AIR_ABSORPTION_GAINHF, 0.990f);
+        alAuxiliaryEffectSloti(portSlot_, AL_EFFECTSLOT_EFFECT, static_cast<ALint>(port_));
+        alAuxiliaryEffectSloti(portSlot_, AL_EFFECTSLOT_AUXILIARY_SEND_AUTO, AL_TRUE);
+        alFilteri(portFilter_, AL_FILTER_TYPE, AL_FILTER_LOWPASS);
+    }
 
     for (std::size_t i = 0; i < kReverbBands; ++i) {
         alEffecti(reverbs_[i], AL_EFFECT_TYPE, AL_EFFECT_EAXREVERB);
@@ -554,6 +906,7 @@ void OpenAlSoftEfx::shutdown() noexcept {
     maxAuxSends_ = 0;
     outputRate_ = 0;
     loopback_ = false;
+    loopbackVoiced_ = false;
     roomDecay_ = 0.0f;
     roomDensity_ = 0.0f;
     roomGainHF_ = -1.0f;

@@ -1,5 +1,5 @@
-// Regression suite for SPRZ 0.1.8.9 Android 14 main-menu & world-entry safety fixes:
-//   1. sprz::mem::safeRead* uses seccomp-safe nonblocking pipes (zero SYS_process_vm_readv),
+// Regression suite for SPZR 0.1.8.9 Android 14 main-menu & world-entry safety fixes:
+//   1. spzr::mem::safeRead* uses seccomp-safe nonblocking pipes (zero SYS_process_vm_readv),
 //      reads valid stack/heap/struct memory cleanly across threads, and rejects nullptr,
 //      guard-page addresses, misaligned addresses, PROT_NONE mappings, and page-boundary
 //      straddles without raising SIGSEGV, SIGBUS, or SIGSYS.
@@ -20,7 +20,7 @@
 #include "bedrock/Arm64Reloc.hpp"
 #include "bedrock/BedrockBlockWorld.hpp"
 #include "bedrock/GamePosition.hpp"
-#include "sprz/SafeRead.hpp"
+#include "spzr/SafeRead.hpp"
 
 #include <array>
 #include <atomic>
@@ -53,7 +53,7 @@ struct FakeActor {
 };
 
 void testSafeRead() {
-    using namespace sprz::mem;
+    using namespace spzr::mem;
 
     // Basic stack + struct field read (Actor + 0x208 -> GamePosition).
     sprbedrock::bedrock::GamePosition pos{123.5f, 68.0f, -442.25f};
@@ -232,6 +232,130 @@ void testArm64PrologueEntry() {
         (void)base;
         expect(!res.ok, "orphan signed-offset SP store fails closed");
     }
+
+    // Exact 1.26.52 device words observed at 0x6e514676b4 (+0x10 inside
+    // ClientInstance::update when +0x00..+0x0F was already hooked):
+    constexpr std::uint32_t kStp2221Off40 = 0xA90457F6u; // stp x22, x21, [sp, #0x40]
+    constexpr std::uint32_t kStp2019Off50 = 0xA9054FF4u; // stp x20, x19, [sp, #0x50]
+    constexpr std::uint32_t kMovX29Sp     = 0x910003FDu; // mov x29, sp
+    constexpr std::uint32_t kSubSp4b0     = 0xD112C3FFu; // sub sp, sp, #0x4b0
+    constexpr std::uint64_t kOtherDetour  = 0x0000006E88123450ULL;
+    constexpr auto kDetourLo = static_cast<std::uint32_t>(kOtherDetour & 0xFFFFFFFFu);
+    constexpr auto kDetourHi = static_cast<std::uint32_t>(kOtherDetour >> 32);
+
+    // 9. EXACT verbatim Android 14 device words from LeviLauncher logcat:
+    //    matched=0x709ce196b4,
+    //    prev=[58000052 d61f0240 aae8cff0 b4000073] (Scudo 0xb4 TBI-tagged GlossHook stub!),
+    //    words=[a90457f6 a9054ff4 910003fd d112c3ff].
+    //    Must rewind exactly 16B to true entry 0x709ce196a4 with existingStubBytes=16.
+    {
+        constexpr std::uintptr_t kRealBase = 0x709CE196A0ULL; // ret at -4, entry at ...6a4
+        const std::vector<std::uint32_t> img = {
+            kRet,
+            0x58000052u, 0xD61F0240u, 0xAAE8CFF0u, 0xB4000073u, // exact device prev[]
+            kStp2221Off40, kStp2019Off50, kMovX29Sp, kSubSp4b0, // exact device words[]
+        };
+        auto reader = [&](std::uintptr_t addr, std::uint32_t& out) noexcept -> bool {
+            if (addr < kRealBase) return false;
+            const std::size_t idx = static_cast<std::size_t>((addr - kRealBase) / 4u);
+            if (idx >= img.size()) return false;
+            out = img[idx];
+            return true;
+        };
+        const auto res = normalizeFunctionEntry(0x709CE196B4ULL, reader);
+        expect(res.ok && res.entry == 0x709CE196A4ULL &&
+                   res.rewoundBytes == 16u && res.existingStubBytes == 16u,
+               "exact Android 14 Scudo 0xb4 GlossHook stub rewinds 0x709ce196b4 -> 0x709ce196a4");
+
+        // Also verify Arm64Reloc handles the Scudo 0xb4-tagged stub verbatim.
+        std::vector<std::uint32_t> relocOut;
+        const auto reloc = relocateWindow(
+            reinterpret_cast<const unsigned char*>(&img[1]), 0x709CE196A4ULL, 16, relocOut);
+        expect(reloc.ok && reloc.selfContainedJump && relocOut.size() == 4 &&
+                   relocOut[2] == 0xAAE8CFF0u && relocOut[3] == 0xB4000073u,
+               "Arm64Reloc preserves Scudo 0xb4-tagged 16B GlossHook stub verbatim");
+    }
+
+    // 10. GlossHook 16B JumpRet (`ldr x18, #8; ret x18; .quad dest`) + Dobby X17 + SPZR X16.
+    for (unsigned rt : {16u, 17u, 18u}) {
+        for (std::uint32_t jmpOp : {0xD61F0000u, 0xD65F0000u}) {
+            auto [res, base] = runCase({
+                kRet,
+                0x58000040u | rt, jmpOp | (rt << 5), kDetourLo, kDetourHi,
+                kStp2221Off40, kStp2019Off50, kMovX29Sp, kSubSp4b0,
+            }, 5);
+            expect(res.ok && res.entry == base + 4u &&
+                       res.rewoundBytes == 16u && res.existingStubBytes == 16u,
+                   "16B LDR+BR/RET detour stub rewinds cleanly to true entry");
+        }
+    }
+
+    // 11. 16B MOVZ / MOVK#16 / MOVK#32 / BR X16 detour stub.
+    {
+        constexpr unsigned rt = 16u;
+        const std::uint32_t movz = 0xD2800000u | (static_cast<std::uint32_t>((kOtherDetour >> 0) & 0xFFFFu) << 5) | rt;
+        const std::uint32_t movk1 = 0xF2A00000u | (static_cast<std::uint32_t>((kOtherDetour >> 16) & 0xFFFFu) << 5) | rt;
+        const std::uint32_t movk2 = 0xF2C00000u | (static_cast<std::uint32_t>((kOtherDetour >> 32) & 0xFFFFu) << 5) | rt;
+        const std::uint32_t br = 0xD61F0000u | (rt << 5);
+        auto [res, base] = runCase({
+            kRet, movz, movk1, movk2, br,
+            kStp2221Off40, kStp2019Off50, kMovX29Sp, kSubSp4b0,
+        }, 5);
+        expect(res.ok && res.entry == base + 4u &&
+                   res.rewoundBytes == 16u && res.existingStubBytes == 16u,
+               "16B MOVZ/MOVK/MOVK/BR detour stub rewinds cleanly to true entry");
+    }
+
+    // 12. GlossHook 4B near-branch `B island` at +0x00 before [SP,#0x10].
+    {
+        auto [res, base] = runCase({
+            kRet, encodeB(0x4000), kStp2827Off10, kStp2625Off20, kStp2221Off40,
+        }, 2);
+        expect(res.ok && res.entry == base + 4u &&
+                   res.rewoundBytes == 4u && res.existingStubBytes == 4u,
+               "4B near-branch detour at entry rewinds 4B with existingStubBytes=4");
+    }
+
+    // 13. Safety: in-function `B` ahead of high-offset [SP,#0x40] MUST fail closed.
+    {
+        auto [res, base] = runCase({
+            kRet, encodeB(0x4000), kStp2221Off40, kStp2019Off50,
+        }, 2);
+        (void)base;
+        expect(!res.ok, "in-function B before [SP,#0x40] fails closed");
+    }
+
+    // 14. Safety: broken mid-prologue 16B hook installed AFTER STP [SP,#-0x60]! MUST fail closed.
+    {
+        auto [res, base] = runCase({
+            kRet, kStpFpLrPre60,
+            0x58000052u, 0xD61F0240u, kDetourLo, kDetourHi,
+            kStp2019Off50, kMovX29Sp,
+        }, 6);
+        (void)base;
+        expect(!res.ok, "mid-prologue 16B detour after frame opener fails closed");
+    }
+
+    // 15. Safety: 16B stub with non-canonical kernel/garbage address MUST fail closed.
+    {
+        auto [res, base] = runCase({
+            kRet,
+            0x58000052u, 0xD61F0240u, 0x12345678u, 0xFFFF0000u,
+            kStp2221Off40, kStp2019Off50,
+        }, 5);
+        (void)base;
+        expect(!res.ok, "16B stub with non-canonical target address fails closed");
+    }
+
+    // 16. Scheduled non-branching ADRP inside unhooked callee-save prologue rewinds safely.
+    {
+        auto [res, base] = runCase({
+            kRet, kStpFpLrPre60, encodeAdrp(8, 4), kStp2221Off40, kStp2019Off50, kMovX29Sp,
+        }, 3);
+        expect(res.ok && res.entry == base + 4u &&
+                   res.rewoundBytes == 8u && res.existingStubBytes == 0u,
+               "scheduled ADRP inside unhooked prologue rewinds to STP [SP,#-0x60]!");
+    }
 }
 
 void testArm64IntraWindowBranchGuard() {
@@ -261,8 +385,33 @@ void testArm64IntraWindowBranchGuard() {
         std::vector<std::uint32_t> out;
         const auto res = relocateWindow(reinterpret_cast<const unsigned char*>(words),
                                         0x200000u, 16, out);
-        expect(res.ok && res.displacedBytes == 16 && res.relocatedPcRelative == 2,
+        expect(res.ok && !res.selfContainedJump &&
+                   res.displacedBytes == 16 && res.relocatedPcRelative == 2,
                "CBZ jumping to +16 boundary relocates cleanly");
+    }
+    // Existing GlossHook 16B stub whose literal low word resembles a SIMD literal load
+    // (`0x1C001230`) still relocates cleanly as a 4-word self-contained jump.
+    {
+        const std::uint32_t words[4] = {
+            0x58000052u, 0xD61F0240u, 0x1C001230u, 0x0000006Eu,
+        };
+        std::vector<std::uint32_t> out;
+        const auto res = relocateWindow(reinterpret_cast<const unsigned char*>(words),
+                                        0x6E514676A4ULL, 16, out);
+        expect(res.ok && res.selfContainedJump && res.displacedBytes == 16 &&
+                   out.size() == 4 && out[0] == words[0] && out[1] == words[1] &&
+                   out[2] == words[2] && out[3] == words[3],
+               "existing 16B GlossHook stub relocates verbatim without decoding literal data");
+    }
+    // Existing 4B `B` hook followed by signed-offset STP is refused by 16B fallback.
+    {
+        const std::uint32_t words[4] = {
+            encodeB(0x4000), 0xA9016FFCu, 0xA90267FAu, 0xA9035FF8u,
+        };
+        std::vector<std::uint32_t> out;
+        const auto res = relocateWindow(reinterpret_cast<const unsigned char*>(words),
+                                        0x6E514676A4ULL, 16, out);
+        expect(!res.ok, "existing 4B branch hook refused by raw 16B fallback");
     }
 }
 

@@ -29,16 +29,19 @@ bool same(spr::BlockPos a, spr::BlockPos b) noexcept {
 void BedrockBlockWorld::bind(void* region, SolidFn solidFunction,
                              std::thread::id gameThread,
                              float defaultReflectivity) noexcept {
-    region_.store(region, std::memory_order_release);
+    const float safeRefl = std::isfinite(defaultReflectivity)
+        ? std::clamp(defaultReflectivity, 0.1f, 4.0f)
+        : 0.75f;
+    defaultReflectivity_.store(safeRefl, std::memory_order_relaxed);
+    gameThread_.store(gameThread, std::memory_order_release);
     solidFunction_.store(solidFunction, std::memory_order_release);
-    gameThread_ = gameThread;
-    defaultReflectivity_ = std::clamp(defaultReflectivity, 0.1f, 4.0f);
+    region_.store(region, std::memory_order_release);
 }
 
 void BedrockBlockWorld::clear() noexcept {
     region_.store(nullptr, std::memory_order_release);
     solidFunction_.store(nullptr, std::memory_order_release);
-    gameThread_ = {};
+    gameThread_.store(std::thread::id{}, std::memory_order_release);
 }
 
 bool BedrockBlockWorld::available() const noexcept {
@@ -47,7 +50,8 @@ bool BedrockBlockWorld::available() const noexcept {
 }
 
 bool BedrockBlockWorld::onGameThread() const noexcept {
-    return gameThread_ != std::thread::id{} && std::this_thread::get_id() == gameThread_;
+    const auto owner = gameThread_.load(std::memory_order_acquire);
+    return owner != std::thread::id{} && std::this_thread::get_id() == owner;
 }
 
 bool BedrockBlockWorld::solidAt(spr::BlockPos block) const noexcept {
@@ -68,8 +72,19 @@ spr::RayHit BedrockBlockWorld::raycast(spr::Vec3 from, spr::Vec3 to,
     spr::RayHit miss{};
     miss.point = to;
     if (!available() || !onGameThread()) return miss;
+    constexpr double kCoordLimit = 3.0e7;
+    if (!std::isfinite(from.x) || !std::isfinite(from.y) || !std::isfinite(from.z) ||
+        !std::isfinite(to.x) || !std::isfinite(to.y) || !std::isfinite(to.z) ||
+        std::abs(from.x) > kCoordLimit || std::abs(from.y) > kCoordLimit ||
+        std::abs(from.z) > kCoordLimit || std::abs(to.x) > kCoordLimit ||
+        std::abs(to.y) > kCoordLimit || std::abs(to.z) > kCoordLimit) {
+        return miss;
+    }
     const spr::Vec3 d = to - from;
-    if (!std::isfinite(d.x) || !std::isfinite(d.y) || !std::isfinite(d.z)) return miss;
+    if (!std::isfinite(d.x) || !std::isfinite(d.y) || !std::isfinite(d.z) ||
+        d.lengthSquared() <= 1.0e-12) {
+        return miss;
+    }
 
     spr::BlockPos cell{floorToInt(from.x), floorToInt(from.y), floorToInt(from.z)};
     const int stepX = (d.x > 0.0) - (d.x < 0.0);
@@ -113,6 +128,7 @@ spr::RayHit BedrockBlockWorld::raycast(spr::Vec3 from, spr::Vec3 to,
             t = tMaxZ; tMaxZ += tDeltaZ; cell.z += stepZ;
             normal = {0, 0, -static_cast<double>(stepZ)};
         }
+        if (!std::isfinite(t)) break;
     }
     return miss;
 }
@@ -123,7 +139,7 @@ float BedrockBlockWorld::reflectivity(spr::BlockPos block) const noexcept {
     // occlusion - so this falls back to the configured default rather than pretending
     // to know. The material tables (spr/BlockMaterials.hpp) are in place and land here
     // the moment a material id is available, with no change to this function's shape.
-    return defaultReflectivity_;
+    return defaultReflectivity_.load(std::memory_order_relaxed);
 }
 
 bool BedrockBlockWorld::water(spr::BlockPos block) const noexcept {

@@ -9,9 +9,9 @@
 # Standing rule from the user: every new version ships a source zip.
 #
 # Usage: scripts/ship_source_zip.sh [version]
-#   version defaults to include/sprz/Version.hpp.
+#   version defaults to include/spzr/Version.hpp.
 #
-# Writes: /home/user/SPRZ-EFX-<version>-source.zip
+# Writes: /home/user/SPZR-EFX-<version>-source.zip
 
 set -euo pipefail
 
@@ -20,7 +20,7 @@ cd "$root"
 
 ver="${1:-}"
 if [ -z "$ver" ]; then
-    ver="$(grep -oE '"0\.[0-9]+\.[0-9]+\.[0-9]+[^"]*"' include/sprz/Version.hpp | head -1 | tr -d '"')"
+    ver="$(grep -oE '"0\.[0-9]+\.[0-9]+\.[0-9]+[^"]*"' include/spzr/Version.hpp | head -1 | tr -d '"')"
 fi
 [ -n "$ver" ] || { echo "zip: cannot determine version" >&2; exit 1; }
 
@@ -32,13 +32,16 @@ required=(src/audio/OpenAlSoftEfx.cpp src/audio/FmodMasterEfxBridge.cpp
           src/bedrock/BedrockRuntime.cpp src/bedrock/Arm64Reloc.hpp src/bedrock/InlineHook.cpp
           src/spr/AcousticEvaluator.cpp
           include/spr/DirectionalRoomAnalysis.hpp include/spr/RoomAcousticController.hpp
-          include/spr/SppRoomMeasurement.hpp include/sprz/AcousticPermission.hpp
+          include/spr/SppRoomMeasurement.hpp include/spzr/AcousticPermission.hpp
           tests/CMakeLists.txt tests/efx_reverb_audible_test.cpp
           tests/directional_room_controller_test.cpp
           tests/efx_gate_lifecycle_integration_test.cpp
-          CMakeLists.txt include/sprz/Version.hpp
+          tests/newer_support_2660_test.cpp
+          newer-support/VersionNewerSupport.hpp newer-support/BedrockNewerSupport.hpp
+          newer-support/README.md research/BEDROCK_26_60_RE.md
+          CMakeLists.txt include/spzr/Version.hpp
           assets/NOTICE assets/LICENSE assets/SPP-LICENSE.txt assets/icon.png
-          docs/SPP-STAGE1.md docs/SPRZ-VS-RESOUND.md docs/SPRZ-VS-SOUNDPHYSICZ.md
+          docs/SPP-STAGE1.md docs/SPZR-VS-RESOUND.md docs/SPZR-VS-SOUNDPHYSICZ.md
           third_party/preloader/include/pl/Logger.hpp
           third_party/preloader/include/pl/ModMenu.hpp
           vendor/openal-soft-full/CMakeLists.txt)
@@ -48,7 +51,7 @@ for f in "${required[@]}"; do
 done
 [ "$missing" -eq 0 ] || { echo "zip: refusing to ship an incomplete source archive" >&2; exit 1; }
 
-out="${2:-$root/backups/SPRZ-EFX-${ver}-source.zip}"
+out="${2:-$root/backups/SPZR-EFX-${ver}-source.zip}"
 mkdir -p "$(dirname "$out")"
 rm -f "$out"
 
@@ -58,9 +61,11 @@ python3 - "$out" "$ver" <<'PY'
 import os, sys, zipfile
 
 out, ver = sys.argv[1], sys.argv[2]
-base = "SPRZ-EFX-" + ver
-skip_dirs = {"build", "build-host", "build-android", "backups", "dist",
-             "deliverables", ".git", "__pycache__", ".cache", "out"}
+base = "SPZR-EFX-" + ver
+skip_dirs = {"build", "build-host", "build-host-OFF", "build-host-ON",
+             "build-android", "build-android-og", "build-android-ns",
+             "backups", "dist", "deliverables", "release", ".git",
+             "__pycache__", ".cache", "out"}
 skip_files = {"sources_latest.tgz"}
 
 count = 0
@@ -86,7 +91,7 @@ with zipfile.ZipFile(sys.argv[1]) as z:
 " "$out" > "$listing"
 
 for f in "${required[@]}"; do
-    if ! grep -qxF "SPRZ-EFX-${ver}/$f" "$listing"; then
+    if ! grep -qxF "SPZR-EFX-${ver}/$f" "$listing"; then
         echo "zip: $f did not make it into the archive" >&2
         rm -f "$out" "$listing"
         exit 1

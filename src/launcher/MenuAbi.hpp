@@ -35,7 +35,7 @@
 #include <string_view>
 #include <vector>
 
-namespace sprz::launcher::abi {
+namespace spzr::launcher::abi {
 
 enum class ConfigType : std::uint32_t {
     Toggle, SliderInt, SliderFloat, Radio, Color, Keybind, Text, Button
@@ -91,4 +91,4 @@ static_assert(sizeof(ModuleInfo) ==
                   sizeof(LegacyModuleInfoNoKeybind) + sizeof(OnKeybind),
               "ModuleInfo must extend the 0.2.2 layout by exactly one callback slot");
 
-} // namespace sprz::launcher::abi
+} // namespace spzr::launcher::abi

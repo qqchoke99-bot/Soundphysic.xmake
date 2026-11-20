@@ -13,32 +13,74 @@
 #include <vector>
 
 #include "OpenAlSoftEfx.hpp"
-#include "sprz/Log.hpp"
+#include "spzr/Log.hpp"
 
 namespace sprbedrock::audio {
 namespace {
 
+// Lock-free bounded multi-producer / single-consumer ring (Vyukov sequence slots).
+// Safe when FMOD invokes per-channel tap readCallbacks concurrently across mixer
+// worker threads; zero locks, zero heap allocation, wait-free single consumer.
 struct BatchRing {
-    std::array<PushSourceRenderer::Block, PushSourceRenderer::kBatchSlots> slots{};
+    static_assert((PushSourceRenderer::kBatchSlots &
+                   (PushSourceRenderer::kBatchSlots - 1)) == 0,
+                  "kBatchSlots must be a power of two");
+    static constexpr std::size_t kMask = PushSourceRenderer::kBatchSlots - 1;
+
+    struct Cell {
+        std::atomic<std::size_t> seq{0};
+        PushSourceRenderer::Block block{};
+    };
+
+    std::array<Cell, PushSourceRenderer::kBatchSlots> cells{};
     std::atomic<std::size_t> write{0};
     std::atomic<std::size_t> read{0};
 
-    PushSourceRenderer::Block* producer() noexcept {
-        const std::size_t w = write.load(std::memory_order_relaxed);
-        const std::size_t r = read.load(std::memory_order_acquire);
-        if (w - r >= PushSourceRenderer::kBatchSlots - 1) return nullptr;
-        return &slots[w % PushSourceRenderer::kBatchSlots];
+    BatchRing() noexcept { reset(); }
+
+    PushSourceRenderer::Block* tryAcquireProducer(std::size_t& outPos) noexcept {
+        std::size_t pos = write.load(std::memory_order_relaxed);
+        for (;;) {
+            Cell& cell = cells[pos & kMask];
+            const std::size_t seq = cell.seq.load(std::memory_order_acquire);
+            const auto diff =
+                static_cast<std::ptrdiff_t>(seq) - static_cast<std::ptrdiff_t>(pos);
+            if (diff == 0) {
+                if (write.compare_exchange_weak(pos, pos + 1,
+                                                std::memory_order_relaxed,
+                                                std::memory_order_relaxed)) {
+                    outPos = pos;
+                    return &cell.block;
+                }
+            } else if (diff < 0) {
+                return nullptr;  // ring full
+            } else {
+                pos = write.load(std::memory_order_relaxed);
+            }
+        }
     }
-    void publish() noexcept { write.fetch_add(1, std::memory_order_release); }
+    void publish(std::size_t pos) noexcept {
+        cells[pos & kMask].seq.store(pos + 1, std::memory_order_release);
+    }
     PushSourceRenderer::Block* consumer() noexcept {
         const std::size_t r = read.load(std::memory_order_relaxed);
-        if (r == write.load(std::memory_order_acquire)) return nullptr;
-        return &slots[r % PushSourceRenderer::kBatchSlots];
+        Cell& cell = cells[r & kMask];
+        const std::size_t seq = cell.seq.load(std::memory_order_acquire);
+        if (seq != r + 1) return nullptr;
+        return &cell.block;
     }
-    void release() noexcept { read.fetch_add(1, std::memory_order_release); }
+    void release() noexcept {
+        const std::size_t r = read.load(std::memory_order_relaxed);
+        cells[r & kMask].seq.store(r + PushSourceRenderer::kBatchSlots,
+                                   std::memory_order_release);
+        read.store(r + 1, std::memory_order_relaxed);
+    }
     void reset() noexcept {
+        for (std::size_t i = 0; i < PushSourceRenderer::kBatchSlots; ++i) {
+            cells[i].seq.store(i, std::memory_order_relaxed);
+        }
         write.store(0, std::memory_order_relaxed);
-        read.store(0, std::memory_order_relaxed);
+        read.store(0, std::memory_order_release);
     }
 };
 
@@ -71,7 +113,31 @@ std::atomic<std::uint32_t> g_capHits{0};
 std::atomic<std::uint64_t> g_blockClock{0};
 std::atomic<int> g_rate{0};
 
+constexpr std::size_t kMaxFreeBuffers = 64;
+constexpr ALint kMaxQueuedPerSource = 8;
+
 std::vector<short> g_pcm;
+std::vector<ALuint> g_freeBuffers;
+
+void recycleBuffer(ALuint buf) noexcept {
+    if (buf == 0) return;
+    if (g_freeBuffers.size() < kMaxFreeBuffers) {
+        g_freeBuffers.push_back(buf);
+    } else {
+        alDeleteBuffers(1, &buf);
+    }
+}
+
+ALuint acquireBuffer() noexcept {
+    if (!g_freeBuffers.empty()) {
+        const ALuint buf = g_freeBuffers.back();
+        g_freeBuffers.pop_back();
+        return buf;
+    }
+    ALuint buf = 0;
+    alGenBuffers(1, &buf);
+    return buf;
+}
 
 void unqueueFinished(ALuint source) noexcept {
     if (source == 0) return;
@@ -80,7 +146,7 @@ void unqueueFinished(ALuint source) noexcept {
     while (processed-- > 0) {
         ALuint done = 0;
         alSourceUnqueueBuffers(source, 1, &done);
-        if (done != 0) alDeleteBuffers(1, &done);
+        recycleBuffer(done);
     }
 }
 
@@ -276,13 +342,15 @@ bool PushSourceRenderer::start(int sampleRate) noexcept {
     g_blockClock.store(0, std::memory_order_relaxed);
     g_rate.store(sampleRate, std::memory_order_relaxed);
     g_pcm.assign(static_cast<std::size_t>(kMaxFrames) * kChannels, 0);
+    g_freeBuffers.clear();
+    g_freeBuffers.reserve(kMaxFreeBuffers);
     {
         std::lock_guard<std::mutex> lock(g_mapMutex);
         g_slots.assign(kMaxSources, SourceSlot{});
         g_byChannel.clear();
     }
     g_running.store(true, std::memory_order_release);
-    SPRZ_LOGI("per-source renderer started (rate={} Hz, cap={} sources)", sampleRate,
+    SPZR_LOGI("per-source renderer started (rate={} Hz, cap={} sources)", sampleRate,
               static_cast<int>(kMaxSources));
     return true;
 }
@@ -293,19 +361,24 @@ bool PushSourceRenderer::running() noexcept {
 
 void PushSourceRenderer::stop() noexcept {
     if (!g_running.exchange(false, std::memory_order_acq_rel)) return;
-    if (alcGetCurrentContext() != nullptr) {
-        for (auto& slot : g_slots) {
-            if (slot.born) destroy(slot);
-        }
-    }
+    std::vector<SourceSlot> retiring;
     {
         std::lock_guard<std::mutex> lock(g_mapMutex);
         g_byChannel.clear();
-        g_slots.clear();
+        retiring.swap(g_slots);
     }
+    if (alcGetCurrentContext() != nullptr) {
+        for (auto& slot : retiring) {
+            if (slot.born) destroy(slot);
+        }
+        if (!g_freeBuffers.empty()) {
+            alDeleteBuffers(static_cast<ALsizei>(g_freeBuffers.size()), g_freeBuffers.data());
+        }
+    }
+    g_freeBuffers.clear();
     g_batch.reset();
     g_pcm.clear();
-    SPRZ_LOGI("per-source renderer stopped (rendered={}, suppressed={}, dropped={}, retired={})",
+    SPZR_LOGI("per-source renderer stopped (rendered={}, suppressed={}, dropped={}, retired={})",
               static_cast<unsigned long long>(g_rendered.load()),
               static_cast<unsigned long long>(g_suppressed.load()),
               static_cast<unsigned long long>(g_dropped.load()),
@@ -314,10 +387,11 @@ void PushSourceRenderer::stop() noexcept {
 
 bool PushSourceRenderer::submit(std::uint32_t channelId, const float* samples, int frames,
                                 int channels, float gain) noexcept {
-    if (!g_running.load(std::memory_order_acquire) || samples == nullptr ||
-        frames <= 0 || channels <= 0)
+    if (!g_running.load(std::memory_order_acquire) || channelId == 0 ||
+        samples == nullptr || frames <= 0 || channels <= 0)
         return false;
-    Block* block = g_batch.producer();
+    std::size_t pos = 0;
+    Block* block = g_batch.tryAcquireProducer(pos);
     if (block == nullptr) {
         g_dropped.fetch_add(1, std::memory_order_relaxed);
         return false;
@@ -327,15 +401,18 @@ bool PushSourceRenderer::submit(std::uint32_t channelId, const float* samples, i
     block->frames = count;
     block->gain = std::isfinite(gain) ? std::clamp(gain, 0.0f, 4.0f) : 0.0f;
     const int chans = std::max(1, std::min(channels, kChannels));
+    const float invChans = 1.0f / static_cast<float>(chans);
     for (int i = 0; i < count; ++i) {
         float sum = 0.0f;
         for (int c = 0; c < chans; ++c) {
-            const float s = samples[static_cast<std::size_t>(i) * channels + c];
-            if (std::isfinite(s)) sum += s;
+            const float s = samples[static_cast<std::size_t>(i) *
+                                        static_cast<std::size_t>(channels) +
+                                    static_cast<std::size_t>(c)];
+            if (std::isfinite(s)) sum += std::clamp(s, -4.0f, 4.0f);
         }
-        block->mono[static_cast<std::size_t>(i)] = sum / static_cast<float>(chans);
+        block->mono[static_cast<std::size_t>(i)] = sum * invChans;
     }
-    g_batch.publish();
+    g_batch.publish(pos);
     g_submitted.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -426,15 +503,18 @@ void PushSourceRenderer::pumpGated(float* out, int frames, bool allowInput,
         }
 
         const int count = std::min(block->frames, maxFrames);
-        if (count > 0) {
+        ALint alreadyQueued = 0;
+        alGetSourcei(slot->source, AL_BUFFERS_QUEUED, &alreadyQueued);
+        if (count > 0 && alreadyQueued < kMaxQueuedPerSource) {
+            const float gain = std::isfinite(block->gain)
+                ? std::clamp(block->gain, 0.0f, 4.0f) : 0.0f;
             for (int i = 0; i < count * kChannels; ++i) {
-                const float v = std::clamp(
-                    block->mono[static_cast<std::size_t>(i / kChannels)] * block->gain,
-                    -1.0f, 1.0f);
+                const float raw = block->mono[static_cast<std::size_t>(i / kChannels)];
+                const float v = std::isfinite(raw)
+                    ? std::clamp(raw * gain, -1.0f, 1.0f) : 0.0f;
                 g_pcm[static_cast<std::size_t>(i)] = static_cast<short>(v * 32767.0f);
             }
-            ALuint queued = 0;
-            alGenBuffers(1, &queued);
+            const ALuint queued = acquireBuffer();
             if (queued != 0) {
                 alBufferData(queued, AL_FORMAT_STEREO16, g_pcm.data(),
                              static_cast<ALsizei>(static_cast<std::size_t>(count) * kChannels *

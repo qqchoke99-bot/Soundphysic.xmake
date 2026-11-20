@@ -1,5 +1,6 @@
 #pragma once
 
+#include "spr/AcousticEvaluator.hpp"
 #include "spr/SoundPhysicsConfig.hpp"
 
 #include <atomic>
@@ -10,10 +11,18 @@ struct FeatureSnapshot {
     bool reverb = true;
     bool echo = true;
     bool occlusion = true;
-    bool doppler = false;
+    bool doppler = true;
     bool soundOcclusion = true;
     bool occlusionVolume = true; // independent EFX module; fixed remaining-gain preset
     bool occlusionLowpass = true;
+    // Opt-in ray-traced early reflections (RT Audio, beta). Off by default: it is the
+    // one toggle that deliberately changes how the mix sounds, so SPZR behaves exactly
+    // as it does today until the user asks for it.
+    bool rtAudio = false;
+
+    constexpr spr::OcclusionModeFlags occlusionModes() const noexcept {
+        return {occlusion, soundOcclusion, occlusionLowpass, occlusionVolume};
+    }
 };
 
 // UI-thread writes; readers take a lock-free snapshot from game/audio adapters.
@@ -30,15 +39,17 @@ public:
     void setSoundOcclusion(bool value) noexcept;
     void setOcclusionVolume(bool value) noexcept;
     void setOcclusionLowpass(bool value) noexcept;
+    void setRtAudio(bool value) noexcept;
 
 private:
     std::atomic<bool> reverb_{true};
     std::atomic<bool> echo_{true};
     std::atomic<bool> occlusion_{true};
-    std::atomic<bool> doppler_{false};
+    std::atomic<bool> doppler_{true};
     std::atomic<bool> soundOcclusion_{true};
     std::atomic<bool> occlusionVolume_{true};
     std::atomic<bool> occlusionLowpass_{true};
+    std::atomic<bool> rtAudio_{false};
 };
 
 bool registerFeatureModules() noexcept;

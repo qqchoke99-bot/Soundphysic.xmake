@@ -1,5 +1,6 @@
 #pragma once
 
+#include "audio/DopplerMath.hpp"
 #include "bedrock/BedrockBlockWorld.hpp"
 #include "spr/AcousticEvaluator.hpp"
 #include "spr/RoomAcousticController.hpp"
@@ -59,6 +60,7 @@ private:
     // are gated on state changes instead of firing on every attempt.
     bool diagnosedMissingModule_ = false;
     bool diagnosedMissingSignature_ = false;
+    bool diagnosedHookRejected_ = false;
     bool announcedScanPossible_ = false;
     std::atomic<bool> haveListener_{false};
     std::atomic<void*> clientInstance_{nullptr};
@@ -71,7 +73,17 @@ private:
     std::thread watcherThread_;
     BedrockBlockWorld world_;
     spr::RoomAcousticController roomController_{};
+    audio::doppler::VelocityTracker listenerVelocity_{};
+    spr::OcclusionModeFlags lastOcclusionModes_{};
+    bool hadOcclusionModeSnapshot_ = false;
+    bool wasAnyPerSourceActive_ = false;
     bool hadValidAcousticInputs_ = false;
+    // Set once a real room has been published, so a later empty measurement can hold the
+    // last good room instead of collapsing to silence.
+    bool havePublishedRoom_ = false;
+    float lastPublishedWet_ = 0.0f;
+    bool haveLastMeasuredPos_ = false;
+    spr::Vec3 lastMeasuredPos_{};
     std::chrono::steady_clock::time_point nextMeasurement_{};
 };
 

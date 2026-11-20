@@ -6,6 +6,18 @@
 
 namespace sprbedrock::spr {
 
+// Per-band decay as a multiple of the measured room T60, in the same order as the
+// bands below: early, mid, main, cavern. OpenAlSoftEfx::applyReverbShape scales the
+// committed EAX decay time by these.
+//
+// T60 is by definition the -60 dB point, so the SLOWEST band - not the room T60 -
+// defines when a tail is actually inaudible. Anything scheduling a release (the
+// permission hold in FmodMasterEfxBridge) must wait for this multiple or it will cut a
+// band that still has audible energy left. Keep the two in sync through this constant
+// rather than by copying 1.35 into a timer.
+inline constexpr float kBandDecayMult[4] = {0.25f, 0.60f, 1.00f, 1.35f};
+inline constexpr float kLongestBandDecayMult = 1.35f;
+
 // Direct translation of upstream config/ReverbParams.java into the four
 // OpenAL EAX-reverb effect presets. Values stay in OpenAL Soft's EFX units.
 struct ReverbBand {

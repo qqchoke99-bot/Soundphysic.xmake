@@ -1,5 +1,6 @@
 #include "audio/FmodMasterEfxBridge.hpp"
 
+#include "audio/FmodChannelTap.hpp"
 #include "audio/FmodSourceTap.hpp"
 #include <dlfcn.h>
 
@@ -15,13 +16,16 @@
 #include <vector>
 
 #include "audio/FmodDspAbi.hpp"
+#include "audio/FmodLookup.hpp"
+#include <AL/alext.h>
 #include <AL/efx.h>
 #include "audio/OpenAlSoftEfx.hpp"
 #include "audio/PushSourceRenderer.hpp"
+#include "spr/EnvironmentProbe.hpp"
 #include "spr/SoundPhysicsConfig.hpp"
-#include "sprz/AcousticPermission.hpp"
-#include "sprz/Log.hpp"
-#include "sprz/SendSmoothing.hpp"
+#include "spzr/AcousticPermission.hpp"
+#include "spzr/Log.hpp"
+#include "spzr/SendSmoothing.hpp"
 
 namespace sprbedrock::audio {
 namespace {
@@ -35,12 +39,25 @@ constexpr int kChannels = 2;
 constexpr int kMaxBlockFrames = 2048;
 constexpr int kQueueSlots = 4;
 constexpr auto kFreshnessWindow = std::chrono::milliseconds(2000);
-constexpr float kMaxMixClamp = 4.0f;
+// Transparent C1-continuous soft-knee limiter (linear with unity slope up to `knee`,
+// smooth asymptote to `ceiling` < 1.0) so summing dry FMOD audio + EFX reverb/echo
+// never hard-clips Android's AAudio/OpenSLES output stage on loud stacked impacts.
+inline float softLimit(float x, float knee, float ceiling) noexcept {
+    if (!std::isfinite(x)) return 0.0f;
+    const float ax = std::abs(x);
+    if (ax <= knee) return x;
+    const float head = ceiling - knee;
+    if (head <= 1.0e-5f) return std::copysign(ceiling, x);
+    const float excess = ax - knee;
+    const float y = knee + (head * excess) / (head + excess);
+    return std::copysign(y, x);
+}
 
 struct Block {
     std::array<float, kMaxBlockFrames * kChannels> samples{};
     int frames{0};
     std::uint64_t sequence{0};
+    bool uiSilentInput{false};
 };
 
 // Single-producer / single-consumer lock-free ring. Producer never blocks.
@@ -62,6 +79,21 @@ public:
         const std::size_t r = read_.load(std::memory_order_relaxed);
         if (r == write_.load(std::memory_order_acquire)) return nullptr;
         return &blocks_[r % kQueueSlots];
+    }
+    // Consumer-only snapshot for zero-copy newest-block selection without releasing
+    // the chosen slot before mixing its samples.
+    std::size_t availableToConsume(std::size_t& outReadIndex) const noexcept {
+        const std::size_t r = read_.load(std::memory_order_relaxed);
+        const std::size_t w = write_.load(std::memory_order_acquire);
+        outReadIndex = r;
+        return w - r;
+    }
+    const Block& peekAt(std::size_t absoluteIndex) const noexcept {
+        return blocks_[absoluteIndex % kQueueSlots];
+    }
+    void releaseCount(std::size_t count) noexcept {
+        if (count == 0) return;
+        read_.store(read_.load(std::memory_order_relaxed) + count, std::memory_order_release);
     }
     void release() noexcept {
         read_.store(read_.load(std::memory_order_relaxed) + 1, std::memory_order_release);
@@ -116,6 +148,17 @@ std::atomic<float> g_roomDecay{0.0f};
 std::atomic<float> g_roomDensity{0.0f};
 std::atomic<float> g_roomGainHF{1.0f};
 std::atomic<bool> g_roomShapePending{false};
+// Ray Tracing Audio (beta) reflection shape, published from the room measurement and
+// applied on the mixer thread alongside the room shape.
+std::atomic<bool> g_reflectionShapePending{false};
+std::atomic<bool> g_reflectionEnabled{false};
+std::atomic<float> g_reflectionVisibility{0.0f};
+std::atomic<float> g_reflectionMeters{0.0f};
+// RT Audio port chamber: returns that leave the sounding space and come back from the
+// connected one. Measured per room update, applied on the mixer thread.
+std::atomic<float> g_portMeters{0.0f};
+std::atomic<float> g_portVisibility{0.0f};
+std::atomic<bool> g_portChamberActive{false};
 std::atomic<std::uint64_t> g_roomShapes{0};
 std::atomic<float> g_appliedRoomDecay{0.0f};
 std::atomic<float> g_appliedRoomDensity{0.0f};
@@ -145,9 +188,9 @@ std::atomic<std::uint64_t> g_dryBlocks{0};
 std::atomic<int> g_sampleRate{0};
 std::atomic<int> g_auxSends{0};
 
-void* g_system = nullptr;
+std::atomic<void*> g_system{nullptr};
 void* g_group = nullptr;
-void* g_dsp = nullptr;
+std::atomic<void*> g_dsp{nullptr};
 CreateDspFn g_createDsp = nullptr;
 AddDspFn g_addDsp = nullptr;
 RemoveDspFn g_removeDsp = nullptr;
@@ -175,20 +218,51 @@ bool validateAcoustics(const spr::AcousticResult& a, float& maxReverbSend) noexc
     return true;
 }
 
-void publishSilentWetBlock(int frames, std::uint64_t sequence) noexcept {
-    Block* out = g_outRing.producerSlot();
-    if (out == nullptr) return;
-    out->frames = frames;
-    out->sequence = sequence;
-    std::fill_n(out->samples.begin(), static_cast<std::size_t>(frames) * kChannels, 0.0f);
-    g_outRing.publish();
+// True when master-bus INPUT into OpenAL EFX must be muted so menu/UI audio stays
+// 100% dry while any already-ringing world reverb/echo tail in OpenAL decays naturally.
+bool isMenuInputGated(std::uint64_t nowNs, std::uint64_t& outDeltaNs) noexcept {
+    const std::uint64_t window = g_uiGateWindowNs.load(std::memory_order_relaxed);
+    const std::uint64_t lastUi = FmodSourceTap::lastUiSoundNs();
+    const std::uint64_t delta = (lastUi != 0 && nowNs >= lastUi) ? (nowNs - lastUi) : 0;
+    outDeltaNs = delta;
+    if (window == 0 || lastUi == 0 || nowNs < lastUi) return false;
+    const std::uint64_t lastWorld = FmodSourceTap::lastWorld3DSoundNs();
+    if (lastWorld > 0) {
+        if (lastWorld >= lastUi) {
+            // A 3D world sound started after the last UI click (gameplay resumed or
+            // active world next to inventory): keep input closed just long enough for
+            // the dry UI click transient to finish, then reopen smoothly.
+            constexpr std::uint64_t kPostResumeClickNs = 220'000'000ULL;
+            return delta <= std::min(window, kPostResumeClickNs);
+        }
+        // Already-playing continuous 3D world stream (such as a Jukebox music disc,
+        // waterfall, or portal whose single playSound fired before the UI click):
+        // keep input strictly muted for the FULL post-UI guard (>= 750 ms) so every
+        // menu/UI click, slider, and screen transition finishes 100% dry, and only
+        // reopen once an unpaused explicit-3D channel tap proves sustained audible
+        // world audio after that guard. Main menu, silent/2D-only pause or settings
+        // screens, 2D menu/game music, and paused singleplayer channels never update
+        // lastActiveAudioNs(), so all menus remain 100% gated for the full session.
+        constexpr std::uint64_t kMinPostUiStreamGuardNs = 750'000'000ULL;
+        const std::uint64_t streamGuardNs = std::max(window, kMinPostUiStreamGuardNs);
+        const std::uint64_t lastStream3D = FmodChannelTap::lastActiveAudioNs();
+        if (delta > streamGuardNs && lastStream3D > lastUi &&
+            (lastStream3D - lastUi) > streamGuardNs) {
+            return false;
+        }
+        // Inside pause/settings/menu screen (zero 3D world audio since UI interaction):
+        // hold EFX input closed across the menu session while prior cave reverb decays.
+        constexpr std::uint64_t kMenuSessionHoldNs = 60'000'000'000ULL;
+        return delta <= std::max(window, kMenuSessionHoldNs);
+    }
+    return delta <= window;
 }
 
 void workerLoop() noexcept {
     OpenAlSoftEfx efx;
     const int rate = g_sampleRate.load(std::memory_order_acquire);
     if (!efx.initializeLoopback(rate)) {
-        SPRZ_LOGW("EFX bridge: loopback init failed at {} Hz; master DSP stays dry",
+        SPZR_LOGW("EFX bridge: loopback init failed at {} Hz; master DSP stays dry",
                   static_cast<int>(rate));
         g_workerReady.store(false, std::memory_order_release);
         g_dryOnly.store(true, std::memory_order_release);
@@ -199,7 +273,7 @@ void workerLoop() noexcept {
 
     ALCcontext* previous = efx.makeCurrent();
     if (alcGetCurrentContext() != efx.context()) {
-        SPRZ_LOGW("EFX bridge: the loopback context is not current on the worker thread; "
+        SPZR_LOGW("EFX bridge: the loopback context is not current on the worker thread; "
                   "staying dry");
         efx.restoreCurrent(previous);
         efx.shutdown();
@@ -210,19 +284,19 @@ void workerLoop() noexcept {
     }
 
     spr::SoundPhysicsConfig config;
-    const bool bandsOk = efx.configureReverbBands(config);
+    const bool bandsOk = efx.configureLoopbackVoicing(config);
     const bool perSource = PushSourceRenderer::start(efx.outputRate());
-    SPRZ_LOGI("per-source renderer: {} (cap={} sources)", perSource ? "enabled" : "disabled",
+    SPZR_LOGI("per-source renderer: {} (cap={} sources)", perSource ? "enabled" : "disabled",
               static_cast<int>(PushSourceRenderer::kMaxSources));
     if (!bandsOk)
-        SPRZ_LOGW("EFX bridge: reverb bands rejected; staying on configured slot state");
+        SPZR_LOGW("EFX bridge: reverb bands rejected; staying on configured slot state");
 
     ALuint source = 0;
     ALuint muteDirect = 0;
     alGenSources(1, &source);
     alGenFilters(1, &muteDirect);
     if (source == 0 || muteDirect == 0) {
-        SPRZ_LOGW("EFX bridge: loopback source/filter allocation failed; staying dry");
+        SPZR_LOGW("EFX bridge: loopback source/filter allocation failed; staying dry");
         if (muteDirect != 0) alDeleteFilters(1, &muteDirect);
         if (source != 0) alDeleteSources(1, &source);
         if (PushSourceRenderer::running()) PushSourceRenderer::stop();
@@ -250,7 +324,7 @@ void workerLoop() noexcept {
     auto renderSamples = reinterpret_cast<void (*)(ALCdevice*, ALCvoid*, ALCsizei)>(
         alcGetProcAddress(efx.device(), "alcRenderSamplesSOFT"));
     if (renderSamples == nullptr) {
-        SPRZ_LOGW("EFX bridge: alcRenderSamplesSOFT unavailable; staying dry");
+        SPZR_LOGW("EFX bridge: alcRenderSamplesSOFT unavailable; staying dry");
         alSourceStop(source);
         alSourcei(source, AL_DIRECT_FILTER, AL_FILTER_NULL);
         alDeleteFilters(1, &muteDirect);
@@ -276,21 +350,31 @@ void workerLoop() noexcept {
 
     g_workerReady.store(true, std::memory_order_release);
     g_dryOnly.store(false, std::memory_order_release);
-    SPRZ_LOGI("OpenAL Soft EFX master DSP ready (rate={} Hz, auxSends={}, loopback={}, defaultSilent=true)",
+    SPZR_LOGI("OpenAL Soft EFX master DSP ready (rate={} Hz, auxSends={}, loopback={}, defaultSilent=true)",
               efx.outputRate(), efx.maxAuxiliarySends(), efx.isLoopback());
-    SPRZ_LOGI("EFX send wiring: wired={} reverbSend={} echoSend={} error=0x{:x}", wired,
+    SPZR_LOGI("EFX send wiring: wired={} reverbSend={} echoSend={} error=0x{:x}", wired,
               wiring.reverbSendIndex, wiring.echoSendIndex,
               static_cast<unsigned>(wiring.lastError));
     if (!wired || wiring.reverbSendIndex < 0)
-        SPRZ_LOGW("EFX bridge: loopback source is not connected to the reverb slot");
+        SPZR_LOGW("EFX bridge: loopback source is not connected to the reverb slot");
 
-    std::vector<ALuint> queued;
-    queued.reserve(8);
+    constexpr std::size_t kMaxLoopbackQueuedBuffers = 12;
+    const bool useFloat32 = (alIsExtensionPresent("AL_EXT_float32") == AL_TRUE);
+    std::vector<ALuint> freeBuffers;
+    freeBuffers.reserve(kMaxLoopbackQueuedBuffers);
+    std::size_t liveQueued = 0;
     std::vector<float> rendered(static_cast<std::size_t>(kMaxBlockFrames) * kChannels, 0.0f);
+    std::vector<float> floatInput(static_cast<std::size_t>(kMaxBlockFrames) * kChannels, 0.0f);
     std::vector<short> pcm(static_cast<std::size_t>(kMaxBlockFrames) * kChannels, 0);
     std::array<float, 4> smoothedReverbSend{};
     float smoothedEchoSend = 0.0f;
-    sprz::audio::AcousticPermission permission;
+    float prevMixGain = 0.0f;
+    float dryRmsEnv = 0.0f;
+    float wetRmsEnv = 0.0f;
+    float autoLevelGain = 1.0f;
+    float menuHoldSeconds = 0.0f;
+    float menuTailGain = 1.0f;
+    spzr::audio::AcousticPermission permission;
     bool pendingShapeDeferred = false;
     float deferredDecay = 0.0f;
     float deferredDensity = 0.0f;
@@ -309,6 +393,21 @@ void workerLoop() noexcept {
             continue;
         }
 
+        // Evaluate UI/menu input gate BEFORE stepping AcousticPermission or routing
+        // sends: menu/UI audio never enters Reverb or Echo, while any already-ringing
+        // world reverb tail from before opening the menu decays out naturally instead
+        // of being hard-cut mid-tail.
+        const std::uint64_t nowNs = FmodSourceTap::nowMonotonicNs();
+        std::uint64_t uiDeltaNs = 0;
+        const bool uiRecent = isMenuInputGated(nowNs, uiDeltaNs);
+        const bool uiGated = uiRecent || in->uiSilentInput;
+        g_uiGateLastDeltaNs.store(uiDeltaNs, std::memory_order_relaxed);
+        g_uiGateEvaluations.fetch_add(1, std::memory_order_relaxed);
+        g_uiGateActive.store(uiGated, std::memory_order_relaxed);
+        if (uiGated) {
+            g_uiGateBlocks.fetch_add(1, std::memory_order_relaxed);
+        }
+
         const auto now = std::chrono::steady_clock::now();
         spr::AcousticResult acoustics{};
         bool fresh = false;
@@ -325,64 +424,70 @@ void workerLoop() noexcept {
         const bool reverbOn = g_reverb.load(std::memory_order_relaxed);
         const bool echoOn = g_echo.load(std::memory_order_relaxed);
         const float rawWet = g_wet.load(std::memory_order_relaxed);
-        const float baseWet = std::isfinite(rawWet) ? std::clamp(rawWet, 0.0f, 0.8f) : 0.0f;
+        const float baseWet = std::isfinite(rawWet) ? std::clamp(rawWet, 0.0f, 0.85f) : 0.0f;
+        // Balanced wet scaling: audible, natural spatial bloom across houses and caves
+        // without pushing overall game audio volume up inside large resonant caverns.
+        const float reverbMix =
+            baseWet > 1.0e-5f ? std::clamp(0.38f + 0.50f * baseWet, 0.0f, 0.88f) : 0.0f;
 
         const bool reverbAllowed =
-            valid && reverbOn && baseWet > 1.0e-5f && reverbEnergy > 1.0e-5f;
+            !uiGated && valid && reverbOn && baseWet > 1.0e-5f && reverbEnergy > 1.0e-5f;
         const bool echoAllowed =
-            valid && echoOn && acoustics.echoSendGain > 1.0e-5f;
+            !uiGated && valid && echoOn && acoustics.echoSendGain > 1.0e-5f;
         const bool allowed = reverbAllowed || echoAllowed;
 
         const float dt = rate > 0 ? static_cast<float>(frames) / static_cast<float>(rate) : 0.01f;
         const double nowSeconds = std::chrono::duration<double>(now.time_since_epoch()).count();
+        // While live world acoustics are fresh and valid (e.g. stepping out of a huge
+        // cave mouth into open air), let the previously accumulated room tail decay for
+        // up to its full measured T60 (up to 30.0 s) while blocking all new outdoor
+        // input. When measurements expire or the world unloads (!valid), enforce the
+        // strict 3.0 s bounded fail-close tail + 200 ms fade to exact zero.
+        //
+        // The hold must outlast the SLOWEST band, not the room T60. The bands decay at
+        // 0.25/0.60/1.00/1.35 x T60, and T60 is only the -60 dB point, so releasing at
+        // 1.15 x T60 started the fade while the cavern band still sat at -51 dB - an
+        // audible tail cut off by a timer. 1.45x puts every band under the floor with a
+        // little headroom before the 200 ms fade, so the fade now happens in silence and
+        // is never heard as an ending.
+        constexpr double kTailReleaseMult =
+            static_cast<double>(spr::kLongestBandDecayMult) + 0.10;
+        const double tailHoldSeconds = (valid && !uiGated)
+            ? std::clamp(static_cast<double>(efx.roomDecay()) * kTailReleaseMult,
+                         spzr::audio::AcousticPermission::kTailSeconds,
+                         spzr::audio::AcousticPermission::kMaxTailSeconds)
+            : spzr::audio::AcousticPermission::kTailSeconds;
         const float outputPerm = (reverbOn || echoOn)
-            ? permission.step(allowed, nowSeconds, dt)
+            ? permission.step(allowed, nowSeconds, dt, tailHoldSeconds)
             : (permission.reset(), 0.0f);
 
         g_inputPermitted.store(permission.inputAllowed, std::memory_order_relaxed);
         g_tailActive.store(permission.tailActive, std::memory_order_relaxed);
         g_outputPermission.store(outputPerm, std::memory_order_relaxed);
 
-        // Unqueue finished streaming buffers every block to keep memory bounded.
+        // Unqueue and recycle finished streaming buffers every block (zero per-block
+        // OpenAL buffer-table allocation churn and strictly bounded memory).
         ALint doneCount = 0;
         alGetSourcei(source, AL_BUFFERS_PROCESSED, &doneCount);
-        while (doneCount-- > 0 && !queued.empty()) {
+        while (doneCount-- > 0) {
             ALuint finished = 0;
             alSourceUnqueueBuffers(source, 1, &finished);
-            if (finished != 0) alDeleteBuffers(1, &finished);
-            queued.erase(queued.begin());
+            if (liveQueued > 0) --liveQueued;
+            if (finished != 0) {
+                if (freeBuffers.size() < kMaxLoopbackQueuedBuffers) {
+                    freeBuffers.push_back(finished);
+                } else {
+                    alDeleteBuffers(1, &finished);
+                }
+            }
         }
-
-        // Evaluate UI/menu gate before routing any sends so UI clicks never excite
-        // reverb or echo, regardless of surrounding world acoustics.
-        const std::uint64_t window = g_uiGateWindowNs.load(std::memory_order_relaxed);
-        const std::uint64_t lastUi = FmodSourceTap::lastUiSoundNs();
-        const std::uint64_t nowNs = FmodSourceTap::nowMonotonicNs();
-        g_uiGateLastDeltaNs.store(lastUi != 0 && nowNs >= lastUi ? nowNs - lastUi : 0,
-                                  std::memory_order_relaxed);
-        g_uiGateEvaluations.fetch_add(1, std::memory_order_relaxed);
-        const bool uiRecent = lastUi != 0 && nowNs >= lastUi && (nowNs - lastUi) <= window;
-        g_uiGateActive.store(uiRecent, std::memory_order_relaxed);
-
-        if (uiRecent) {
-            efx.applySilentSends(source);
-            alSourcei(source, AL_DIRECT_FILTER, static_cast<ALint>(muteDirect));
-            g_uiGateBlocks.fetch_add(1, std::memory_order_relaxed);
-            g_lastReverbSend.store(0.0f, std::memory_order_relaxed);
-            g_lastEchoSend.store(0.0f, std::memory_order_relaxed);
-            if (PushSourceRenderer::running())
-                PushSourceRenderer::pumpGated(rendered.data(), frames, false, false, false, 0.0f);
-            std::fill_n(rendered.begin(), static_cast<std::size_t>(frames) * kChannels, 0.0f);
-            renderSamples(efx.device(), rendered.data(), frames);
-            publishSilentWetBlock(frames, in->sequence);
-            g_inRing.release();
-            g_processed.fetch_add(1, std::memory_order_relaxed);
-            continue;
-        }
+        ALint hwQueued = 0;
+        alGetSourcei(source, AL_BUFFERS_QUEUED, &hwQueued);
+        if (hwQueued >= 0) liveQueued = static_cast<std::size_t>(hwQueued);
 
         // Capture any newly published room shape; commit to OpenAL slots only while
-        // reverb input is actively permitted so decaying tails after exit are never
-        // reshaped or truncated.
+        // reverb input is actively permitted so decaying tails (including when opening
+        // the pause menu or walking outdoors) are never reshaped or truncated.
         if (g_roomShapePending.exchange(false, std::memory_order_acq_rel)) {
             deferredDecay = g_roomDecay.load(std::memory_order_relaxed);
             deferredDensity = g_roomDensity.load(std::memory_order_relaxed);
@@ -392,6 +497,30 @@ void workerLoop() noexcept {
                 g_appliedRoomDecay.store(0.0f, std::memory_order_relaxed);
                 g_appliedRoomDensity.store(0.0f, std::memory_order_relaxed);
             }
+        }
+        // Ray Tracing Audio (beta): reflection cluster shape follows the measured
+        // early-return pattern. Applied on the same mixer thread and the same
+        // reverbAllowed gate as the room shape, so a paused or gated bridge never
+        // reshapes a tail that is already decaying.
+        {
+            const bool rtOn = g_reflectionEnabled.load(std::memory_order_relaxed);
+            const bool pending =
+                g_reflectionShapePending.exchange(false, std::memory_order_acq_rel);
+            if (pending || rtOn != efx.reflectionShapeActive()) {
+                efx.applyReflectionShape(
+                    rtOn && reverbAllowed,
+                    g_reflectionVisibility.load(std::memory_order_relaxed),
+                    g_reflectionMeters.load(std::memory_order_relaxed));
+            }
+            // Port chamber shares the same gate: a paused or gated bridge must not
+            // reshape a return that is already in flight.
+            if (pending || rtOn != efx.portChamberActive()) {
+                efx.applyPortChamber(
+                    rtOn && reverbAllowed,
+                    g_portMeters.load(std::memory_order_relaxed),
+                    g_portVisibility.load(std::memory_order_relaxed));
+            }
+            g_portChamberActive.store(efx.portChamberActive(), std::memory_order_relaxed);
         }
         if (pendingShapeDeferred && reverbAllowed) {
             if (efx.applyReverbShape(deferredDecay, deferredDensity, deferredGainHF)) {
@@ -404,30 +533,47 @@ void workerLoop() noexcept {
         if (allowed) {
             // Queue the incoming block into the wet-only loopback source only when
             // input permission is granted; during silent/tail states no new game
-            // audio enters the OpenAL source queue at all.
-            for (int i = 0; i < frames * kChannels; ++i) {
-                const float raw = in->samples[static_cast<std::size_t>(i)];
-                const float v = std::isfinite(raw) ? std::clamp(raw, -1.0f, 1.0f) : 0.0f;
-                pcm[static_cast<std::size_t>(i)] = static_cast<short>(v * 32767.0f);
-            }
+            // audio enters the OpenAL source queue at all. Stream float32 directly
+            // with gentle input headroom so stacked loud transient sounds never clip
+            // on entry to the EAX reverb FDN or Echo delay line.
+            const std::size_t sampleCount = static_cast<std::size_t>(frames) * kChannels;
             ALuint queueBuffer = 0;
-            alGenBuffers(1, &queueBuffer);
+            if (liveQueued < kMaxLoopbackQueuedBuffers) {
+                if (!freeBuffers.empty()) {
+                    queueBuffer = freeBuffers.back();
+                    freeBuffers.pop_back();
+                } else {
+                    alGenBuffers(1, &queueBuffer);
+                }
+            }
             if (queueBuffer != 0) {
-                alBufferData(queueBuffer, AL_FORMAT_STEREO16, pcm.data(),
-                             static_cast<ALsizei>(
-                                 static_cast<std::size_t>(frames) * kChannels * sizeof(short)),
-                             efx.outputRate());
+                if (useFloat32) {
+                    for (std::size_t i = 0; i < sampleCount; ++i) {
+                        floatInput[i] = softLimit(in->samples[i], 0.80f, 0.97f);
+                    }
+                    alBufferData(queueBuffer, AL_FORMAT_STEREO_FLOAT32, floatInput.data(),
+                                 static_cast<ALsizei>(sampleCount * sizeof(float)),
+                                 efx.outputRate());
+                } else {
+                    for (std::size_t i = 0; i < sampleCount; ++i) {
+                        const float v = softLimit(in->samples[i], 0.80f, 0.97f);
+                        pcm[i] = static_cast<short>(v * 32767.0f);
+                    }
+                    alBufferData(queueBuffer, AL_FORMAT_STEREO16, pcm.data(),
+                                 static_cast<ALsizei>(sampleCount * sizeof(short)),
+                                 efx.outputRate());
+                }
                 alSourceQueueBuffers(source, 1, &queueBuffer);
                 if (const ALenum queueError = alGetError(); queueError != AL_NO_ERROR) {
                     static bool warnedQueue = false;
                     if (!warnedQueue) {
                         warnedQueue = true;
-                        SPRZ_LOGW("EFX bridge: loopback buffer queue failed (0x{:x})",
+                        SPZR_LOGW("EFX bridge: loopback buffer queue failed (0x{:x})",
                                   static_cast<unsigned>(queueError));
                     }
                     alDeleteBuffers(1, &queueBuffer);
                 } else {
-                    queued.push_back(queueBuffer);
+                    ++liveQueued;
                 }
             }
             ALint state = 0;
@@ -439,10 +585,10 @@ void workerLoop() noexcept {
                     smoothedReverbSend[i] = 0.0f;
                 } else {
                     const float target = reverbAllowed
-                        ? std::clamp(acoustics.sendGain[i] * baseWet, 0.0f, 1.0f)
+                        ? std::clamp(acoustics.sendGain[i] * reverbMix, 0.0f, 1.0f)
                         : 0.0f;
                     smoothedReverbSend[i] =
-                        sprz::audio::smoothSend(smoothedReverbSend[i], target, dt);
+                        spzr::audio::smoothSend(smoothedReverbSend[i], target, dt);
                 }
                 acoustics.sendGain[i] = smoothedReverbSend[i];
             }
@@ -452,7 +598,7 @@ void workerLoop() noexcept {
                 const float echoTarget = echoAllowed
                     ? std::clamp(acoustics.echoSendGain, 0.0f, 1.0f)
                     : 0.0f;
-                smoothedEchoSend = sprz::audio::smoothSend(smoothedEchoSend, echoTarget, dt);
+                smoothedEchoSend = spzr::audio::smoothSend(smoothedEchoSend, echoTarget, dt);
             }
             acoustics.echoSendGain = smoothedEchoSend;
             // Direct dry path on the loopback source always stays at zero; per-source
@@ -476,37 +622,125 @@ void workerLoop() noexcept {
             smoothedEchoSend = 0.0f;
             g_lastReverbSend.store(0.0f, std::memory_order_relaxed);
             g_lastEchoSend.store(0.0f, std::memory_order_relaxed);
-            g_failClosedBlocks.fetch_add(1, std::memory_order_relaxed);
+            if (!uiGated) {
+                g_failClosedBlocks.fetch_add(1, std::memory_order_relaxed);
+            }
         }
 
         // Pump per-source channels BEFORE rendering so permitted channel sends feed
         // this block's EFX render and gated channels are drained silently.
         if (PushSourceRenderer::running()) {
             PushSourceRenderer::pumpGated(rendered.data(), frames, allowed,
-                                          reverbOn && baseWet > 1.0e-5f, echoOn,
-                                          reverbOn ? baseWet : 0.0f);
+                                          reverbAllowed, echoAllowed,
+                                          reverbAllowed ? baseWet : 0.0f);
         }
 
         // Advance the loopback mixer every block so accumulated tails drain cleanly,
         // buffer queues flush, and re-entry never replays stale effect memory.
-        std::fill_n(rendered.begin(), static_cast<std::size_t>(frames) * kChannels, 0.0f);
+        const std::size_t count = static_cast<std::size_t>(frames) * kChannels;
+        std::fill_n(rendered.begin(), count, 0.0f);
         renderSamples(efx.device(), rendered.data(), frames);
+
+        // Smooth distortion-free RMS level guard for sustained loud audio in large
+        // caves: transparent (gain = 1.0) on normal footsteps and decaying tails, while
+        // preventing multi-second FDN accumulation from boosting overall game volume
+        // when dense action/waterfalls/mining feed all 4 reverb bands continuously.
+        double drySq = 0.0;
+        double wetSq = 0.0;
+        if (allowed) {
+            for (std::size_t i = 0; i < count; ++i) {
+                const float d = std::isfinite(in->samples[i]) ? in->samples[i] : 0.0f;
+                drySq += static_cast<double>(d) * d;
+            }
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            const float w = std::isfinite(rendered[i]) ? rendered[i] : 0.0f;
+            wetSq += static_cast<double>(w) * w;
+        }
+        const float blockDryRms =
+            count > 0 ? static_cast<float>(std::sqrt(drySq / static_cast<double>(count))) : 0.0f;
+        const float blockWetRms =
+            count > 0 ? static_cast<float>(std::sqrt(wetSq / static_cast<double>(count))) : 0.0f;
+        const float dryTau = blockDryRms > dryRmsEnv ? 0.045f : 0.42f;
+        const float wetTau = blockWetRms > wetRmsEnv ? 0.025f : 0.20f;
+        dryRmsEnv += (blockDryRms - dryRmsEnv) * std::clamp(1.0f - std::exp(-dt / dryTau), 0.0f, 1.0f);
+        wetRmsEnv += (blockWetRms - wetRmsEnv) * std::clamp(1.0f - std::exp(-dt / wetTau), 0.0f, 1.0f);
+        if (!std::isfinite(dryRmsEnv)) dryRmsEnv = 0.0f;
+        if (!std::isfinite(wetRmsEnv)) wetRmsEnv = 0.0f;
+        if (!std::isfinite(autoLevelGain)) autoLevelGain = 1.0f;
+        //   * Free-decaying reverb tails and discrete echo repeats up to 0.060 RMS
+        //     (-24.4 dBFS) pass at exact unity gain (1.0) with zero compression, zero
+        //     upward swell on note-off, and zero pumping all the way across 30 s decays.
+        //   * During dense continuous loud game audio, sustained wet RMS is held at
+        //     <= ~0.48 * dry RMS (~ -6.4 dB below dry -> total dry+wet loudness rise
+        //     <= ~+1.2..+1.5 dB even in huge 30 s caverns, strictly clip-free).
+        //   * While pause/menu fade is active (uiGated), autoLevelGain never ramps up so
+        //     the pre-menu reverb tail decays strictly monotonically to zero.
+        const float maxWetRms = std::clamp(0.46f * dryRmsEnv, 0.060f, 0.165f);
+        float targetAutoGain = (wetRmsEnv > maxWetRms && wetRmsEnv > 1.0e-5f)
+            ? std::clamp(maxWetRms / wetRmsEnv, 0.10f, 1.0f)
+            : 1.0f;
+        if (uiGated) {
+            targetAutoGain = std::min(targetAutoGain, autoLevelGain);
+        }
+        const float gainTau = targetAutoGain < autoLevelGain ? 0.020f : 0.26f;
+        autoLevelGain += (targetAutoGain - autoLevelGain) *
+                         std::clamp(1.0f - std::exp(-dt / gainTau), 0.0f, 1.0f);
+
+        // Smooth natural tail fade when opening the game/pause menu: let pre-menu room
+        // reverb ring completely unattenuated for the first 0.25 s (so quick inventory
+        // clicks never dip cave ambience and menu open never cuts abruptly), then glide
+        // smoothly via a raised-cosine curve to exact 0.0 by 1.65 s so even ultra-long
+        // cathedral caves melt away naturally behind the pause screen. Menu sounds
+        // themselves are zero-gated at input from sample 0 and never enter EFX.
+        if (uiGated) {
+            menuHoldSeconds = std::min(menuHoldSeconds + dt, 10.0f);
+            constexpr float kMenuNaturalHold = 0.25f;
+            constexpr float kMenuCosineFade = 1.40f;
+            if (menuHoldSeconds <= kMenuNaturalHold) {
+                menuTailGain = 1.0f;
+            } else if (menuHoldSeconds >= kMenuNaturalHold + kMenuCosineFade) {
+                menuTailGain = 0.0f;
+            } else {
+                const float u = (menuHoldSeconds - kMenuNaturalHold) / kMenuCosineFade;
+                menuTailGain = 0.5f * (1.0f + std::cos(3.14159265f * u));
+            }
+        } else {
+            menuHoldSeconds = 0.0f;
+            const float recover = std::clamp(dt / 0.055f, 0.0f, 1.0f);
+            menuTailGain = std::min(1.0f, menuTailGain + recover);
+        }
+
+        const float curMixGain =
+            std::clamp(outputPerm * autoLevelGain * menuTailGain, 0.0f, 1.0f);
 
         Block* out = g_outRing.producerSlot();
         if (out != nullptr) {
             out->frames = frames;
             out->sequence = in->sequence;
-            const std::size_t count = static_cast<std::size_t>(frames) * kChannels;
-            if (outputPerm <= 0.0f) {
+            out->uiSilentInput = false;
+            if (curMixGain <= 0.0f && prevMixGain <= 0.0f) {
                 std::fill_n(out->samples.begin(), count, 0.0f);
             } else {
-                for (std::size_t i = 0; i < count; ++i) {
-                    const float sample = rendered[i];
-                    out->samples[i] = std::isfinite(sample) ? sample * outputPerm : 0.0f;
+                // Sample-accurate linear gain ramp across the block prevents any step or
+                // zipper noise during menu-open fades, room exits, or level guarding.
+                const float invFrames = frames > 1 ? 1.0f / static_cast<float>(frames) : 1.0f;
+                const float deltaGain = (curMixGain - prevMixGain) * invFrames;
+                float g = prevMixGain;
+                for (int f = 0; f < frames; ++f) {
+                    g += deltaGain;
+                    const float gain = std::clamp(g, 0.0f, 1.0f);
+                    const std::size_t base = static_cast<std::size_t>(f) * kChannels;
+                    for (int ch = 0; ch < kChannels; ++ch) {
+                        const float sample = rendered[base + static_cast<std::size_t>(ch)];
+                        out->samples[base + static_cast<std::size_t>(ch)] =
+                            std::isfinite(sample) ? softLimit(sample * gain, 0.24f, 0.36f) : 0.0f;
+                    }
                 }
             }
             g_outRing.publish();
         }
+        prevMixGain = curMixGain;
 
         g_inRing.release();
         g_processed.fetch_add(1, std::memory_order_relaxed);
@@ -522,7 +756,10 @@ void workerLoop() noexcept {
         alSourceUnqueueBuffers(source, 1, &buf);
         if (buf != 0) alDeleteBuffers(1, &buf);
     }
-    queued.clear();
+    if (!freeBuffers.empty()) {
+        alDeleteBuffers(static_cast<ALsizei>(freeBuffers.size()), freeBuffers.data());
+        freeBuffers.clear();
+    }
     alDeleteFilters(1, &muteDirect);
     alDeleteSources(1, &source);
     efx.restoreCurrent(previous);
@@ -551,21 +788,18 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
     if (channels != kChannels || frames == 0 || frames > kMaxBlockFrames ||
         g_dryOnly.load(std::memory_order_acquire)) return 0;
 
-    // UI sound bypass: flush pending wet blocks and preserve dry menu audio verbatim.
-    const std::uint64_t lastUi = FmodSourceTap::lastUiSoundNs();
-    const std::uint64_t nowNs = FmodSourceTap::nowMonotonicNs();
-    const std::uint64_t uiWindow = g_uiGateWindowNs.load(std::memory_order_relaxed);
-    if (lastUi != 0 && nowNs >= lastUi && nowNs - lastUi <= uiWindow) {
-        Block* stale = g_outRing.consumerSlot();
-        while (stale != nullptr) {
-            g_outRing.release();
-            stale = g_outRing.consumerSlot();
-        }
+    // UI/menu input gate: NEVER feed menu audio into OpenAL EFX (send zeroed input
+    // instead so menu clicks/sliders/music stay 100% dry), while continuing to advance
+    // and sum the already-ringing OpenAL wet return so any pre-menu world reverb fades
+    // out naturally instead of cutting off abruptly.
+    std::uint64_t unusedDeltaNs = 0;
+    const bool uiSilentInput = isMenuInputGated(FmodSourceTap::nowMonotonicNs(), unusedDeltaNs);
+    if (uiSilentInput) {
         g_uiCallbackBypassBlocks.fetch_add(1, std::memory_order_relaxed);
-        return 0;
     }
 
     const int frameCount = static_cast<int>(frames);
+    const std::size_t sampleCount = static_cast<std::size_t>(frameCount) * kChannels;
     const std::uint64_t callbackSequence =
         g_callbackSequence.fetch_add(1, std::memory_order_relaxed) + 1;
     Block* slot = g_inRing.producerSlot();
@@ -575,33 +809,52 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
     }
     slot->frames = frameCount;
     slot->sequence = callbackSequence;
-    std::copy_n(in, static_cast<std::size_t>(frameCount) * kChannels, slot->samples.begin());
+    slot->uiSilentInput = uiSilentInput;
+    if (uiSilentInput) {
+        std::fill_n(slot->samples.begin(), sampleCount, 0.0f);
+    } else {
+        std::copy_n(in, sampleCount, slot->samples.begin());
+    }
     g_inRing.publish();
 
     // Drain ready wet outputs and select the newest bounded block matching frameCount.
-    // Because `out` already holds untouched dry `in`, adding at most one pure-wet block
-    // never duplicates, delays, or drops dry game audio.
-    const Block* selected = nullptr;
-    Block* done = g_outRing.consumerSlot();
-    while (done != nullptr) {
-        const bool notFuture = done->sequence <= callbackSequence;
+    // Keep the chosen output slot held (unreleased) until its samples finish mixing so
+    // the worker thread can never overwrite it mid-block on multi-core devices.
+    std::size_t readBase = 0;
+    const std::size_t readyCount =
+        std::min(g_outRing.availableToConsume(readBase), static_cast<std::size_t>(kQueueSlots));
+    bool haveSelected = false;
+    std::size_t selectedOffset = 0;
+    for (std::size_t idx = 0; idx < readyCount; ++idx) {
+        const Block& cand = g_outRing.peekAt(readBase + idx);
+        const bool notFuture = cand.sequence <= callbackSequence;
         const bool bounded = notFuture &&
-            callbackSequence - done->sequence < static_cast<std::uint64_t>(kQueueSlots);
-        if (bounded && done->frames == frameCount) {
-            selected = done;
+            callbackSequence - cand.sequence < static_cast<std::uint64_t>(kQueueSlots);
+        if (bounded && cand.frames == frameCount) {
+            selectedOffset = idx;
+            haveSelected = true;
         }
-        g_outRing.release();
-        done = g_outRing.consumerSlot();
     }
-    if (selected != nullptr) {
-        const std::size_t count = static_cast<std::size_t>(frameCount) * kChannels;
-        for (std::size_t i = 0; i < count; ++i) {
-            const float wetSample = selected->samples[i];
+    if (haveSelected) {
+        // Release superseded older blocks first, hold selectedOffset while reading,
+        // then release selectedOffset (and any discarded trailing blocks) after mixing.
+        g_outRing.releaseCount(selectedOffset);
+        const Block& selected = g_outRing.peekAt(readBase + selectedOffset);
+        for (std::size_t i = 0; i < sampleCount; ++i) {
+            const float drySample = std::isfinite(out[i]) ? out[i] : 0.0f;
+            const float wetSample = selected.samples[i];
             if (wetSample != 0.0f && std::isfinite(wetSample)) {
-                out[i] = std::clamp(out[i] + wetSample, -kMaxMixClamp, kMaxMixClamp);
+                out[i] = softLimit(drySample + wetSample, 0.88f, 0.99f);
+            } else if (!std::isfinite(out[i])) {
+                out[i] = 0.0f;
             }
         }
+        g_outRing.releaseCount(readyCount - selectedOffset);
     } else {
+        g_outRing.releaseCount(readyCount);
+        for (std::size_t i = 0; i < sampleCount; ++i) {
+            if (!std::isfinite(out[i])) out[i] = 0.0f;
+        }
         g_dryBlocks.fetch_add(1, std::memory_order_relaxed);
     }
     (void)state;
@@ -615,22 +868,23 @@ Result createCallback(DspState* state) noexcept {
 }
 
 bool resolveFmod() noexcept {
-    void* library = dlopen("libfmod.so", RTLD_NOW | RTLD_NOLOAD);
-    if (library == nullptr) return false;
-    g_createDsp = reinterpret_cast<CreateDspFn>(dlsym(library, kCreateDspSym));
-    g_addDsp = reinterpret_cast<AddDspFn>(dlsym(library, kAddDspSym));
-    g_removeDsp = reinterpret_cast<RemoveDspFn>(dlsym(library, kRemoveDspSym));
-    g_releaseDsp = reinterpret_cast<ReleaseDspFn>(dlsym(library, kReleaseDspSym));
-    g_lockDsp = reinterpret_cast<LockDspFn>(dlsym(library, kLockSym));
-    g_unlockDsp = reinterpret_cast<UnlockDspFn>(dlsym(library, kUnlockSym));
-    dlclose(library);
+    if (!spzr::audio::fmod_lookup::isModuleLoaded("libfmod.so")) return false;
+    auto resolve = [](const char* name) -> void* {
+        return spzr::audio::fmod_lookup::resolveModuleSymbol(name, "libfmod.so");
+    };
+    g_createDsp = reinterpret_cast<CreateDspFn>(resolve(kCreateDspSym));
+    g_addDsp = reinterpret_cast<AddDspFn>(resolve(kAddDspSym));
+    g_removeDsp = reinterpret_cast<RemoveDspFn>(resolve(kRemoveDspSym));
+    g_releaseDsp = reinterpret_cast<ReleaseDspFn>(resolve(kReleaseDspSym));
+    g_lockDsp = reinterpret_cast<LockDspFn>(resolve(kLockSym));
+    g_unlockDsp = reinterpret_cast<UnlockDspFn>(resolve(kUnlockSym));
     return g_createDsp != nullptr && g_addDsp != nullptr;
 }
 
 DspDescription makeMasterDescription() noexcept {
     DspDescription description{};
     description.pluginSdkVersion = kPluginSdkVersion;
-    std::strncpy(description.name, "SPRZ Master EFX", 31);
+    std::strncpy(description.name, "SPZR Master EFX", 31);
     description.version = 1;
     description.numInputBuffers = 1;
     description.numOutputBuffers = 1;
@@ -650,19 +904,24 @@ bool attachDsp(void* system, void* group) noexcept {
 
     if (created != 0 || added != 0 || dsp == nullptr) {
         if (dsp != nullptr && g_releaseDsp != nullptr) g_releaseDsp(dsp);
-        SPRZ_LOGW("EFX bridge: master DSP attach failed (create={}, add={})",
+        SPZR_LOGW("EFX bridge: master DSP attach failed (create={}, add={})",
                   static_cast<int>(created), static_cast<int>(added));
         return false;
     }
-    g_dsp = dsp;
     g_group = group;
+    g_dsp.store(dsp, std::memory_order_release);
     return true;
 }
 
 } // namespace
 
 void FmodMasterEfxBridge::observeSystem(void* fmodSystem) noexcept {
-    if (fmodSystem != nullptr) g_system = fmodSystem;
+    if (fmodSystem != nullptr) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_dsp.load(std::memory_order_relaxed) == nullptr) {
+            g_system.store(fmodSystem, std::memory_order_release);
+        }
+    }
 }
 
 void FmodMasterEfxBridge::tick(void* fmodSystem, bool reverb, bool echo,
@@ -675,25 +934,43 @@ void FmodMasterEfxBridge::tick(void* fmodSystem, bool reverb, bool echo,
                 std::memory_order_relaxed);
 
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_dsp != nullptr) return;
+    void* const curSystem = g_system.load(std::memory_order_relaxed);
+    void* const curDsp = g_dsp.load(std::memory_order_relaxed);
+    if (curDsp != nullptr) {
+        if (curSystem == fmodSystem) return;
+        // FMOD recreated its System instance (e.g. Android audio backend restart):
+        // drop stale handle pointers without calling into the destroyed old System
+        // and re-attach cleanly on the new System.
+        g_dryOnly.store(true, std::memory_order_release);
+        g_dsp.store(nullptr, std::memory_order_release);
+        g_group = nullptr;
+    }
 
-    if (g_system != fmodSystem || g_createDsp == nullptr) {
-        g_system = fmodSystem;
+    if (curSystem != fmodSystem || g_createDsp == nullptr) {
+        g_system.store(fmodSystem, std::memory_order_release);
         if (!resolveFmod()) return;
     }
 
-    void* library = dlopen("libfmod.so", RTLD_NOW | RTLD_NOLOAD);
-    if (library == nullptr) return;
-    auto getFormat = reinterpret_cast<GetSoftwareFormatFn>(dlsym(library, kFormatSym));
-    auto getMaster = reinterpret_cast<GetMasterGroupFn>(dlsym(library, kMasterSym));
+    auto getFormat = reinterpret_cast<GetSoftwareFormatFn>(
+        spzr::audio::fmod_lookup::resolveModuleSymbol(kFormatSym, "libfmod.so"));
+    auto getMaster = reinterpret_cast<GetMasterGroupFn>(
+        spzr::audio::fmod_lookup::resolveModuleSymbol(kMasterSym, "libfmod.so"));
     int rate = 0, speakerMode = 0, rawSpeakers = 0;
     void* group = nullptr;
     const bool formatOk =
         getFormat != nullptr && getFormat(fmodSystem, &rate, &speakerMode, &rawSpeakers) == 0;
     const bool masterOk = getMaster != nullptr && getMaster(fmodSystem, &group) == 0 &&
                           group != nullptr;
-    dlclose(library);
     if (!formatOk || !masterOk || rate < 8000 || rate > 192000) return;
+
+    if (g_workerRun.load(std::memory_order_acquire) &&
+        g_sampleRate.load(std::memory_order_acquire) != rate) {
+        // Audio device sample rate changed across System re-init: restart loopback at
+        // the new native rate so reverb and echo stay sample-rate-matched.
+        g_workerRun.store(false, std::memory_order_release);
+        if (g_worker.joinable()) g_worker.join();
+        g_workerReady.store(false, std::memory_order_release);
+    }
 
     if (!g_workerRun.load(std::memory_order_acquire)) {
         if (g_worker.joinable()) g_worker.join();
@@ -706,11 +983,11 @@ void FmodMasterEfxBridge::tick(void* fmodSystem, bool reverb, bool echo,
             g_worker = std::thread(workerLoop);
         } catch (...) {
             g_workerRun.store(false, std::memory_order_release);
-            SPRZ_LOGE("failed to start OpenAL Soft EFX worker thread");
+            SPZR_LOGE("failed to start OpenAL Soft EFX worker thread");
             return;
         }
     }
-#if defined(SPRZ_HOST_TEST)
+#if defined(SPZR_HOST_TEST)
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
     while (!g_workerReady.load(std::memory_order_acquire) &&
            g_workerRun.load(std::memory_order_acquire) &&
@@ -721,7 +998,7 @@ void FmodMasterEfxBridge::tick(void* fmodSystem, bool reverb, bool echo,
     if (!g_workerReady.load(std::memory_order_acquire)) return;
 
     if (attachDsp(fmodSystem, group))
-        SPRZ_LOGI("FMOD master DSP attached to master channel group (rate={} Hz)",
+        SPZR_LOGI("FMOD master DSP attached to master channel group (rate={} Hz)",
                   static_cast<int>(rate));
 }
 
@@ -751,11 +1028,29 @@ void FmodMasterEfxBridge::setUiGateWindowMs(std::uint32_t milliseconds) noexcept
                            std::memory_order_relaxed);
 }
 
+void FmodMasterEfxBridge::publishReflectionShape(bool enabled, float earlyVisibility,
+                                                 float earlyArrivalMeters,
+                                                 float portDistanceMeters,
+                                                 float portVisibility) noexcept {
+    const bool finite = std::isfinite(earlyVisibility) && std::isfinite(earlyArrivalMeters);
+    g_reflectionEnabled.store(enabled, std::memory_order_relaxed);
+    g_reflectionVisibility.store(finite ? std::clamp(earlyVisibility, 0.0f, 1.0f) : 0.0f,
+                                 std::memory_order_relaxed);
+    g_reflectionMeters.store(finite ? std::clamp(earlyArrivalMeters, 0.0f, 120.0f) : 0.0f,
+                             std::memory_order_relaxed);
+    const bool portFinite = std::isfinite(portDistanceMeters) && std::isfinite(portVisibility);
+    g_portMeters.store(portFinite ? std::clamp(portDistanceMeters, 0.0f, 200.0f) : 0.0f,
+                       std::memory_order_relaxed);
+    g_portVisibility.store(portFinite ? std::clamp(portVisibility, 0.0f, 1.0f) : 0.0f,
+                           std::memory_order_relaxed);
+    g_reflectionShapePending.store(true, std::memory_order_release);
+}
+
 void FmodMasterEfxBridge::publishRoomShape(float decaySeconds, float density,
                                            float gainHF) noexcept {
     const bool valid = std::isfinite(decaySeconds) && decaySeconds > 0.0f &&
                        std::isfinite(density) && std::isfinite(gainHF);
-    g_roomDecay.store(valid ? std::clamp(decaySeconds, 0.1f, 20.0f) : 0.0f,
+    g_roomDecay.store(valid ? std::clamp(decaySeconds, 0.1f, spr::kMaxReverbDecaySeconds) : 0.0f,
                       std::memory_order_relaxed);
     g_roomDensity.store(valid ? std::clamp(density, 0.0f, 1.0f) : 0.0f,
                         std::memory_order_relaxed);
@@ -767,15 +1062,20 @@ void FmodMasterEfxBridge::publishRoomShape(float decaySeconds, float density,
 
 void FmodMasterEfxBridge::stop() noexcept {
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_dsp != nullptr && g_system != nullptr) {
-        if (g_lockDsp != nullptr) g_lockDsp(g_system);
-        if (g_removeDsp != nullptr && g_group != nullptr) g_removeDsp(g_group, g_dsp);
-        if (g_releaseDsp != nullptr) g_releaseDsp(g_dsp);
-        if (g_unlockDsp != nullptr) g_unlockDsp(g_system);
-        g_dsp = nullptr;
+    g_dryOnly.store(true, std::memory_order_release);
+    void* const dsp = g_dsp.load(std::memory_order_relaxed);
+    void* const sys = g_system.load(std::memory_order_relaxed);
+    if (dsp != nullptr && sys != nullptr) {
+        if (g_lockDsp != nullptr) g_lockDsp(sys);
+        g_dsp.store(nullptr, std::memory_order_release);
+        if (g_removeDsp != nullptr && g_group != nullptr) g_removeDsp(g_group, dsp);
+        if (g_releaseDsp != nullptr) g_releaseDsp(dsp);
+        g_group = nullptr;
+        if (g_unlockDsp != nullptr) g_unlockDsp(sys);
+    } else {
+        g_dsp.store(nullptr, std::memory_order_release);
         g_group = nullptr;
     }
-    g_dryOnly.store(true, std::memory_order_release);
     g_workerRun.store(false, std::memory_order_release);
     if (g_worker.joinable()) g_worker.join();
     g_workerReady.store(false, std::memory_order_release);
@@ -806,13 +1106,13 @@ void FmodMasterEfxBridge::stop() noexcept {
 }
 
 bool FmodMasterEfxBridge::attached() noexcept {
-    return g_dsp != nullptr;
+    return g_dsp.load(std::memory_order_acquire) != nullptr;
 }
 
 FmodMasterEfxStatus FmodMasterEfxBridge::status() noexcept {
     FmodMasterEfxStatus out;
     out.workerReady = g_workerReady.load(std::memory_order_acquire);
-    out.dspAttached = g_dsp != nullptr;
+    out.dspAttached = g_dsp.load(std::memory_order_acquire) != nullptr;
     out.inputPermitted = g_inputPermitted.load(std::memory_order_relaxed);
     out.tailActive = g_tailActive.load(std::memory_order_relaxed);
     out.outputPermission = g_outputPermission.load(std::memory_order_relaxed);
@@ -844,6 +1144,12 @@ FmodMasterEfxStatus FmodMasterEfxBridge::status() noexcept {
     out.lastReverbSend = g_lastReverbSend.load(std::memory_order_relaxed);
     out.lastEchoSend = g_lastEchoSend.load(std::memory_order_relaxed);
     out.wiredSends = g_wiredSends.load(std::memory_order_relaxed);
+    out.rtAudioEnabled = g_reflectionEnabled.load(std::memory_order_relaxed);
+    // The port chamber lives on send 5 (index 5 of 0..5), so it needs a device that grants
+    // all six sends. Reported separately from "active" so a device limitation is not
+    // mistaken for "no connected space nearby".
+    out.portChamberWired = g_wiredSends.load(std::memory_order_relaxed) >= 6;
+    out.portChamberActive = g_portChamberActive.load(std::memory_order_relaxed);
     if (PushSourceRenderer::running()) {
         const auto perSource = PushSourceRenderer::status();
         out.perSourceEnabled = perSource.enabled;

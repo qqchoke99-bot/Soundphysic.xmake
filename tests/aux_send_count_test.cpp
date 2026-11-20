@@ -88,11 +88,20 @@ int main() {
     cavern.directCutoff = 0.0f;
     expect(efx.applyLoopbackAcoustics(source, cavern, 1.0f), "apply cavern acoustics");
     {
-        float lateGain = 0.0f, echoGain = 0.0f, committedDelay = 0.0f;
-        alGetFilterf(sendFilters[2], AL_LOWPASS_GAIN, &lateGain);
+        float band2Gain = 0.0f, band3Gain = 0.0f, echoGain = 0.0f, committedDelay = 0.0f;
+        alGetFilterf(sendFilters[2], AL_LOWPASS_GAIN, &band2Gain);
+        alGetFilterf(sendFilters[3], AL_LOWPASS_GAIN, &band3Gain);
         alGetFilterf(efx.echoFilter(), AL_LOWPASS_GAIN, &echoGain);
         alGetEffectf(efx.echoEffect(), AL_ECHO_DELAY, &committedDelay);
-        expect(std::abs(lateGain - 0.72f) < 1.0e-3f, "band 3 routes to late reverb send");
+        if (efx.maxAuxiliarySends() >= 5) {
+            expect(std::abs(band2Gain - 0.0f) < 1.0e-3f,
+                   "band 2 stays independent on send 3 when 5 sends are available");
+            expect(std::abs(band3Gain - 0.72f) < 1.0e-3f,
+                   "band 3 routes directly to dedicated cavern send 4");
+        } else {
+            expect(std::abs(band2Gain - 0.72f) < 1.0e-3f,
+                   "band 3 routes to combined late reverb send 3 on 4-send fallback");
+        }
         expect(std::abs(echoGain - 0.35f) < 1.0e-3f, "echo send gain applied");
         expect(std::abs(committedDelay - 0.17f) < 1.0e-3f, "echo delay written");
     }

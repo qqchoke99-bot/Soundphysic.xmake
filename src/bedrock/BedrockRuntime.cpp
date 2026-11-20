@@ -2,6 +2,8 @@
 #include "audio/FmodSourceTap.hpp"
 #include "audio/FmodMasterEfxBridge.hpp"
 #include "audio/FmodChannelTap.hpp"
+#include "audio/PushSourceRenderer.hpp"
+#include "audio/FmodLookup.hpp"
 #include "audio/FmodSourceOcclusion.hpp"
 #include "bedrock/FeatureState.hpp"
 
@@ -11,9 +13,13 @@
 #include "spr/EnvironmentRaycaster.hpp"
 #include "spr/SppRoomMeasurement.hpp"
 #include "bedrock/GamePosition.hpp"
-#include "sprz/DiagLog.hpp"
-#include "sprz/Log.hpp"
-#include "sprz/SafeRead.hpp"
+#include "spzr/DiagLog.hpp"
+#include "spzr/Log.hpp"
+#include "spzr/SafeRead.hpp"
+#if defined(SPZR_NEWER_SUPPORT)
+#include "BedrockNewerSupport.hpp"
+#include "spzr/Version.hpp"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -26,15 +32,47 @@
 
 namespace sprbedrock::bedrock {
 namespace {
+// Current room acoustic result, published to per-source slots each update.
+static spr::AcousticResult g_publishedRoomAcoustics{};
+
+// Visitor for FmodChannelTap::forEachActiveChannel: hands the current room acoustic
+// result to every live tapped channel's renderer slot.
+void publishRoomToChannel(void* channel) noexcept {
+    const std::uint32_t tapId = audio::FmodChannelTap::tapIdForChannel(channel);
+    if (tapId != 0) {
+        audio::PushSourceRenderer::publishChannelAcoustics(tapId, g_publishedRoomAcoustics);
+    }
+}
+
+#if defined(SPZR_NEWER_SUPPORT)
+// 1.26.60 / 1.26.62+: `virtual bool ClientInstance::update(bool isInitFinished,
+// bool allowGameUpdate)`. Exact AAPCS64 forwarding of (x0, x1, x2) and the full
+// 64-bit x0 return value, so the game's `bool` result in `w0` is never truncated
+// or rewritten and `allowGameUpdate` in `w2` survives the detour.
+using ClientUpdateFn = std::uint64_t (*)(void* self, std::uint64_t isInitFinished,
+                                         std::uint64_t allowGameUpdate,
+                                         std::uint64_t extra3, std::uint64_t extra4);
+#else
 using ClientUpdateFn = void* (*)(void* self, bool value);
+#endif
 using VtableGetterFn = void* (*)(void* self);
 using SolidFn = BedrockBlockWorld::SolidFn;
 
+constexpr double kWorldLimit = 30'000'000.0;
+
+#if defined(SPZR_NEWER_SUPPORT)
+constexpr const char* kRuntimeTargetLabel = "1.26.60+ (Newer Support)";
+constexpr std::size_t kClientInstanceGetRegionSlot = newer2660::kDefaultGetRegionSlot;           // 30
+constexpr std::size_t kClientInstanceGetLocalPlayerSlot = newer2660::kDefaultGetLocalPlayerSlot; // 31
+constexpr std::size_t kActorStateVectorComponentOffset =
+    newer2660::kDefaultActorStateVectorOffset; // 0x228
+constexpr const char* const* kClientUpdatePatterns = newer2660::kClientUpdatePatterns;
+constexpr std::size_t kClientUpdatePatternCount = newer2660::kClientUpdatePatternCount;
+#else
+constexpr const char* kRuntimeTargetLabel = "1.26.52";
 constexpr std::size_t kClientInstanceGetRegionSlot = 31;
 constexpr std::size_t kClientInstanceGetLocalPlayerSlot = 32;
 constexpr std::size_t kActorStateVectorComponentOffset = 0x208;
-constexpr double kEyeHeight = 1.62;
-constexpr double kWorldLimit = 30'000'000.0;
 
 // Uniquely verified against Bedrock 1.26.52.x AArch64 libminecraftpe.so.
 // Ordered from LONGEST store-pair prefix (7) to SHORTEST (5) so a 6-pair
@@ -67,6 +105,7 @@ constexpr const char* kGetLocalPlayerPattern =
 // BlockSource::isSolidBlockingBlock (unique in 1.26.52.x).
 constexpr const char* kBlockSolidPattern =
     "? ? ? F9 ? ? ? B9 ? ? ? 29 ? ? ? F9 E1 03 08 2A";
+#endif
 
 std::atomic<BedrockRuntime*> g_runtime{nullptr};
 // Static-lifetime raw pointer so both the inline hook and pl::memory::hook can
@@ -74,28 +113,37 @@ std::atomic<BedrockRuntime*> g_runtime{nullptr};
 void* g_originalUpdateRaw = nullptr;
 std::atomic<void*> g_updateTarget{nullptr};
 std::atomic<VtableGetterFn> g_getLocalPlayerFn{nullptr};
+#if defined(SPZR_NEWER_SUPPORT)
+std::atomic<VtableGetterFn> g_getRegionFn{nullptr};
+std::atomic<std::size_t> g_blockSolidVtableSlot{newer2660::kDefaultBlockSolidVtableSlot};
+// Cached read-only vtable inspections (game-thread only, reset on unhook).
+void** g_checkedClientVtable = nullptr;
+newer2660::ClientSlotBinding g_clientSlots{};
+void** g_checkedActorVtable = nullptr;
+std::size_t g_resolvedActorStateVectorOffset = kActorStateVectorComponentOffset;
+#endif
 std::atomic<SolidFn> g_solidFunction{nullptr};
 std::atomic<bool> g_fmodTapFailureLogged{false};
 
 bool safeRead(const void* remote, void* local, std::size_t bytes,
               std::size_t alignment = 1) noexcept {
-    return sprz::mem::safeRead(remote, local, bytes, alignment);
+    return spzr::mem::safeRead(remote, local, bytes, alignment);
 }
 
 template <typename T>
 bool safeValue(const void* remote, T& out) noexcept {
-    return sprz::mem::safeReadValue<T>(remote, out);
+    return spzr::mem::safeReadValue<T>(remote, out);
 }
 
 template <typename T>
 bool safeField(const void* base, std::size_t offset, T& out) noexcept {
-    return sprz::mem::safeReadField<T>(base, offset, out);
+    return spzr::mem::safeReadField<T>(base, offset, out);
 }
 
 bool validObjectInstance(const void* instance, void**& vtableOut) noexcept {
     vtableOut = nullptr;
     if (!safeValue(instance, vtableOut)) return false;
-    return sprz::mem::plausibleUserRange(vtableOut, sizeof(void*), alignof(void*));
+    return spzr::mem::plausibleUserRange(vtableOut, sizeof(void*), alignof(void*));
 }
 
 void* virtualCall0(void* instance, std::size_t slot) noexcept {
@@ -103,7 +151,7 @@ void* virtualCall0(void* instance, std::size_t slot) noexcept {
     if (!validObjectInstance(instance, table)) return nullptr;
     void* rawFn = nullptr;
     if (!safeValue(table + slot, rawFn)) return nullptr;
-    if (!sprz::mem::plausibleCodePointer(rawFn)) return nullptr;
+    if (!spzr::mem::plausibleCodePointer(rawFn)) return nullptr;
     return reinterpret_cast<VtableGetterFn>(rawFn)(instance);
 }
 
@@ -113,11 +161,130 @@ void* queryLocalPlayer(void* client) noexcept {
     if (const VtableGetterFn direct = g_getLocalPlayerFn.load(std::memory_order_acquire)) {
         return direct(client);
     }
+#if defined(SPZR_NEWER_SUPPORT)
+    if (table != g_checkedClientVtable) {
+        g_checkedClientVtable = table;
+        const auto regAddr = reinterpret_cast<std::uintptr_t>(
+            g_getRegionFn.load(std::memory_order_acquire));
+        const auto plrAddr = reinterpret_cast<std::uintptr_t>(
+            g_getLocalPlayerFn.load(std::memory_order_acquire));
+        g_clientSlots = newer2660::resolveClientVtablePair(
+            regAddr, plrAddr,
+            [&](std::size_t slot, std::uintptr_t& out) noexcept {
+                void* p = nullptr;
+                if (!safeValue(table + slot, p)) return false;
+                out = spzr::mem::untagPointer(p);
+                return true;
+            },
+            [](std::uintptr_t addr, std::uint32_t& word) noexcept {
+                return safeValue(reinterpret_cast<const void*>(addr), word);
+            },
+            [](std::uintptr_t addr) noexcept {
+                return spzr::mem::plausibleCodePointer(reinterpret_cast<const void*>(addr));
+            });
+        SPZR_LOGI("Newer Support ClientInstance vtable verified: regionSlot={} (safe={}), "
+                  "playerSlot={} (safe={}), shifted={}",
+                  g_clientSlots.regionSlot, g_clientSlots.regionSlotSafe,
+                  g_clientSlots.playerSlot, g_clientSlots.playerSlotSafe,
+                  g_clientSlots.shiftedFromDefault);
+    }
+    if (!g_clientSlots.playerSlotSafe) return nullptr;
+    void* rawFn = nullptr;
+    if (!safeValue(table + g_clientSlots.playerSlot, rawFn)) return nullptr;
+    if (!spzr::mem::plausibleCodePointer(rawFn)) return nullptr;
+    return reinterpret_cast<VtableGetterFn>(rawFn)(client);
+#else
     void* rawFn = nullptr;
     if (!safeValue(table + kClientInstanceGetLocalPlayerSlot, rawFn)) return nullptr;
-    if (!sprz::mem::plausibleCodePointer(rawFn)) return nullptr;
+    if (!spzr::mem::plausibleCodePointer(rawFn)) return nullptr;
     return reinterpret_cast<VtableGetterFn>(rawFn)(client);
+#endif
 }
+
+#if defined(SPZR_NEWER_SUPPORT)
+void* queryRegion2660(void* client, void* player) noexcept {
+    if (client == nullptr || player == nullptr) return nullptr;
+    void** table = nullptr;
+    if (!validObjectInstance(client, table)) return nullptr;
+
+    void* region = nullptr;
+    if (const VtableGetterFn direct = g_getRegionFn.load(std::memory_order_acquire)) {
+        region = direct(client);
+    } else {
+        if (table != g_checkedClientVtable) {
+            g_checkedClientVtable = table;
+            const auto regAddr = reinterpret_cast<std::uintptr_t>(
+                g_getRegionFn.load(std::memory_order_acquire));
+            const auto plrAddr = reinterpret_cast<std::uintptr_t>(
+                g_getLocalPlayerFn.load(std::memory_order_acquire));
+            g_clientSlots = newer2660::resolveClientVtablePair(
+                regAddr, plrAddr,
+                [&](std::size_t slot, std::uintptr_t& out) noexcept {
+                    void* p = nullptr;
+                    if (!safeValue(table + slot, p)) return false;
+                    out = spzr::mem::untagPointer(p);
+                    return true;
+                },
+                [](std::uintptr_t addr, std::uint32_t& word) noexcept {
+                    return safeValue(reinterpret_cast<const void*>(addr), word);
+                },
+                [](std::uintptr_t addr) noexcept {
+                    return spzr::mem::plausibleCodePointer(reinterpret_cast<const void*>(addr));
+                });
+            SPZR_LOGI("Newer Support ClientInstance vtable verified: regionSlot={} (safe={}), "
+                      "playerSlot={} (safe={}), shifted={}",
+                      g_clientSlots.regionSlot, g_clientSlots.regionSlotSafe,
+                      g_clientSlots.playerSlot, g_clientSlots.playerSlotSafe,
+                      g_clientSlots.shiftedFromDefault);
+        }
+        if (!g_clientSlots.regionSlotSafe) return nullptr;
+        region = virtualCall0(client, g_clientSlots.regionSlot);
+    }
+
+    if (region == nullptr) return nullptr;
+    const std::size_t solidSlot = g_blockSolidVtableSlot.load(std::memory_order_acquire);
+    const bool valid = newer2660::validateRegionForBlockSolid(
+        region, player, client, solidSlot,
+        [](std::uintptr_t addr, std::uintptr_t& out) noexcept {
+            void* p = nullptr;
+            if (!safeValue(reinterpret_cast<const void*>(addr), p)) return false;
+            out = reinterpret_cast<std::uintptr_t>(p);
+            return true;
+        },
+        [](std::uintptr_t addr) noexcept {
+            return spzr::mem::plausibleCodePointer(reinterpret_cast<const void*>(addr));
+        });
+    return valid ? region : nullptr;
+}
+
+std::size_t resolvePlayerStateVectorOffset2660(const void* player) noexcept {
+    void** actorVtable = nullptr;
+    if (!validObjectInstance(player, actorVtable)) {
+        return g_resolvedActorStateVectorOffset;
+    }
+    if (actorVtable != g_checkedActorVtable) {
+        g_checkedActorVtable = actorVtable;
+        const auto probe = newer2660::decodeActorStateVectorOffset(
+            96u,
+            [&](std::size_t slot, std::uintptr_t& fnOut) noexcept {
+                void* p = nullptr;
+                if (!safeValue(actorVtable + slot, p)) return false;
+                if (!spzr::mem::plausibleCodePointer(p)) return false;
+                fnOut = spzr::mem::untagPointer(p);
+                return true;
+            },
+            [](std::uintptr_t addr, std::uint32_t& wordOut) noexcept {
+                return safeValue(reinterpret_cast<const void*>(addr), wordOut);
+            });
+        g_resolvedActorStateVectorOffset = probe.offset;
+        SPZR_LOGI("Newer Support Actor StateVectorComponent offset=0x{:x} "
+                  "(autoDetected={}, crossConfirmed={}, getPosSlot={}, confirmSlot={})",
+                  probe.offset, probe.autoDetected, probe.crossConfirmed,
+                  probe.getPosSlot, probe.confirmSlot);
+    }
+    return g_resolvedActorStateVectorOffset;
+}
+#endif
 
 void formatArm64Words(std::uintptr_t address, std::size_t count,
                       char* buf, std::size_t bufSize) noexcept {
@@ -132,9 +299,43 @@ void formatArm64Words(std::uintptr_t address, std::size_t count,
     }
 }
 
+void* waitOriginalPtr(void* const* slot) noexcept {
+    void* fn = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (fn != nullptr) return fn;
+    // pl::memory::HookData::rebuildChain() briefly links a newly chained detour
+    // into the predecessor's originalFunc a few instructions before publishing
+    // h->origin into *slot. Spin briefly so a concurrent frame is never dropped.
+    for (int spin = 0; spin < 4096; ++spin) {
+#if defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
+#endif
+        fn = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+        if (fn != nullptr) return fn;
+    }
+    return nullptr;
+}
+
+#if defined(SPZR_NEWER_SUPPORT)
+std::uint64_t clientUpdateDetour(void* self, std::uint64_t isInitFinished,
+                                 std::uint64_t allowGameUpdate, std::uint64_t extra3,
+                                 std::uint64_t extra4) noexcept {
+    const auto original =
+        reinterpret_cast<ClientUpdateFn>(waitOriginalPtr(&g_originalUpdateRaw));
+    // Forward ALL argument registers and the untouched 64-bit result: mangling the
+    // `bool` return or dropping `w2` would corrupt the client frame loop.
+    std::uint64_t result = original
+                               ? original(self, isInitFinished, allowGameUpdate, extra3, extra4)
+                               : 0u;
+    BedrockRuntime* runtime = g_runtime.load(std::memory_order_acquire);
+    if (runtime != nullptr && runtime->isHookActive()) {
+        runtime->onClientUpdate(self);
+    }
+    return result;
+}
+#else
 void* clientUpdateDetour(void* self, bool value) noexcept {
-    const auto original = reinterpret_cast<ClientUpdateFn>(
-        __atomic_load_n(&g_originalUpdateRaw, __ATOMIC_ACQUIRE));
+    const auto original =
+        reinterpret_cast<ClientUpdateFn>(waitOriginalPtr(&g_originalUpdateRaw));
     void* result = original ? original(self, value) : nullptr;
     BedrockRuntime* runtime = g_runtime.load(std::memory_order_acquire);
     if (runtime != nullptr && runtime->isHookActive()) {
@@ -142,6 +343,7 @@ void* clientUpdateDetour(void* self, bool value) noexcept {
     }
     return result;
 }
+#endif
 
 } // namespace
 
@@ -160,13 +362,14 @@ bool BedrockRuntime::load() noexcept {
 bool BedrockRuntime::enable() noexcept {
     if (!loaded_.load(std::memory_order_acquire)) return false;
     if (enabled_.exchange(true, std::memory_order_acq_rel)) return true;
+    diagnosedHookRejected_ = false;
     stopWatcher_.store(false, std::memory_order_release);
     if (watcherThread_.joinable()) return true;
     try {
         watcherThread_ = std::thread(&BedrockRuntime::watcher, this);
     } catch (...) {
         enabled_.store(false, std::memory_order_release);
-        SPRZ_LOGE("could not start Bedrock attach worker");
+        SPZR_LOGE("could not start Bedrock attach worker");
         return false;
     }
     return true;
@@ -174,10 +377,18 @@ bool BedrockRuntime::enable() noexcept {
 
 bool BedrockRuntime::disable() noexcept {
     enabled_.store(false, std::memory_order_release);
+    diagnosedHookRejected_ = false;
     roomController_.withdraw();
+    listenerVelocity_.reset();
+    hadOcclusionModeSnapshot_ = false;
+    wasAnyPerSourceActive_ = false;
     hadValidAcousticInputs_ = false;
+    havePublishedRoom_ = false;
+    lastPublishedWet_ = 0.0f;
     audio::FmodMasterEfxBridge::stop();
     audio::FmodSourceOcclusion::stop();
+    audio::FmodChannelTap::stop();
+    audio::FmodSourceTap::clearWorldActivity();
     audio::FmodSourceTap::uninstall();
     removeHook();
     world_.clear();
@@ -201,7 +412,8 @@ bool BedrockRuntime::unload() noexcept {
 void BedrockRuntime::watcher() noexcept {
     while (!stopWatcher_.load(std::memory_order_acquire)) {
         if (enabled_.load(std::memory_order_acquire)) {
-            if (!hookInstalled_.load(std::memory_order_acquire)) {
+            if (!hookInstalled_.load(std::memory_order_acquire) &&
+                !diagnosedHookRejected_) {
                 // Do not gate the signature resolver on dlopen(RTLD_NOLOAD). Android's
                 // linker can expose a loaded game library to dl_iterate_phdr while an
                 // alias-based NOLOAD open still fails. That made the Bedrock driver
@@ -217,39 +429,57 @@ void BedrockRuntime::watcher() noexcept {
                 if (registerFeatureModules()) {
                     menuRegistered_.store(true, std::memory_order_release);
                     menuGaveUp_ = true; // success: never retry again
-                    SPRZ_LOGI("feature module cards registered on retry");
+                    SPZR_LOGI("feature module cards registered on retry");
                 } else if (++menuAttempts_ >= kMenuAttemptLimit) {
                     menuGaveUp_ = true;
-                    SPRZ_LOGW("feature module cards unavailable after {} attempts; "
+                    SPZR_LOGW("feature module cards unavailable after {} attempts; "
                               "toggles stay at their defaults", menuAttempts_);
                 }
             }
         }
         // The diagnostic file is flushed from this thread, so it keeps working even
         // when no game-thread tick exists (unresolved hook, menu only).
-        sprz::diag::flushIfDue();
+        spzr::diag::flushIfDue();
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
 }
 
 void BedrockRuntime::dumpDiagnostics(const char* reason) noexcept {
-    sprz::diag::dumpState(reason);
-    sprz::diag::flushIfDue();
+    spzr::diag::dumpState(reason);
+    spzr::diag::flushIfDue();
 }
+
+#if defined(SPZR_NEWER_SUPPORT)
+namespace {
+
+// True when the resolved entry sits at the RVA of `ClientInstance::update(bool,bool)`
+// on a runtime build this edition was verified against. On 1.26.60 / 1.26.62 the
+// function lives at 0x09b7b278 / 0x09b7b338; a *different* RVA is not proof of a bad
+// build (every patch shifts everything), but the two dead-callback cases are.
+constexpr std::uintptr_t kUpdateRva2660 = 0x09b7b278u;
+constexpr std::uintptr_t kUpdateRva2662 = 0x09b7b338u;
+// `0x09b6ed98` (1.26.60) / `0x09b6ee58` (1.26.62) is the dead non-virtual UI screen
+// callback that SPZR Newer Support 0.1.9.6 hooked by mistake: the frame loop never
+// ticked, so the FMOD tap attached but no acoustics ever ran.
+constexpr std::uintptr_t kDeadUiCallbackRva2660 = 0x09b6ed98u;
+constexpr std::uintptr_t kDeadUiCallbackRva2662 = 0x09b6ee58u;
+
+} // namespace
+#endif
 
 void BedrockRuntime::pumpAudioWithoutHook() noexcept {
     if (!enabled_.load(std::memory_order_acquire)) return;
     if (!audio::FmodSourceTap::installed()) {
         if (!audioSelfInitLogged_) {
-            void* handle = dlopen("libfmod.so", RTLD_NOW | RTLD_NOLOAD);
-            if (handle == nullptr) return; // FMOD not loaded yet; try again later
-            dlclose(handle);
+            if (!spzr::audio::fmod_lookup::isModuleLoaded("libfmod.so")) {
+                return; // FMOD not loaded yet; try again later
+            }
             if (audio::FmodSourceTap::install()) {
                 audioSelfInitLogged_ = true;
-                SPRZ_LOGI("FMOD source taps attached without the world hook "
+                SPZR_LOGI("FMOD source taps attached without the world hook "
                           "(playSound, source 3D, listener 3D)");
             } else {
-                SPRZ_LOGW("FMOD present but its wrappers could not be resolved");
+                SPZR_LOGW("FMOD present but its wrappers could not be resolved");
             }
         }
         return;
@@ -273,26 +503,121 @@ bool BedrockRuntime::installHook() noexcept {
         sprbedrock::memory::AnchorDiagnostic anchors[8]{};
         updateMatch = sprbedrock::memory::resolveByAnchor("libminecraftpe.so", anchors, 8);
         if (updateMatch) {
-            SPRZ_LOGI("ClientInstanceUpdate resolved by anchor fallback at 0x{:x}",
+            SPZR_LOGI("ClientInstanceUpdate resolved by anchor fallback at 0x{:x}",
                       updateMatch.address);
         }
     }
+#if defined(SPZR_NEWER_SUPPORT)
+    const auto playerMatch = sprbedrock::memory::resolveSignatureVariants(
+        newer2660::kGetLocalPlayerPatterns, newer2660::kGetLocalPlayerPatternCount,
+        "libminecraftpe.so");
+    const auto regionMatch = sprbedrock::memory::resolveSignatureVariants(
+        newer2660::kGetRegionPatterns, newer2660::kGetRegionPatternCount,
+        "libminecraftpe.so");
+    const auto solidMatch = sprbedrock::memory::resolveSignatureVariants(
+        newer2660::kBlockSolidPatterns, newer2660::kBlockSolidPatternCount,
+        "libminecraftpe.so");
+    const std::uintptr_t regionAddress = regionMatch.address;
+    constexpr const char* kPrimaryDiagUpdatePat = newer2660::kClientUpdatePatterns[3];
+    constexpr const char* kPrimaryDiagSolidPat = newer2660::kBlockSolidPatterns[0];
+#else
     const auto playerMatch = sprbedrock::memory::resolveSignatureEx(
         kGetLocalPlayerPattern, "libminecraftpe.so");
     const auto solidMatch = sprbedrock::memory::resolveSignatureEx(
         kBlockSolidPattern, "libminecraftpe.so");
+    constexpr const char* kPrimaryDiagUpdatePat = kClientUpdatePatterns[1];
+    constexpr const char* kPrimaryDiagSolidPat = kBlockSolidPattern;
+#endif
     std::uintptr_t updateAddress = updateMatch.address;
     const std::uintptr_t playerAddress = playerMatch.address;
     const std::uintptr_t solidAddress = solidMatch.address;
 
+#if defined(SPZR_NEWER_SUPPORT)
+    // Read-only cross-verification against the RTTI-anchored primary `ClientInstance`
+    // vtable. On 1.26.60 / 1.26.62 slot 24 (+0xC0) is the real
+    // `bool update(bool isInitFinished, bool allowGameUpdate)` @ 0x09b7b278 / 0x09b7b338,
+    // while the byte pattern alone could in principle be spoofed by a lookalike in the
+    // 342 MiB binary. Agreement is logged; a conflicting-but-verifying vtable slot wins
+    // over the pattern so a future Clang reschedule cannot mis-target the frame hook.
+    {
+        const auto vtableMatch = sprbedrock::memory::resolveRttiPrimaryVtable(
+            "libminecraftpe.so", "14ClientInstance");
+        if (vtableMatch) {
+            std::uintptr_t regionForAnchor = regionAddress;
+            std::uintptr_t playerForAnchor = playerAddress;
+            if (regionForAnchor == 0) {
+                // Self-anchor through the same vtable so the slot arithmetic still works
+                // when the `getRegion` signature could not be resolved.
+                std::uintptr_t fn = 0;
+                if (safeValue(reinterpret_cast<const void*>(
+                                  vtableMatch.addressPoint +
+                                  newer2660::kDefaultGetRegionSlot * sizeof(void*)),
+                              fn)) {
+                    regionForAnchor =
+                        spzr::mem::untagPointer(reinterpret_cast<const void*>(fn));
+                }
+            }
+            const auto resolved = newer2660::resolveClientUpdateFromVtable(
+                regionForAnchor, playerForAnchor,
+                [&](std::size_t slot, std::uintptr_t& out) noexcept {
+                    void* raw = nullptr;
+                    if (!safeValue(reinterpret_cast<const void*>(
+                                       vtableMatch.addressPoint + slot * sizeof(void*)),
+                                   raw)) {
+                        return false;
+                    }
+                    out = spzr::mem::untagPointer(raw);
+                    return true;
+                },
+                [](std::uintptr_t addr, std::uint32_t& word) noexcept {
+                    return safeValue(reinterpret_cast<const void*>(addr), word);
+                },
+                [](std::uintptr_t addr) noexcept {
+                    return spzr::mem::plausibleCodePointer(
+                        reinterpret_cast<const void*>(addr));
+                });
+            if (resolved.ok) {
+                if (updateAddress == 0) {
+                    SPZR_LOGI("ClientInstanceUpdate recovered from RTTI vtable slot {} "
+                              "(+0x{:x}) at 0x{:x}, existingStub={}B",
+                              resolved.slot, resolved.slot * 8, resolved.address,
+                              resolved.existingStubBytes);
+                    updateAddress = resolved.address;
+                } else if (resolved.address != updateAddress) {
+                    SPZR_LOGW("RTTI ClientInstance vtable slot {} ({}+0x{:x}) -> 0x{:x} "
+                              "differs from pattern target 0x{:x}; preferring the verified "
+                              "vtable entry",
+                              resolved.slot, kRuntimeTargetLabel, resolved.slot * 8,
+                              resolved.address, updateAddress);
+                    updateAddress = resolved.address;
+                } else {
+                    SPZR_LOGI("ClientInstanceUpdate cross-verified: RTTI vtable slot {} "
+                              "(+0x{:x}) == pattern target 0x{:x}, existingStub={}B",
+                              resolved.slot, resolved.slot * 8, resolved.address,
+                              resolved.existingStubBytes);
+                }
+            } else {
+                SPZR_LOGI("RTTI ClientInstance vtable found at 0x{:x} but slot {} did not "
+                          "verify (fieldsReady={}); keeping pattern target 0x{:x}",
+                          vtableMatch.addressPoint,
+                          newer2660::kDefaultClientUpdateSlot, resolved.address != 0,
+                          updateAddress);
+            }
+        } else {
+            SPZR_LOGW("RTTI ClientInstance primary vtable not uniquely resolvable; "
+                      "falling back to signature/anchor target 0x{:x}", updateAddress);
+        }
+    }
+#endif
+
     if (!updateAddress) {
         const auto report = sprbedrock::memory::scanDiagnostics(
-            kClientUpdatePatterns[1], "libminecraftpe.so");
+            kPrimaryDiagUpdatePat, "libminecraftpe.so");
         if (!report.moduleFound) {
             if (!diagnosedMissingModule_) {
                 diagnosedMissingModule_ = true;
                 diagnosedMissingSignature_ = false;
-                SPRZ_LOGW("Bedrock library not mapped yet; hook scan deferred. "
+                SPZR_LOGW("Bedrock library not mapped yet; hook scan deferred. "
                           "ClientInstanceUpdate=0x{:x} BlockSolid=0x{:x}",
                           updateAddress, solidAddress);
             }
@@ -300,18 +625,19 @@ bool BedrockRuntime::installHook() noexcept {
             diagnosedMissingModule_ = false;
             if (!diagnosedMissingSignature_) {
                 diagnosedMissingSignature_ = true;
-                SPRZ_LOGW("Bedrock 1.26.52 ClientInstanceUpdate unresolved; no game-thread "
+                SPZR_LOGW("Bedrock {} ClientInstanceUpdate unresolved; no game-thread "
                           "driver means no player position or acoustic updates "
                           "(PT_LOAD={}, readable={}, exec={}, scanned={} KiB, "
                           "execScanned={} KiB, partialExec={}, patternBytes={}, "
                           "ambiguity={}, BlockSolid=0x{:x})",
+                          kRuntimeTargetLabel,
                           report.segments, report.readableSegments,
                           report.executableSegments, report.bytesScanned / 1024,
                           report.bytesExecutable / 1024,
                           report.partiallyMappedExecSegments, report.patternBytes,
                           updateMatch.hits, solidAddress);
                 if (report.executableSegments > 0 && report.bytesExecutable < 64 * 1024)
-                    SPRZ_LOGW("hook scan reached only {} KiB of {} executable segment(s); "
+                    SPZR_LOGW("hook scan reached only {} KiB of {} executable segment(s); "
                               "the signature scanner may not be covering the full game library",
                               report.bytesExecutable / 1024, report.executableSegments);
             }
@@ -322,49 +648,87 @@ bool BedrockRuntime::installHook() noexcept {
     diagnosedMissingSignature_ = false;
     announcedScanPossible_ = true;
 
+    std::size_t existingStubBytes = 0;
 #if defined(__aarch64__)
     // Verify/rewind to the true AArch64 function entry so we never install a detour
-    // after SP has already been decremented or LR signed by an earlier prologue word.
+    // after SP has already been decremented or LR signed by an earlier prologue word,
+    // and cleanly recover the true entry when another mod/launcher hook already
+    // occupies the head of ClientInstance::update.
     const auto entryCheck = arm64::normalizeFunctionEntry(
         updateAddress, [](std::uintptr_t addr, std::uint32_t& word) noexcept {
             return safeValue(reinterpret_cast<const void*>(addr), word);
         });
     if (!entryCheck.ok || entryCheck.entry == 0) {
+        char prevWords[64]{};
         char words[64]{};
+        if (updateAddress >= 16u) {
+            formatArm64Words(updateAddress - 16u, 4, prevWords, sizeof(prevWords));
+        }
         formatArm64Words(updateAddress, 4, words, sizeof(words));
-        SPRZ_LOGE("ClientInstanceUpdate entry verification failed at 0x{:x} ({}, words=[{}]); "
-                  "failing closed to protect game stability",
-                  updateAddress, entryCheck.note, words);
+        diagnosedHookRejected_ = true;
+        SPZR_LOGE("ClientInstanceUpdate entry verification failed at 0x{:x} "
+                  "({}, prev=[{}], words=[{}]); failing closed (no further retries)",
+                  updateAddress, entryCheck.note, prevWords, words);
         return false;
     }
+    existingStubBytes = entryCheck.existingStubBytes;
     char words[64]{};
     formatArm64Words(entryCheck.entry, 4, words, sizeof(words));
-    SPRZ_LOGI("ClientInstanceUpdate entry 0x{:x} (matched=0x{:x}, variant={}, rewound={}B, "
-              "check={}, prologue=[{}])",
+    SPZR_LOGI("ClientInstanceUpdate entry 0x{:x} (matched=0x{:x}, variant={}, rewound={}B, "
+              "existingStub={}B, check={}, prologue=[{}])",
               entryCheck.entry, updateAddress, updateMatch.variant,
-              entryCheck.rewoundBytes, entryCheck.note, words);
+              entryCheck.rewoundBytes, existingStubBytes, entryCheck.note, words);
     updateAddress = entryCheck.entry;
 #endif
 
     // Publish helper function pointers BEFORE live-patching ClientInstanceUpdate so
     // the first enabled frame sees the full resolved table without any race window.
     if (playerAddress != 0 &&
-        sprz::mem::plausibleCodePointer(reinterpret_cast<const void*>(playerAddress))) {
+        spzr::mem::plausibleCodePointer(reinterpret_cast<const void*>(playerAddress))) {
         g_getLocalPlayerFn.store(reinterpret_cast<VtableGetterFn>(playerAddress),
                                  std::memory_order_release);
-        SPRZ_LOGI("ClientInstanceGetLocalPlayer resolved at 0x{:x} (slot {} fallback ready)",
+        SPZR_LOGI("ClientInstanceGetLocalPlayer resolved at 0x{:x} (slot {} fallback ready)",
                   playerAddress, kClientInstanceGetLocalPlayerSlot);
     } else {
         g_getLocalPlayerFn.store(nullptr, std::memory_order_release);
-        SPRZ_LOGI("ClientInstanceGetLocalPlayer signature unresolved (hits={}); using vtable slot {}",
+        SPZR_LOGI("ClientInstanceGetLocalPlayer signature unresolved (hits={}); using vtable slot {}",
                   playerMatch.hits, kClientInstanceGetLocalPlayerSlot);
     }
 
+#if defined(SPZR_NEWER_SUPPORT)
+    g_checkedClientVtable = nullptr;
+    g_checkedActorVtable = nullptr;
+    g_resolvedActorStateVectorOffset = kActorStateVectorComponentOffset;
+    if (regionAddress != 0 &&
+        spzr::mem::plausibleCodePointer(reinterpret_cast<const void*>(regionAddress))) {
+        g_getRegionFn.store(reinterpret_cast<VtableGetterFn>(regionAddress),
+                            std::memory_order_release);
+        SPZR_LOGI("ClientInstanceGetRegion resolved at 0x{:x} (slot {} fallback ready)",
+                  regionAddress, kClientInstanceGetRegionSlot);
+    } else {
+        g_getRegionFn.store(nullptr, std::memory_order_release);
+        SPZR_LOGI("ClientInstanceGetRegion signature unresolved (hits={}); using verified vtable slot {}",
+                  regionMatch.hits, kClientInstanceGetRegionSlot);
+    }
+#endif
+
     if (solidAddress != 0 &&
-        sprz::mem::plausibleCodePointer(reinterpret_cast<const void*>(solidAddress))) {
+        spzr::mem::plausibleCodePointer(reinterpret_cast<const void*>(solidAddress))) {
+#if defined(SPZR_NEWER_SUPPORT)
+        bool slotDecoded = false;
+        const std::size_t decodedSlot = newer2660::decodeBlockSolidThunkSlot(
+            solidAddress,
+            [](std::uintptr_t addr, std::uint32_t& wordOut) noexcept {
+                return safeValue(reinterpret_cast<const void*>(addr), wordOut);
+            },
+            &slotDecoded);
+        g_blockSolidVtableSlot.store(decodedSlot, std::memory_order_release);
+        SPZR_LOGI("BlockSolid thunk vtable slot={} (0x{:x}, decoded={})",
+                  decodedSlot, decodedSlot * sizeof(void*), slotDecoded);
+#endif
         g_solidFunction.store(reinterpret_cast<SolidFn>(solidAddress),
                               std::memory_order_release);
-        SPRZ_LOGI("world block query attached at 0x{:x} (ambiguity={}, updateAmbiguity={})",
+        SPZR_LOGI("world block query attached at 0x{:x} (ambiguity={}, updateAmbiguity={})",
                   solidAddress, solidMatch.hits, updateMatch.hits);
     } else {
         g_solidFunction.store(nullptr, std::memory_order_release);
@@ -372,8 +736,8 @@ bool BedrockRuntime::installHook() noexcept {
         if (!warnedNoWorldQuery) {
             warnedNoWorldQuery = true;
             const auto report = sprbedrock::memory::scanDiagnostics(
-                kBlockSolidPattern, "libminecraftpe.so");
-            SPRZ_LOGW("world block query unresolved (BlockSolid=0x0, ambiguity={}, "
+                kPrimaryDiagSolidPat, "libminecraftpe.so");
+            SPZR_LOGW("world block query unresolved (BlockSolid=0x0, ambiguity={}, "
                       "patternBytes={}, execScanned={} KiB). Consequence: occlusion and "
                       "room acoustics stay fail-closed (silent wet return, untouched dry "
                       "audio) while the frame hook remains attached.",
@@ -381,26 +745,82 @@ bool BedrockRuntime::installHook() noexcept {
         }
     }
 
-    // Pass static g_originalUpdateRaw directly: hook() publishes the trampoline into
-    // it before patching instructions, and preloader hook chains may update it later.
+    // Pass static g_originalUpdateRaw directly: hookWithExistingStub() publishes the
+    // trampoline into it before patching instructions, and preloader hook chains
+    // seamlessly link onto any pre-existing mod/launcher hook at updateAddress.
     __atomic_store_n(&g_originalUpdateRaw, nullptr, __ATOMIC_RELEASE);
-    const int rc = sprbedrock::memory::hook(reinterpret_cast<void*>(updateAddress),
-                                            reinterpret_cast<void*>(&clientUpdateDetour),
-                                            &g_originalUpdateRaw);
+    const int rc = sprbedrock::memory::hookWithExistingStub(
+        reinterpret_cast<void*>(updateAddress),
+        reinterpret_cast<void*>(&clientUpdateDetour),
+        &g_originalUpdateRaw,
+        existingStubBytes);
     if (rc != 0 || __atomic_load_n(&g_originalUpdateRaw, __ATOMIC_ACQUIRE) == nullptr) {
         __atomic_store_n(&g_originalUpdateRaw, nullptr, __ATOMIC_RELEASE);
-        SPRZ_LOGE("ClientInstanceUpdate hook refused (rc={})", rc);
+        diagnosedHookRejected_ = true;
+        SPZR_LOGE("ClientInstanceUpdate hook refused at 0x{:x} (rc={}, existingStub={}B; "
+                  "no further retries)",
+                  updateAddress, rc, existingStubBytes);
         return false;
     }
 
+#if defined(SPZR_NEWER_SUPPORT)
+    // ---------------------------------------------------------------------
+    // Runtime build fingerprint + wrong-edition guard.
+    // ---------------------------------------------------------------------
+    // A user report on 1.26.62 showed every helper resolving correctly while the
+    // *hooked* address was 0x09b6ee58 - the dead UI callback the shipped 0.1.9.6
+    // package picked. Reproducing that here costs one log line and turns a silent
+    // "audio does nothing" into a named cause.
+    {
+        const std::string modulePath =
+            sprbedrock::memory::mappedModulePath("libminecraftpe.so");
+        const std::string buildVersion =
+            sprbedrock::memory::parseBedrockVersionFromPath(modulePath);
+        SPZR_LOGI("runtime library: path={} version={}", modulePath.empty() ? "(unmapped)" : modulePath,
+                  buildVersion.empty() ? "(unparsed)" : buildVersion);
+
+        const std::uintptr_t rva = updateAddress -
+                                   (reinterpret_cast<std::uintptr_t>(
+                                        sprbedrock::memory::mappedModuleBase("libminecraftpe.so")));
+        const bool deadUiCallback =
+            (rva == kDeadUiCallbackRva2660 || rva == kDeadUiCallbackRva2662);
+        if (deadUiCallback) {
+            SPZR_LOGE("REFUSING to keep the hook: 0x{:x} is RVA 0x{:x}, the dead non-virtual "
+                      "UI screen callback that SPZR Newer Support 0.1.9.6 hooked by mistake. "
+                      "No frame would ever tick, so no acoustics would ever run. This build of "
+                      "the mod is stale: install SPZR Newer Support {} "
+                      "(slot 24 of the RTTI ClientInstance vtable).",
+                      updateAddress, rva, spzr::version::Version);
+            return false;
+        }
+        const bool knownVerifiedRva = (rva == kUpdateRva2660 || rva == kUpdateRva2662);
+        if (knownVerifiedRva) {
+            SPZR_LOGI("ClientInstanceUpdate verified at RVA 0x{:x} ({} build, slot {})", rva,
+                      rva == kUpdateRva2660 ? "1.26.60" : "1.26.62",
+                      newer2660::kDefaultClientUpdateSlot);
+        } else if (!buildVersion.empty()) {
+            SPZR_LOGW("ClientInstanceUpdate at RVA 0x{:x}, which is neither the verified "
+                      "1.26.60 (0x{:x}) nor 1.26.62 (0x{:x}) entry; the runtime build appears "
+                      "to be {} and the signature/anchor+vtable path accepted it. If audio "
+                      "stays silent, send this log: the RVA is the retarget value.",
+                      rva, kUpdateRva2660, kUpdateRva2662, buildVersion);
+        } else {
+            SPZR_LOGW("ClientInstanceUpdate at unverified RVA 0x{:x} (runtime version could "
+                      "not be parsed); proceeding on the signature+anchor+vtable verdict.",
+                      rva);
+        }
+    }
+#endif
+
     g_updateTarget.store(reinterpret_cast<void*>(updateAddress), std::memory_order_release);
     hookInstalled_.store(true, std::memory_order_release);
-    SPRZ_LOGI("Bedrock 1.26.52 frame/world hooks attached (safeRead=pipe, sigsysFree=true)");
+    SPZR_LOGI("Bedrock {} frame/world hooks attached (safeRead=pipe, sigsysFree=true)",
+              kRuntimeTargetLabel);
     if (audio::FmodSourceTap::install()) {
-        SPRZ_LOGI("FMOD source taps attached; OpenAL Soft EFX master bridge will start after FMOD system initialization");
+        SPZR_LOGI("FMOD source taps attached; OpenAL Soft EFX master bridge will start after FMOD system initialization");
     } else {
         g_fmodTapFailureLogged.store(true, std::memory_order_release);
-        SPRZ_LOGW("FMOD source tap not attached yet; original game audio is untouched");
+        SPZR_LOGW("FMOD source tap not attached yet; original game audio is untouched");
     }
     return true;
 }
@@ -417,8 +837,17 @@ void BedrockRuntime::removeHook() noexcept {
     }
     __atomic_store_n(&g_originalUpdateRaw, nullptr, __ATOMIC_RELEASE);
     g_getLocalPlayerFn.store(nullptr, std::memory_order_release);
+#if defined(SPZR_NEWER_SUPPORT)
+    g_getRegionFn.store(nullptr, std::memory_order_release);
+    g_blockSolidVtableSlot.store(newer2660::kDefaultBlockSolidVtableSlot,
+                                 std::memory_order_release);
+    g_checkedClientVtable = nullptr;
+    g_clientSlots = {};
+    g_checkedActorVtable = nullptr;
+    g_resolvedActorStateVectorOffset = kActorStateVectorComponentOffset;
+#endif
     g_solidFunction.store(nullptr, std::memory_order_release);
-    SPRZ_LOGI("Bedrock update hook detached");
+    SPZR_LOGI("Bedrock update hook detached");
 }
 
 void BedrockRuntime::onClientUpdate(void* client) noexcept {
@@ -429,16 +858,16 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
     clientInstance_.store(client, std::memory_order_release);
     const std::uint64_t frame = frames_.fetch_add(1, std::memory_order_relaxed) + 1;
     if (frame == 1U) {
-        SPRZ_LOGI("first game frame active: client={} vtable={}",
+        SPZR_LOGI("first game frame active: client={} vtable={}",
                   client, static_cast<const void*>(clientVtable));
-        sprz::diag::flushIfDue();
+        spzr::diag::flushIfDue();
     }
 
     // FMOD may be loaded a little after the game library; retry on the game
     // thread until its exported wrappers are available.
     if (!audio::FmodSourceTap::installed() && (frame % 60U) == 0U) {
         if (audio::FmodSourceTap::install()) {
-            SPRZ_LOGI("FMOD source taps attached (playSound, source 3D, listener 3D); effects route pending");
+            SPZR_LOGI("FMOD source taps attached (playSound, source 3D, listener 3D); effects route pending");
         }
     }
     if (audio::FmodSourceTap::installed() && (frame % 300U) == 0U) {
@@ -446,7 +875,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         static std::uint64_t shownPlay = 0, shownSources = 0, shownListeners = 0;
         if (counts.playSoundCalls != shownPlay || counts.positionedSources != shownSources ||
             counts.listenerUpdates != shownListeners) {
-            SPRZ_LOGI("FMOD tap observed: playSound={}, source3D={}, listener3D={}, last=({:.2f},{:.2f},{:.2f})",
+            SPZR_LOGI("FMOD tap observed: playSound={}, source3D={}, listener3D={}, last=({:.2f},{:.2f},{:.2f})",
                       counts.playSoundCalls, counts.positionedSources,
                       counts.listenerUpdates, counts.sourceX, counts.sourceY,
                       counts.sourceZ);
@@ -458,7 +887,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         if (counts.uiSoundCalls != shownUi ||
             counts.explicit3DWorldCandidates != shownWorld3D ||
             counts.unknownModeCalls != shownUnknownMode) {
-            SPRZ_LOGI("FMOD EFX source census: explicit3D={}, UI-excluded={}, unknownMode={}, lastMode=0x{:x}, getMode={}, getName={}",
+            SPZR_LOGI("FMOD EFX source census: explicit3D={}, UI-excluded={}, unknownMode={}, lastMode=0x{:x}, getMode={}, getName={}",
                       counts.explicit3DWorldCandidates, counts.uiSoundCalls,
                       counts.unknownModeCalls, counts.lastChannelMode,
                       counts.modeQueryAvailable, counts.soundNameQueryAvailable);
@@ -468,38 +897,76 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         }
         const auto occlusion = audio::FmodSourceOcclusion::status();
         static std::uint32_t shownOcclusionSources = 0;
+        static std::uint64_t shownDopplerUpdates = 0;
         static bool showedOcclusionProcessing = false;
         if (occlusion.attachedSources != shownOcclusionSources ||
+            occlusion.dopplerUpdates != shownDopplerUpdates ||
             (!showedOcclusionProcessing && occlusion.processedBlocks > 0)) {
-            SPRZ_LOGI("FMOD source occlusion DSP: sources={}, processed={}, worldEvaluations={}",
+            SPZR_LOGI("FMOD source occlusion/doppler: sources={}, processed={}, "
+                      "evals={}, gain={:.2f}, cutoff={:.2f}, doppler={:.3f} (updates={}, pitchCtrl={})",
                       occlusion.attachedSources, occlusion.processedBlocks,
-                      occlusion.evaluatedSources);
+                      occlusion.evaluatedSources, occlusion.lastGain,
+                      occlusion.lastCutoff, occlusion.lastDopplerPitch,
+                      occlusion.dopplerUpdates, occlusion.pitchControlAvailable);
             shownOcclusionSources = occlusion.attachedSources;
+            shownDopplerUpdates = occlusion.dopplerUpdates;
             showedOcclusionProcessing = occlusion.processedBlocks > 0;
         }
     }
 
-    // Never query BlockSource (vtable slot 31) on the main menu or while loading
-    // when no local player exists: only an active local player owns a live region.
+    // Never query BlockSource on the main menu or while loading when no local player
+    // exists: only an active local player owns a live region.
     void* player = queryLocalPlayer(client);
     player_.store(player, std::memory_order_release);
 
     spr::Vec3 position{};
+    spr::Vec3 velocityAnchor{};
     bool havePosition = false;
     void* component = nullptr;
     GamePosition raw{};
+#if defined(SPZR_NEWER_SUPPORT)
+    const std::size_t stateVecOffset =
+        (player != nullptr) ? resolvePlayerStateVectorOffset2660(player)
+                            : kActorStateVectorComponentOffset;
+#else
+    constexpr std::size_t stateVecOffset = kActorStateVectorComponentOffset;
+#endif
     const bool readOk = player != nullptr &&
-                        safeField(player, kActorStateVectorComponentOffset, component) &&
+                        safeField(player, stateVecOffset, component) &&
                         component != nullptr &&
                         safeValue(component, raw);
     const bool valuesOk = readOk && std::isfinite(raw.x) && std::isfinite(raw.y) &&
                           std::isfinite(raw.z) && std::abs(raw.x) < kWorldLimit &&
                           std::abs(raw.y) < kWorldLimit && std::abs(raw.z) < kWorldLimit;
     if (valuesOk) {
-        position = {raw.x, raw.y + kEyeHeight, raw.z};
+        // Bedrock LocalPlayer StateVectorComponent::mPos already includes the 1.62 m
+        // standing height offset (verified against FMOD listener coordinates in live
+        // 1.26.52 telemetry). Do not add a second +1.62 m offset or the listener ends
+        // up inside the ceiling of 2-3 block rooms and misses ceiling/wall occlusion.
+        position = {raw.x, raw.y, raw.z};
+        velocityAnchor = position;
         havePosition = true;
+        // In first-person sneaking/swimming/crawling, FMOD's listener tracks the true
+        // lowered camera ear height while remaining horizontally co-located with the
+        // player; ignore third-person cameras displaced > 1.2 m from the player body.
+        if (audio::FmodSourceTap::installed()) {
+            const auto tap = audio::FmodSourceTap::snapshot();
+            if (tap.listenerUpdates > 0 && std::isfinite(tap.listenerX) &&
+                std::isfinite(tap.listenerY) && std::isfinite(tap.listenerZ) &&
+                (tap.listenerX != 0.0f || tap.listenerY != 0.0f || tap.listenerZ != 0.0f)) {
+                const double dx = static_cast<double>(tap.listenerX) - position.x;
+                const double dy = static_cast<double>(tap.listenerY) - position.y;
+                const double dz = static_cast<double>(tap.listenerZ) - position.z;
+                if ((dx * dx + dz * dz) <= (1.2 * 1.2) && std::abs(dy) <= 1.5) {
+                    position = {tap.listenerX, tap.listenerY, tap.listenerZ};
+                }
+            }
+        }
     }
 
+#if defined(SPZR_NEWER_SUPPORT)
+    void* region = queryRegion2660(client, player);
+#else
     void* region = (player != nullptr)
         ? virtualCall0(client, kClientInstanceGetRegionSlot)
         : nullptr;
@@ -509,6 +976,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
             region = nullptr;
         }
     }
+#endif
 
     if (!havePosition) {
         static int reportedPositionFailure = -1;
@@ -516,22 +984,34 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         if (reason >= 0 && reason != reportedPositionFailure) {
             reportedPositionFailure = reason;
             const char* what = reason == 0   ? "no local player (main menu or loading screen)"
-                               : reason == 1 ? "state vector component is null (offset 0x208)"
+                               : reason == 1 ? "state vector component is null"
                                : reason == 2 ? "state vector component is not readable"
                                              : "state vector held non-finite or out-of-range values";
-            SPRZ_LOGI("listener inactive: {}; acoustics stay silent and dry audio passes through "
-                      "(client={}, player={})",
-                      what, client != nullptr, player != nullptr);
+            SPZR_LOGI("listener inactive: {}; acoustics stay silent and dry audio passes through "
+                      "(client={}, player={}, stateVecOff=0x{:x})",
+                      what, client != nullptr, player != nullptr, stateVecOffset);
         }
     }
 
     const void* priorRegion = region_.exchange(region, std::memory_order_acq_rel);
     if (region && region != priorRegion) {
+        if (priorRegion != nullptr) {
+            // Dimension transition (Overworld <-> Nether <-> End): release channels
+            // tracked at the old dimension's coordinates before binding the new region.
+            audio::FmodSourceOcclusion::stop();
+            audio::FmodChannelTap::stop();
+            hadOcclusionModeSnapshot_ = false;
+            wasAnyPerSourceActive_ = false;
+            haveLastMeasuredPos_ = false;
+        }
         world_.bind(region, g_solidFunction.load(std::memory_order_acquire),
-                    std::this_thread::get_id(), 0.85f);
+                    std::this_thread::get_id(), 0.75f);
     } else if (!region && priorRegion) {
         world_.clear();
         audio::FmodSourceOcclusion::stop();
+        audio::FmodChannelTap::stop();
+        audio::FmodSourceTap::clearWorldActivity();
+        haveLastMeasuredPos_ = false;
     }
 
     bool listenerFromFmod = false;
@@ -548,12 +1028,13 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                 (candidate.x != 0.0 || candidate.y != 0.0 || candidate.z != 0.0);
             if (plausible) {
                 position = candidate;
+                velocityAnchor = candidate;
                 havePosition = true;
                 listenerFromFmod = true;
                 static bool announcedFmodListener = false;
                 if (!announcedFmodListener) {
                     announcedFmodListener = true;
-                    SPRZ_LOGI("listener position from FMOD ({:.2f}, {:.2f}, {:.2f}) after "
+                    SPZR_LOGI("listener position from FMOD ({:.2f}, {:.2f}, {:.2f}) after "
                               "{} update(s)",
                               position.x, position.y, position.z,
                               static_cast<unsigned long long>(tap.listenerUpdates));
@@ -588,7 +1069,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         const auto tap = audio::FmodSourceTap::snapshot();
         const char* sourceName = positionSource == 2 ? "FMOD listener fallback" :
                                  positionSource == 1 ? "game player component" : "none";
-        SPRZ_LOGI("SPRZ acoustic inputs: frame={}, client={}, player={}, component={}, "
+        SPZR_LOGI("SPZR acoustic inputs: frame={}, client={}, player={}, component={}, "
                   "regionPresent={}, solidQuery={}, worldAvailable={}, "
                   "positionSource='{}', gameReadOk={}, gameValuesOk={}, "
                   "usedPos=({:.2f},{:.2f},{:.2f}), haveListener={}, "
@@ -613,7 +1094,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                                reason == 2 ? "no world region" :
                                reason == 3 ? "world solid-query unresolved" :
                                              "world adapter unavailable";
-            SPRZ_LOGI("SPRZ acoustics standby: {}; havePosition={}, regionPresent={}, "
+            SPZR_LOGI("SPZR acoustics standby: {}; havePosition={}, regionPresent={}, "
                       "solidQuery={}, worldAvailable={}",
                       what, havePosition, region != nullptr, solidQueryAvailable,
                       worldAvailable);
@@ -624,30 +1105,146 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
     const auto measurementNow = std::chrono::steady_clock::now();
     const double nowSeconds =
         std::chrono::duration<double>(measurementNow.time_since_epoch()).count();
+    // Use the exact same CLOCK_MONOTONIC timebase as FmodSourceTap so per-source
+    // idle decay and finite-difference velocities share one clock authority.
+    const std::uint64_t monoNs = audio::FmodSourceTap::nowMonotonicNs();
+    const double kinNowSec =
+        (monoNs > 0) ? (static_cast<double>(monoNs) * 1.0e-9) : nowSeconds;
     const auto features = FeatureState::instance().get();
     void* fmodSystem = audio::FmodSourceTap::latestSystem();
+    const bool inLoadedWorld = havePosition && player != nullptr && region != nullptr;
     const bool inputsValid = havePosition && region != nullptr && world_.available();
     const bool regionChanged = (region != priorRegion);
 
-    // Only adopt/evaluate per-channel occlusion when actively inside a valid world;
-    // main-menu clicks and menu music must never receive per-channel DSP taps.
-    if (inputsValid && audio::FmodSourceTap::installed()) {
-        void* channel = audio::FmodSourceTap::latestChannel();
-        if (fmodSystem != nullptr) {
-            audio::FmodSourceOcclusion::setListenerPosition(position);
-            if (channel != nullptr) {
-                audio::FmodSourceOcclusion::adoptChannel(fmodSystem, channel);
+    // Compute smooth, teleport-safe listener velocity for 3D Doppler. Reset on world
+    // exit or dimension/region transitions so teleports never produce pitch spikes.
+    spr::Vec3 listenerVel{};
+    if (!inLoadedWorld) {
+        listenerVelocity_.reset();
+    } else if (regionChanged || !listenerVelocity_.initialized()) {
+        listenerVelocity_.resetTo(velocityAnchor, kinNowSec);
+    } else {
+        listenerVel = listenerVelocity_.observe(
+            velocityAnchor, kinNowSec, audio::doppler::kMaxListenerSpeed);
+        // Honor explicit non-zero FMOD listener velocity if the host ever provides one.
+        if (listenerVel.lengthSquared() < 1.0e-4 && audio::FmodSourceTap::installed()) {
+            const auto tap = audio::FmodSourceTap::snapshot();
+            const spr::Vec3 fv{tap.listenerVx, tap.listenerVy, tap.listenerVz};
+            if (audio::doppler::finiteVec(fv) && fv.lengthSquared() > 0.25 &&
+                fv.lengthSquared() <=
+                    audio::doppler::kMaxListenerSpeed * audio::doppler::kMaxListenerSpeed) {
+                listenerVel = fv;
             }
         }
-        if ((frame % 5U) == 0U) {
-            const auto config = FeatureState::instance().applyTo(spr::SoundPhysicsConfig{});
-            audio::FmodSourceOcclusion::update(world_, config);
+    }
+
+    // Drive ALL per-source occlusion modes (Occlusion, Sound Occlusion, Occlusion
+    // Lowpass, independent Occlusion Volume) and 3D Doppler Effect strictly on explicit
+    // 3D world channels while in a loaded world; 2D/UI/menu sounds are never attached.
+    // Keep 3D slot tracking armed across in-world toggle cycles so long-running streams
+    // (such as Jukebox music discs, waterfalls, portals, and minecarts) stay at unity
+    // dry passthrough when toggled off and re-engage immediately when toggled back on
+    // 2, 10, or 100 times without ever needing to replay the sound. Full DSP teardown
+    // runs strictly on world exit / menu entry.
+    const spr::OcclusionModeFlags occModes = inputsValid
+        ? features.occlusionModes()
+        : spr::OcclusionModeFlags{false, false, false, false};
+    const bool wantOcclusion = inputsValid && occModes.anyEnabled();
+    const bool wantDoppler = inLoadedWorld && features.doppler;
+    const bool anyPerSourceActive = wantOcclusion || wantDoppler;
+    const bool trackWorldSources = audio::FmodSourceTap::installed() && inLoadedWorld;
+
+    audio::FmodSourceOcclusion::setArmed(trackWorldSources);
+
+    if (!trackWorldSources) {
+        hadOcclusionModeSnapshot_ = false;
+        wasAnyPerSourceActive_ = false;
+        if (audio::FmodSourceOcclusion::status().attachedSources > 0) {
+            audio::FmodSourceOcclusion::stop();
         }
+        if (audio::FmodChannelTap::status().activeTaps > 0) {
+            audio::FmodChannelTap::stop();
+        }
+    } else {
+        const bool reenabledPerSource = anyPerSourceActive && !wasAnyPerSourceActive_;
+        wasAnyPerSourceActive_ = anyPerSourceActive;
+
+        if (fmodSystem != nullptr) {
+            audio::FmodSourceOcclusion::setListenerKinematics(
+                position, listenerVel, kinNowSec);
+            static std::atomic<void*> s_adoptSystem{nullptr};
+            s_adoptSystem.store(fmodSystem, std::memory_order_release);
+            const auto adoptOne = +[](void* ch) noexcept {
+                void* sys = s_adoptSystem.load(std::memory_order_acquire);
+                if (sys == nullptr || ch == nullptr) return;
+                if (audio::FmodSourceOcclusion::adoptChannel(sys, ch)) {
+                    audio::FmodChannelKinematics kin{};
+                    if (audio::FmodSourceTap::findChannelKinematics(ch, kin)) {
+                        audio::FmodSourceOcclusion::setSourceKinematics(
+                            ch, spr::Vec3{kin.x, kin.y, kin.z},
+                            spr::Vec3{kin.vx, kin.vy, kin.vz},
+                            kin.hasVelocity, kin.timeSeconds);
+                    }
+                }
+            };
+            audio::FmodSourceTap::drainPendingChannels(adoptOne);
+            // Also re-adopt any already-playing explicit-3D stream (e.g. a music disc
+            // that began before world inputs stabilized) straight from FmodChannelTap,
+            // pulling its live 3D coordinates from FMOD without replaying the sound.
+            if (reenabledPerSource ||
+                (anyPerSourceActive &&
+                 audio::FmodSourceOcclusion::status().attachedSources <
+                     audio::FmodChannelTap::status().activeTaps)) {
+                audio::FmodChannelTap::forEachActiveChannel(adoptOne);
+            }
+            audio::FmodSourceTap::drainChannelKinematics(
+                [](void* ch, const audio::FmodChannelKinematics& kin) noexcept {
+                    audio::FmodSourceOcclusion::setSourceKinematics(
+                        ch, spr::Vec3{kin.x, kin.y, kin.z},
+                        spr::Vec3{kin.vx, kin.vy, kin.vz},
+                        kin.hasVelocity, kin.timeSeconds);
+                });
+        }
+
+        const bool modesChanged =
+            !hadOcclusionModeSnapshot_ ||
+            occModes.occlusionModule != lastOcclusionModes_.occlusionModule ||
+            occModes.soundOcclusion != lastOcclusionModes_.soundOcclusion ||
+            occModes.occlusionLowpass != lastOcclusionModes_.occlusionLowpass ||
+            occModes.occlusionVolume != lastOcclusionModes_.occlusionVolume;
+        lastOcclusionModes_ = occModes;
+        hadOcclusionModeSnapshot_ = true;
+
+        if (wantOcclusion) {
+            // Evaluate immediately on first frame for newly positioned 3D sounds and
+            // on any live Mod Menu toggle change, plus every 3 frames (~20 Hz) for
+            // continuous wall/doorway/moving-entity tracking.
+            if (modesChanged || reenabledPerSource ||
+                audio::FmodSourceOcclusion::hasPendingInitialOcclusion() ||
+                (frame % 3U) == 0U) {
+                const auto config =
+                    FeatureState::instance().applyTo(spr::SoundPhysicsConfig{});
+                audio::FmodSourceOcclusion::update(world_, config, occModes);
+            }
+        } else if (modesChanged) {
+            // All occlusion modes toggled off: restore bit-exact unity direct gain and
+            // open filter immediately without detaching live 3D channels.
+            audio::FmodSourceOcclusion::clearOcclusionTargets();
+        }
+
+        // Frame-rate 3D Doppler update + finished-channel slot reaping (zero world
+        // raycasts; restores original channel base pitch immediately when Doppler is off).
+        audio::FmodSourceOcclusion::updateDoppler(kinNowSec, wantDoppler);
     }
 
     if (!inputsValid) {
         if (hadValidAcousticInputs_ || regionChanged) {
             hadValidAcousticInputs_ = false;
+            hadOcclusionModeSnapshot_ = false;
+            // World exit or dimension change: the old room is meaningless, so drop the
+            // held result rather than letting a new world inherit it.
+            havePublishedRoom_ = false;
+            lastPublishedWet_ = 0.0f;
             roomController_.withdraw();
             // Stop new wet input immediately; AcousticPermission preserves any active
             // tail across its bounded 3 s window and fades the wet return to zero.
@@ -665,26 +1262,82 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         audio::FmodMasterEfxBridge::clearAcoustics();
     }
 
-    if (measurementNow >= nextMeasurement_ || regionChanged || !hadValidAcousticInputs_) {
+    // Detect large single-frame player jumps (> 16 m: /tp, death respawn, pearl) and
+    // re-evaluate room acoustics immediately instead of holding the old room for 500 ms.
+    const bool playerTeleported = haveLastMeasuredPos_ &&
+        (position - lastMeasuredPos_).lengthSquared() > (16.0 * 16.0);
+    if (haveLastMeasuredPos_ &&
+        (position - lastMeasuredPos_).lengthSquared() > (48.0 * 48.0)) {
+        audio::FmodSourceOcclusion::clearOcclusionTargets();
+    }
+
+    if (measurementNow >= nextMeasurement_ || regionChanged || playerTeleported ||
+        !hadValidAcousticInputs_) {
         nextMeasurement_ = measurementNow + std::chrono::milliseconds(500);
         const bool firstWorldMeasurement = !hadValidAcousticInputs_;
         hadValidAcousticInputs_ = true;
+        lastMeasuredPos_ = position;
+        haveLastMeasuredPos_ = true;
 
         roomController_.setConfig(
             FeatureState::instance().applyTo(spr::SoundPhysicsConfig{}));
+        // RT Audio (Beta) also selects Sabine from measured room geometry (real V/S) rather
+        // than the assumed cube, so a long corridor is not voiced as a cube of its mean
+        // wall distance. Off by default, so the shipped mix is untouched.
+        roomController_.setUseMeasuredRoomGeometry(FeatureState::instance().get().rtAudio);
         const auto snap = roomController_.step(
             world_, position, reinterpret_cast<std::uintptr_t>(region),
             nowSeconds, spr::RoomAcousticController::kDefaultIntervalSeconds);
 
         if (!snap.valid) {
-            audio::FmodMasterEfxBridge::clearAcoustics();
-            audio::FmodMasterEfxBridge::tick(fmodSystem, features.reverb, features.echo, 0.0f);
+            // The controller invalidates a measurement when it has no world yet. If a
+            // room was already established, keep publishing it instead of collapsing to
+            // silence - a single empty sample is not evidence that the room is gone, and
+            // the next 500 ms tick re-measures anyway. Before any room has been published
+            // there is nothing to hold, so the existing silent standby applies.
+            if (havePublishedRoom_) {
+                audio::FmodMasterEfxBridge::tick(
+                    fmodSystem, features.reverb, features.echo,
+                    lastPublishedWet_);
+            } else {
+                // No room yet: parking the reflection shape off also clears any cluster
+                // left over from the previous world before the next measurement lands.
+                audio::FmodMasterEfxBridge::publishReflectionShape(false, 0.0f, 0.0f, 0.0f, 0.0f);
+                audio::FmodMasterEfxBridge::clearAcoustics();
+                audio::FmodMasterEfxBridge::tick(
+                    fmodSystem, features.reverb, features.echo, 0.0f);
+            }
         } else {
             if (snap.reverbAuthorized && snap.decaySeconds > 0.0f) {
                 audio::FmodMasterEfxBridge::publishRoomShape(
                     snap.decaySeconds, snap.density, snap.gainHF);
             }
+            // Ray Tracing Audio (Beta): drive the EAX early-reflection cluster from the
+            // measured reflection pattern. Off by default; while off this publishes
+            // enabled=false, which restores the loopback voicing constants exactly, so
+            // the mix is bit-identical to before the feature existed.
+            audio::FmodMasterEfxBridge::publishReflectionShape(
+                features.rtAudio, snap.spp.earlyVisibility,
+                snap.spp.meanVisibleDistance, snap.spp.portDistanceMeters,
+                snap.spp.portVisibility);
             audio::FmodMasterEfxBridge::publishAcoustics(snap.acoustics);
+            // The per-source OpenAL renderer only forwards a channel's audio once that
+            // channel has a published acoustic result. Nothing in the tree ever called
+            // publishChannelAcoustics, so every per-source block was refused
+            // (perSourceRendered=0, suppressed=13410 in the 12:08 device log) and the
+            // whole path sat dead while the shared master bus did all the work.
+            //
+            // SPZR already evaluates the room continuously; this publishes that result to
+            // each live channel so the path can run. It is deliberately the ROOM result,
+            // not a per-source one: it keeps SPZR's own behaviour and carries no new
+            // architecture. Consequence, stated plainly: every source shares one acoustic
+            // result, so this does not yet give each sound its own tone. Per-source
+            // evaluation would need the occlusion pass to publish instead, and that is a
+            // larger change than this.
+            g_publishedRoomAcoustics = snap.acoustics;
+            havePublishedRoom_ = true;
+            lastPublishedWet_ = snap.environmentWet;
+            audio::FmodChannelTap::forEachActiveChannel(&publishRoomToChannel);
             audio::FmodMasterEfxBridge::tick(
                 fmodSystem, features.reverb, features.echo, snap.environmentWet);
 
@@ -710,30 +1363,41 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                 shownDecay = snap.decaySeconds;
                 shownWet = snap.environmentWet;
                 shownEcho = snap.acoustics.echoSendGain;
-                SPRZ_LOGI(
-                    "SPRZ room: kind={} auth(in={},rev={},echo={}) "
-                    "horiz(w={}/8,pairs={},span={:.1f}m,corr={:.1f}m,rim={}/8) "
-                    "vert(ceil={}/9,unres={},h={:.1f}m,floor={:.1f}m) "
+                SPZR_LOGI(
+                    "SPZR room: kind={} auth(in={},rev={},echo={}) "
+                    "horiz(w={}/{},cliff={}/{},pairs={},span={:.1f}m,corr={:.1f}m,rim={}/{}) "
+                    "vert(ceil={}/{},unres={},h={:.1f}m,floor={}/{},fd={:.1f}m) "
                     "base(enc={:.2f},dist={:.1f}m) "
                     "spp(vis={}/{},e={:.2f},l={:.2f},t60={:.2f}s) "
                     "shape(t60={:.2f}s,dens={:.3f},hf={:.2f}) "
-                    "send=({:.3f},{:.3f},{:.3f},{:.3f}) "
+                    "chord(mfp={:.1f}m) "
+                    "send=({:.3f},{:.3f},{:.3f},{:.3f}) cut={:.3f} "
                     "echo(g={:.3f},d={:.3f}s,fb={:.2f}) wet={:.3f} rays={}",
                     spr::spaceKindName(dir.spaceKind),
                     snap.inputAuthorized, snap.reverbAuthorized, snap.echoAuthorized,
                     static_cast<unsigned>(dir.wallHits),
+                    static_cast<unsigned>(spr::DirectionalRoomAnalysis::kHorizontalRays),
+                    static_cast<unsigned>(dir.cliffHits),
+                    static_cast<unsigned>(spr::DirectionalRoomAnalysis::kHorizontalRays),
                     static_cast<unsigned>(dir.opposingWallPairs),
                     dir.minLateralSpan, dir.corridorLength,
                     static_cast<unsigned>(dir.horizonHits),
+                    static_cast<unsigned>(spr::DirectionalRoomAnalysis::kHorizonRays),
                     static_cast<unsigned>(dir.ceilingHits),
+                    static_cast<unsigned>(spr::DirectionalRoomAnalysis::kCeilingRays),
                     static_cast<unsigned>(dir.ceilingUnresolved),
-                    dir.meanCeilingHeight, dir.floorDistance,
+                    dir.meanCeilingHeight,
+                    static_cast<unsigned>(dir.floorHits),
+                    static_cast<unsigned>(spr::DirectionalRoomAnalysis::kFloorRays),
+                    dir.floorDistance,
                     snap.base.probe.enclosure, snap.base.meanHitDistance,
                     spp.visibleReturns, spp.hits,
                     spp.earlyVisibility, spp.lateVisibility, spp.decaySeconds,
                     snap.decaySeconds, snap.density, snap.gainHF,
+                    roomController_.measuredMeanFreePath(),
                     snap.acoustics.sendGain[0], snap.acoustics.sendGain[1],
                     snap.acoustics.sendGain[2], snap.acoustics.sendGain[3],
+                    roomController_.lastSendCutoff(),
                     snap.acoustics.echoSendGain, snap.acoustics.echoDelay,
                     snap.acoustics.echoFeedback, snap.environmentWet,
                     snap.totalRaysCast);
@@ -741,20 +1405,20 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         }
 
         if (firstWorldMeasurement) {
-            sprz::diag::flushIfDue();
+            spzr::diag::flushIfDue();
         }
 
         const auto efx = audio::FmodMasterEfxBridge::status();
         static bool dumpedEfxState = false;
         if (efx.dspAttached && !dumpedEfxState) {
             dumpedEfxState = true;
-            sprz::diag::dumpState("EFX master DSP attached");
+            spzr::diag::dumpState("EFX master DSP attached");
         }
         static bool shownPerSource = false;
         if (efx.perSourceEnabled && !shownPerSource) {
             shownPerSource = true;
             const auto taps = audio::FmodChannelTap::status();
-            SPRZ_LOGI("per-source EFX: enabled, live={}, rendered={}, suppressed={}, dropped={}, taps={}",
+            SPZR_LOGI("per-source EFX: enabled, live={}, rendered={}, suppressed={}, dropped={}, taps={}",
                       efx.perSourceLive,
                       static_cast<unsigned long long>(efx.perSourceRendered),
                       static_cast<unsigned long long>(efx.perSourceSuppressed),
@@ -763,7 +1427,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         }
         static bool shownEfxAttached = false;
         if (efx.dspAttached != shownEfxAttached) {
-            SPRZ_LOGI("OpenAL Soft EFX master DSP {} (rate={} Hz, inPerm={}, outPerm={:.2f}, "
+            SPZR_LOGI("OpenAL Soft EFX master DSP {} (rate={} Hz, inPerm={}, outPerm={:.2f}, "
                       "processed={}, dryOnly={}, queueDrops={})",
                       efx.dspAttached ? "attached" : "detached", efx.sampleRate,
                       efx.inputPermitted, efx.outputPermission,

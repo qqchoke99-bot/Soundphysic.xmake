@@ -1,4 +1,4 @@
-# SPRZ FMOD custom-DSP ABI status
+# SPZR FMOD custom-DSP ABI status
 
 Date: 2026-11-04
 
@@ -6,7 +6,7 @@ Date: 2026-11-04
 
 - Target runtime file: `binaries/1.26.52/libfmod.so`, Build ID `4b8a6d0f35523701689a1db408d649a9`.
 - The target exports the FMOD C++ wrappers needed for graph control, including `System::createDSP(FMOD_DSP_DESCRIPTION const*, FMOD::DSP**)`, `System::getSoftwareFormat`, `System::lockDSP/unlockDSP`, `ChannelControl::addDSP/removeDSP`, `DSP::setUserData/getUserData/release`.
-- OpenAL Soft is already built from source as a static library and linked into the Android SPRZ shared object. The existing `ModMain.cpp` probe references its ALC entry points, so the linker retains it. The final mod has no `libopenal.so` runtime dependency; OpenAL Soft is bundled inside the mod. This only verifies packaging/runtime presence—not an audible FMOD-to-OpenAL route.
+- OpenAL Soft is already built from source as a static library and linked into the Android SPZR shared object. The existing `ModMain.cpp` probe references its ALC entry points, so the linker retains it. The final mod has no `libopenal.so` runtime dependency; OpenAL Soft is bundled inside the mod. This only verifies packaging/runtime presence—not an audible FMOD-to-OpenAL route.
 - The public FMOD DSP-description documentation gives the structure fields and callback positions used by the header in this project. A local 64-bit C++ layout check passes: `read` offset 72, `parameterDescriptions` offset 104, `userData` offset 184, total size 216. Reference: https://bobthenameless.github.io/fmod-studio-docs/generated/FMOD_DSP_DESCRIPTION.html
 - This supports the expected data layout, but does not prove the target runtime's SDK version or callback semantics on-device.
 

@@ -1,5 +1,5 @@
 // Comprehensive geometry, transition, material, block-edit, dimension, invalid-input,
-// cadence, and game-thread ray-budget regression suite for SPRZ's additive horizontal +
+// cadence, and game-thread ray-budget regression suite for SPZR's additive horizontal +
 // vertical + SPP + original SPR RoomAcousticController.
 
 #include "spr/RoomAcousticController.hpp"
@@ -280,6 +280,43 @@ int main() {
               stripSnap.acoustics.sendGain[0] > stripSnap.acoustics.sendGain[3],
           "tunnel favors tight early reflections over cavern band 3");
 
+    // 7b. A long bore must produce an actual tail, not just a wet smear.
+    //
+    // Reported as "1 wide x 2 high x very long tunnel: it feels only wet but there is no
+    // reverb return". Two independent defects produced exactly that:
+    //   * the EFX modal density was derived from the tunnel's CROSS-SECTION (minLat * 1.6
+    //     = 2.5 m), so a 150-block bore was rendered with a 2.5 m closet's echo spacing and
+    //     density collapsed to OpenAL's 0.00 floor - all taps in one short cluster;
+    //   * the Sabine box was capped at a 24 m stub and plain Sabine saturates over a tube,
+    //     so T60 stayed ~0.1 s no matter how far the tunnel ran.
+    // Both are asserted here, in the ordering and in the length dependence.
+    auto boreWorld = [](float mat, int halfLen) {
+        return SyntheticWorld([=](BlockPos p) {
+            if (std::abs(p.z) > halfLen) return mat; // capped ends
+            if (p.y <= 0 || p.y >= 3) return mat;    // 2-block-tall air: y = 1, 2
+            if (p.x != 0) return mat;                // 1-block-wide air: x = 0
+            return 0.0f;
+        });
+    };
+    const auto longStoneBore = evalFresh(boreWorld(kStone, 80), {0.5, 2.62, 0.5});
+    const auto shortStoneBore = evalFresh(boreWorld(kStone, 4), {0.5, 2.62, 0.5});
+    const auto longDirtBore = evalFresh(boreWorld(kGrass, 80), {0.5, 2.62, 0.5});
+    std::fprintf(stderr,
+                 "[room-ctrl] bore 1x2 stone 160m: t60=%.2fs density=%.3f | stone 8m: t60=%.2fs "
+                 "density=%.3f | dirt 160m: t60=%.2fs\n",
+                 longStoneBore.decaySeconds, longStoneBore.density, shortStoneBore.decaySeconds,
+                 shortStoneBore.density, longDirtBore.decaySeconds);
+    check(longStoneBore.directional.spaceKind == AcousticSpaceKind::Tunnel,
+          "long 1x2 bore still classified as Tunnel");
+    check(longStoneBore.density >= 0.35f,
+          "long bore has real modal density (not the 0.00 closet floor)");
+    check(longStoneBore.decaySeconds >= 0.70f,
+          "long bore sustains an audible reverb tail (>= 0.70 s)");
+    check(longStoneBore.decaySeconds > 1.6f * shortStoneBore.decaySeconds,
+          "bore tail grows with axial length instead of saturating at a 24 m stub");
+    check(longStoneBore.decaySeconds > longDirtBore.decaySeconds,
+          "hard-rock bore rings longer than a dirt bore (perimeter loss)");
+
     // 8. Indoor 6x6x4 rooms: material differentiation (stone > wood > wool) & no echo.
     auto makeBox = [](int halfW, int ceilY, float mat) {
         return SyntheticWorld([=](BlockPos p) {
@@ -432,6 +469,55 @@ int main() {
               insideHouse.decaySeconds < deepCave.decaySeconds,
           "entering wooden house smoothly re-authorizes shorter warm indoor reverb");
 
+    // 12b. Doorway entry latency, measured in metres walked at Bedrock's 4.317 m/s.
+    //
+    // Walking into a house used to take several steps before any reverb was audible: the
+    // envelope faded in from exact zero with a 0.42 s rise on wet and 0.30 s on each send
+    // band even though the geometry authorises the room one step inside the door. Measured
+    // before the fix, a 15x15 house needed 0.95 s / 4.1 m (~6.8 steps) to reach 90% of the
+    // indoor level. A real room's diffuse field is established within a mean free path once
+    // you are past the door jamb, so the requirement below is one step.
+    {
+        SyntheticWorld entry([](BlockPos p) {
+            if (p.y <= 0) return kGrass;
+            // 15 x 15 interior, 5 high, 3-wide 2-high doorway at x == 41.
+            if (p.y >= 1 && p.y <= 6 && p.x >= 41 && p.x <= 55 && std::abs(p.z) <= 7) {
+                if (p.x == 41 && std::abs(p.z) <= 1 && p.y <= 2) return 0.0f;
+                if (p.x == 41 || p.x == 55 || std::abs(p.z) == 7 || p.y == 6) return kWood;
+            }
+            return 0.0f;
+        });
+        RoomAcousticController ctrl;
+        constexpr double kWalkSpeed = 4.317;   // Bedrock players walk 4.317 m/s
+        constexpr double kTickSec = 0.05;
+        constexpr double kCadenceSec = 0.50;   // BedrockRuntime measures every 500 ms
+        double t = 500.0;
+        double x = 35.0;                       // 6 m outside the doorway plane
+        for (double wx = x - 6.0; wx < x; wx += 0.25) { ctrl.step(entry, {wx, 2.62, 0.0}, 1u, t); t += 0.5; }
+        double nextMeasure = t;
+        double crossedAt = -1.0;
+        double ninetyAt = -1.0;
+        float settled = 0.0f;
+        RoomAcousticSnapshot snap{};
+        for (int i = 0; i < 200; ++i) {
+            x += kWalkSpeed * kTickSec;
+            t += kTickSec;
+            if (x >= 41.0 && crossedAt < 0.0) crossedAt = t;
+            if (t >= nextMeasure) { snap = ctrl.step(entry, {x, 2.62, 0.0}, 1u, t); nextMeasure = t + kCadenceSec; }
+            const float level = maxBand(snap.acoustics) * snap.environmentWet;
+            settled = std::max(settled, level);
+            if (settled > 0.05f && ninetyAt < 0.0 && level >= 0.9f * settled) ninetyAt = t;
+        }
+        const double latencySec = (crossedAt > 0.0 && ninetyAt > 0.0) ? (ninetyAt - crossedAt) : 1.0e9;
+        const double latencyMetres = latencySec * kWalkSpeed;
+        std::printf("[room-ctrl] house entry: 90%% of indoor wet after %.2f s = %.2f m = %.1f steps\n",
+                    latencySec, latencyMetres, latencyMetres / 0.6);
+        check(crossedAt > 0.0 && ninetyAt > 0.0,
+              "walking through a doorway reaches the indoor wet level at all");
+        check(latencyMetres <= 1.8,
+              "doorway entry reaches 90% of indoor reverb within one step (<= 1.8 m)");
+    }
+
     // 13. Cadence, dimension change, teleport, withdrawal, and invalid/NaN input checks.
     {
         SyntheticWorld cave = makeBox(12, 12, kStone);
@@ -466,7 +552,91 @@ int main() {
               "null region token withdraws permission");
     }
 
-    // 14. Game-thread ray count, voxel query count, and execution time budget.
+    // 14. High-density ray coverage (>= 20 rays in every direction) & continuous
+    //     multi-level jagged underground cave walkthrough (reproduces spzr-log-2.txt:
+    //     2-3 block thin cave ceiling separating stacked underground chambers under deep
+    //     overworld stone, stair-stepped cave arches, alcoves, and 1x1 stalagmites/pillars).
+    static_assert(DirectionalRoomAnalysis::kHorizontalRays >= 20,
+                  "horizontal ring must cast >= 20 rays");
+    // The upper-horizon ring must be at least as dense as the level wall ring it is
+    // cross-referenced against (both 24 now, 15 deg spacing), and still an even count so
+    // opposing sectors can be paired into kHorizonAxes.
+    static_assert(DirectionalRoomAnalysis::kHorizonRays ==
+                      DirectionalRoomAnalysis::kHorizontalRays,
+                  "upper-horizon ring must match the level ring's angular density");
+    static_assert(DirectionalRoomAnalysis::kHorizonRays % 2 == 0,
+                  "upper-horizon ring must have an even sector count for axis pairing");
+    static_assert(DirectionalRoomAnalysis::kCeilingRays >= 20,
+                  "ceiling dome must cast >= 20 rays");
+    static_assert(DirectionalRoomAnalysis::kFloorRays >= 20,
+                  "floor dome must cast >= 20 rays");
+    {
+        RaycastSettings defaultSphere{};
+        check(defaultSphere.rayCount >= 20,
+              "spherical environment probe casts >= 20 rays");
+
+        SyntheticWorld stackedJaggedCave([](BlockPos p) {
+            // Deep underground cave at y = -18 .. -9, separated by ONLY a 2-3 block
+            // stone bridge (y = -8 .. -6) from an upper cavern (y = -5 .. +4), with
+            // solid overworld rock at y >= +5 up to y = +64.
+            if (p.y <= -19) return kStone;
+            if (p.y >= 5 && p.y <= 64) return kStone;
+            // Jagged undulating cave walls + side alcoves
+            const int halfZ = 9 + ((p.x * 3 + 100) % 5) - ((p.y + 20) % 3);
+            if (p.x <= -32 || p.x >= 32 || std::abs(p.z) >= halfZ) return kStone;
+            // Stair-stepped 2-3 block stone ceiling bridge between lower & upper caves
+            const int bridgeLow = -9 + ((std::abs(p.x) + std::abs(p.z)) % 3);
+            const int bridgeHigh = bridgeLow + 2; // 3 blocks thick, air immediately above!
+            if (p.y >= bridgeLow && p.y <= bridgeHigh) return kStone;
+            // Scattered 1x1 cave stalagmites/dripstone pillars inside the lower chamber
+            if (p.y >= -18 && p.y <= -12 &&
+                ((p.x == -8 && p.z == 2) || (p.x == 0 && p.z == -2) ||
+                 (p.x == 7 && p.z == 1) || (p.x == 14 && p.z == -1))) {
+                return kStone;
+            }
+            return 0.0f;
+        });
+
+        RoomAcousticController caveWalker;
+        double ct = 50.0;
+        int caveSteps = 0;
+        int caveDropouts = 0;
+        float minCaveWet = 1.0f;
+        float minCaveBand = 1.0f;
+        float maxStepDelta = 0.0f;
+        float prevWet = -1.0f;
+        for (double cx = -22.5; cx <= 22.5; cx += 1.5) {
+            const double cz = 1.5 * std::sin(cx * 0.25);
+            const BlockPos eb{static_cast<int>(std::floor(cx)), -16,
+                              static_cast<int>(std::floor(cz))};
+            if (stackedJaggedCave.occlusion(eb) > 0.0f) continue;
+            const auto s = caveWalker.step(stackedJaggedCave, {cx, -16.38, cz}, 0x777u, ct);
+            ct += 0.5;
+            ++caveSteps;
+            check(s.base.raysCast >= 20 && s.spp.rays >= 20 &&
+                      s.acoustics.environmentRayCount >= 20 &&
+                      s.directional.raysCast >= 80,
+                  "every raycasting subsystem fires >= 20 rays per tick");
+            const float mb = maxBand(s.acoustics);
+            if (!s.reverbAuthorized || s.environmentWet < 0.45f || mb < 0.35f ||
+                s.directional.ceilingCoverage < 0.55f) {
+                ++caveDropouts;
+            }
+            minCaveWet = std::min(minCaveWet, s.environmentWet);
+            minCaveBand = std::min(minCaveBand, mb);
+            if (prevWet >= 0.0f) {
+                maxStepDelta = std::max(maxStepDelta, std::abs(s.environmentWet - prevWet));
+            }
+            prevWet = s.environmentWet;
+        }
+        std::printf("[room-ctrl] stacked jagged cave walk: steps=%d dropouts=%d "
+                    "minWet=%.3f minMaxBand=%.3f maxDeltaWet=%.3f\n",
+                    caveSteps, caveDropouts, minCaveWet, minCaveBand, maxStepDelta);
+        check(caveSteps >= 25 && caveDropouts == 0 && maxStepDelta <= 0.14f,
+              "stacked jagged cave with thin bridge & pillars has zero dropouts or abrupt dips");
+    }
+
+    // 15. Game-thread ray count, voxel query count, and execution time budget.
     struct BenchCase { const char* name; const SyntheticWorld* world; };
     const SyntheticWorld benchCave = makeBox(12, 12, kStone);
     const SyntheticWorld benchMega = makeBox(60, 82, kStone);
@@ -496,10 +666,11 @@ int main() {
                     static_cast<unsigned long long>(avgRays),
                     static_cast<unsigned long long>(avgVoxels),
                     avgUs);
-        // Hard upper bounds per 500ms tick (2 Hz): bounded segments, bounded voxel
-        // steps, and well under 2 ms game-thread cost (measured ~20..110 us).
-        check(avgRays <= 260 && avgVoxels <= 20000 && avgUs < 2000.0,
-              "game-thread ray/voxel/time budget stays strictly bounded");
+        // Hard upper bounds per 500ms tick (2 Hz) with >=20 rays in every direction:
+        // bounded segments, bounded voxel steps, and well under 2 ms game-thread cost
+        // (measured ~25..160 us = < 0.03% of one 500 ms evaluation interval).
+        check(avgRays >= 200 && avgRays <= 460 && avgVoxels <= 36000 && avgUs < 2000.0,
+              "game-thread high-density ray/voxel/time budget stays strictly bounded");
     }
 
     if (g_failures == 0) {

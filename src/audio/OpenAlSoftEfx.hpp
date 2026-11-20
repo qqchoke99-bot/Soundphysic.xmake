@@ -14,11 +14,18 @@ namespace sprbedrock::audio {
 class OpenAlSoftEfx final {
 public:
     static constexpr std::size_t kReverbBands = 4;
+
     // Auxiliary send layout: 0 = reverb band 0, 1 = dedicated Echo, 2 = reverb
-    // band 1, 3 = reverb bands 2/3. The Echo slot is a real AL_EFFECT_ECHO, not an
-    // EAX reverb band, so its delay/feedback/damping stay independently tunable.
+    // band 1, 3 = reverb band 2, 4 = reverb band 3 (falls back to combined 2/3 on
+    // send 3 if a device grants only 4 sends), 5 = RT Audio port chamber.
+    //
+    // OpenAL Soft hard-caps sends at MaxSendCount = 6 (core/voice.h), so 6 is the
+    // ceiling - there is no spare send beyond this one. Effect *slots* are not so
+    // limited (AuxiliaryEffectSlotMax = 64), so extra effects are cheap to add as
+    // long as each one gets one of the six sends.
     static constexpr std::size_t kEchoSlot = 1;
-    static constexpr std::size_t kAuxSends = 4;
+    static constexpr std::size_t kPortSend = 5;
+    static constexpr std::size_t kAuxSends = 6;
 
     OpenAlSoftEfx() = default;
     ~OpenAlSoftEfx();
@@ -43,7 +50,31 @@ public:
     ALCcontext* makeCurrent() noexcept;
     void restoreCurrent(ALCcontext* previous) noexcept;
     bool configureReverbBands(const spr::SoundPhysicsConfig& config) noexcept;
+    // Applies balanced pure-wet-bus voicing for the FMOD additive loopback bridge:
+    // raises diffuse EAX reverb presence across all 4 bands so room/cave space reads
+    // clearly over unattenuated dry FMOD audio, and trims the dual-tap Echo slot so
+    // discrete repeats sit naturally beneath the reverb tail without clipping.
+    bool configureLoopbackVoicing(const spr::SoundPhysicsConfig& config) noexcept;
     bool applySource(ALuint source, const spr::AcousticResult& environment) noexcept;
+
+    // Ray Tracing Audio (beta): map a measured reflection pattern onto the EAX reverb's
+    // early-reflection controls, the way Sound Physics Perfected drives them from its
+    // reverb-seeking rays. `earlyVisibility` is the fraction of sub-50 ms returns that
+    // reach the listener; `earlyArrivalMeters` is the mean path length of those returns.
+    //
+    // `ReflectionsDelay` shifts OpenAL Soft's four fixed early taps (0, 1.0, 2.1 and
+    // 3.4 ms in alc/effects/reverb.cpp), so this moves the whole cluster later in time
+    // by the measured flight time instead of leaving it at ~0 ms. That delayed cluster
+    // is the audible difference: reverb starts when the first reflection arrives rather
+    // than the instant the sound does.
+    //
+    // Disabled state restores the loopback voicing constants exactly, so turning the
+    // toggle off leaves the mix bit-identical to before this feature existed.
+    bool applyReflectionShape(bool enabled, float earlyVisibility,
+                              float earlyArrivalMeters) noexcept;
+    // Whether the reflection cluster is currently driven by measurement rather than by
+    // the loopback constants. Diagnostic.
+    bool reflectionShapeActive() const noexcept { return reflectionShapeOn_; }
 
     // Connects the loopback source to the effect slots. This is the step that makes a
     // slot audible at all: OpenAL only computes a wet send for a slot the source is
@@ -96,6 +127,13 @@ public:
     ALuint echoEffect() const noexcept { return echo_; }
     ALuint echoSlot() const noexcept { return echoSlot_; }
     ALuint echoFilter() const noexcept { return echoFilter_; }
+    ALuint portSlot() const noexcept { return portSlot_; }
+    ALuint portFilter() const noexcept { return portFilter_; }
+    // Distance, in metres, that measured reflections travelled into the connected space.
+    // Zero means no connected space was found, which silences the port chamber.
+    bool applyPortChamber(bool enabled, float portDistanceMetres,
+                          float visibility) noexcept;
+    bool portChamberActive() const noexcept { return portChamberOn_; }
     const std::array<ALuint, kReverbBands>& sendFilters() const noexcept { return sendFilters_; }
 
 private:
@@ -108,6 +146,7 @@ private:
     int maxAuxSends_ = 0;
     int outputRate_ = 0;
     bool loopback_ = false;
+    bool loopbackVoiced_ = false;
     std::array<ALuint, kReverbBands> slots_{};
     std::array<ALuint, kReverbBands> reverbs_{};
     ALuint directFilter_ = 0;
@@ -123,9 +162,29 @@ private:
     float committedEchoFeedback_ = -1.0f;
     float committedEchoSpread_ = -99.0f;
     ALuint echoFilter_ = 0;
+    // RT Audio port chamber: reflections that leave the sounding space and travel into a
+    // connected one. Separate effect + slot from the four listener reverb bands, because
+    // its arrival time is per-source geometry, not the listener's room.
+    ALuint port_ = 0;
+    ALuint portSlot_ = 0;
+    ALuint portFilter_ = 0;
+    bool portChamberOn_ = false;
+    float portDistance_ = -1.0f;
+    float portVisibility_ = -1.0f;
+    float portChamberGain_ = 0.0f;
     std::array<ALuint, kReverbBands> sendFilters_{};
     float reverbSendGain_ = -1.0f;
     float echoSendGain_ = -1.0f;
+    // Last ray-traced reflection shape written, for redundant-update suppression.
+    bool reflectionShapeOn_ = false;
+    float reflectionGain_ = -1.0f;
+    float reflectionDelay_ = -1.0f;
+    // Exact pre-feature band-0 values, read back from OpenAL after the loopback voicing is
+    // written. Restoring these rather than an assumed constant is what makes "off" a true
+    // A/B: OpenAL Soft does not keep 0.007f as a readable value, so a guessed restore
+    // value silently shifts the early cluster.
+    float reflectionBaselineGain_ = -1.0f;
+    float reflectionBaselineDelay_ = -1.0f;
 };
 
 } // namespace sprbedrock::audio

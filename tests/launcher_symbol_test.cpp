@@ -23,7 +23,7 @@ namespace {
 //   _ZN 2pl 7modmenu 14registerModule E RK NS0_ 10ModuleInfo E
 //                            ^14 = len("registerModule")  ^10 = len("ModuleInfo")
 bool checkRegisterName() {
-    const std::string name = sprz::launcher::registerSymbolName();
+    const std::string name = spzr::launcher::registerSymbolName();
     struct Part {
         const char* text;
         const char* why;
@@ -54,7 +54,7 @@ bool checkRegisterName() {
 }
 
 bool checkUnregisterName() {
-    const std::string name = sprz::launcher::unregisterSymbolName();
+    const std::string name = spzr::launcher::unregisterSymbolName();
     if (name.find("_ZN2pl7modmenu16unregisterModule") == std::string::npos) {
         std::fprintf(stderr, "[launcher] unregisterModule prefix wrong: %s\n", name.c_str());
         return false;
@@ -76,7 +76,7 @@ bool checkUnregisterName() {
 int main() {
     const bool ok = checkRegisterName() && checkUnregisterName();
     if (ok)
-        std::printf("[launcher] symbols: %s , %s\n", sprz::launcher::registerSymbolName(),
-                    sprz::launcher::unregisterSymbolName());
+        std::printf("[launcher] symbols: %s , %s\n", spzr::launcher::registerSymbolName(),
+                    spzr::launcher::unregisterSymbolName());
     return ok ? 0 : 1;
 }

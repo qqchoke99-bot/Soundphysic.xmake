@@ -13,9 +13,12 @@
 #include <set>
 
 #include "bedrock/FeatureState.hpp"
-#include "sprz/Log.hpp"
+#include "spzr/Log.hpp"
+#if defined(SPZR_NEWER_SUPPORT)
+#include "spzr/Version.hpp"
+#endif
 
-namespace sprz::launcher {
+namespace spzr::launcher {
 namespace {
 
 using RegisterFn = bool (*)(const abi::ModuleInfo&);
@@ -70,10 +73,14 @@ constexpr const char* kUnregisterAlternatives[] = {
 void resolveSymbols() noexcept {
     if (g_resolved) return;
 
+    bool loadedNow = false;
     void* handle = dlopen(kPreloaderSoname, RTLD_NOW | RTLD_NOLOAD);
-    if (handle == nullptr) handle = dlopen(kPreloaderSoname, RTLD_NOW);
     if (handle == nullptr) {
-        SPRZ_LOGW("launcher menu: {} not loadable yet ({}); will retry",
+        handle = dlopen(kPreloaderSoname, RTLD_NOW);
+        loadedNow = (handle != nullptr);
+    }
+    if (handle == nullptr) {
+        SPZR_LOGW("launcher menu: {} not loadable yet ({}); will retry",
                   kPreloaderSoname, dlerror() ? dlerror() : "unknown");
         g_nextRetryNs = nowNs() + 1'000'000'000ULL;
         return;
@@ -89,6 +96,9 @@ void resolveSymbols() noexcept {
         g_unregister = reinterpret_cast<UnregisterFn>(dlsym(handle, candidate));
         if (g_unregister != nullptr) break;
     }
+    if (!loadedNow) {
+        dlclose(handle);
+    }
     if (g_register == nullptr) {
         // Retried every second; warn once so a launcher build without the export does
         // not fill the log at 5 Hz.
@@ -98,7 +108,7 @@ void resolveSymbols() noexcept {
             // Name the exact spelling that was tried: a mangling mismatch and a
             // genuinely missing export are identical in a log otherwise, and that
             // ambiguity is what let this bug survive four releases.
-            SPRZ_LOGW("launcher menu: {} loaded but registerModule not found as {}; "
+            SPZR_LOGW("launcher menu: {} loaded but registerModule not found as {}; "
                       "will retry", kPreloaderSoname, kRegisterMangled);
         }
         g_nextRetryNs = nowNs() + 1'000'000'000ULL;
@@ -107,7 +117,7 @@ void resolveSymbols() noexcept {
     g_resolvedOk = true;
     g_resolved = true;
     g_nextRetryNs = 0;
-    SPRZ_LOGI("launcher menu: registerModule resolved at {}",
+    SPZR_LOGI("launcher menu: registerModule resolved at {}",
               reinterpret_cast<void*>(g_register));
 }
 
@@ -123,7 +133,18 @@ bool retryReady() noexcept {
 }
 
 bool parseBool(std::string_view text) noexcept {
-    return text == "true" || text == "1" || text == "on";
+    if (text == "1") return true;
+    auto eqIgnoreCase = [](std::string_view a, std::string_view b) noexcept {
+        if (a.size() != b.size()) return false;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            char ca = a[i];
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+            if (ca != b[i]) return false;
+        }
+        return true;
+    };
+    return eqIgnoreCase(text, "true") || eqIgnoreCase(text, "on") ||
+           eqIgnoreCase(text, "yes");
 }
 
 abi::ConfigEntry toggleEntry(std::string key, std::string displayName) {
@@ -146,44 +167,101 @@ struct CardSpec {
     void (*applyKey)(std::string_view key, bool on); // config sink (may be null)
 };
 
-void applyReverb(bool on) { sprbedrock::bedrock::FeatureState::instance().setReverb(on); }
-void applyEcho(bool on) { sprbedrock::bedrock::FeatureState::instance().setEcho(on); }
-void applyOcclusion(bool on) { sprbedrock::bedrock::FeatureState::instance().setOcclusion(on); }
+#if defined(SPZR_NEWER_SUPPORT)
+constexpr const char* kReverbId = "spzr_ns.reverb";
+constexpr const char* kEchoId = "spzr_ns.echo";
+constexpr const char* kOcclusionId = "spzr_ns.occlusion";
+constexpr const char* kOcclusionVolumeId = "spzr_ns.occlusion_volume";
+constexpr const char* kDopplerId = "spzr_ns.doppler";
+constexpr const char* kRtAudioId = "spzr_ns.rt_audio";
+#else
+constexpr const char* kReverbId = "spzr.reverb";
+constexpr const char* kEchoId = "spzr.echo";
+constexpr const char* kOcclusionId = "spzr.occlusion";
+constexpr const char* kOcclusionVolumeId = "spzr.occlusion_volume";
+constexpr const char* kDopplerId = "spzr.doppler";
+constexpr const char* kRtAudioId = "spzr.rt_audio";
+#endif
+
+void applyReverb(bool on) {
+    sprbedrock::bedrock::FeatureState::instance().setReverb(on);
+    SPZR_LOGI("feature toggle: {} = {}", kReverbId, on);
+}
+void applyEcho(bool on) {
+    sprbedrock::bedrock::FeatureState::instance().setEcho(on);
+    SPZR_LOGI("feature toggle: {} = {}", kEchoId, on);
+}
+void applyOcclusion(bool on) {
+    sprbedrock::bedrock::FeatureState::instance().setOcclusion(on);
+    SPZR_LOGI("feature toggle: {} = {}", kOcclusionId, on);
+}
 void applyOcclusionVolume(bool on) {
     sprbedrock::bedrock::FeatureState::instance().setOcclusionVolume(on);
+    SPZR_LOGI("feature toggle: {} = {}", kOcclusionVolumeId, on);
 }
-void applyDoppler(bool on) { sprbedrock::bedrock::FeatureState::instance().setDoppler(on); }
+void applyDoppler(bool on) {
+    sprbedrock::bedrock::FeatureState::instance().setDoppler(on);
+    SPZR_LOGI("feature toggle: {} = {}", kDopplerId, on);
+}
+void applyRtAudio(bool on) {
+    sprbedrock::bedrock::FeatureState::instance().setRtAudio(on);
+    SPZR_LOGI("feature toggle: {} = {}", kRtAudioId, on);
+}
 
 void applyOcclusionConfig(std::string_view key, bool on) {
     auto& state = sprbedrock::bedrock::FeatureState::instance();
-    if (key == "soundOcclusion") state.setSoundOcclusion(on);
-    else if (key == "occlusionLowpass") state.setOcclusionLowpass(on);
+    if (key == "soundOcclusion") {
+        state.setSoundOcclusion(on);
+        SPZR_LOGI("feature toggle: {}.soundOcclusion = {}", kOcclusionId, on);
+    } else if (key == "occlusionLowpass") {
+        state.setOcclusionLowpass(on);
+        SPZR_LOGI("feature toggle: {}.occlusionLowpass = {}", kOcclusionId, on);
+    }
 }
 
-constexpr std::array<CardSpec, 5> kCards{{
-    {"sprz.reverb", "Reverb", "SPR room reverb feature toggle.", true, false,
+constexpr std::array<CardSpec, 6> kCards{{
+    {kReverbId, "Reverb", "SPR room reverb feature toggle.", true, false,
      &applyReverb, nullptr},
-    {"sprz.echo", "Echo", "SPR reflected-echo feature toggle.", true, false,
+    {kEchoId, "Echo", "SPR reflected-echo feature toggle.", true, false,
      &applyEcho, nullptr},
-    {"sprz.occlusion", "Occlusion",
-     "Controls obstruction and muffling. Occlusion Volume is a separate effect module.",
+    {kOcclusionId, "Occlusion",
+     "Controls obstruction attenuation and low-pass wall muffling. "
+     "Occlusion Volume is a separate effect module.",
      true, true, &applyOcclusion, &applyOcclusionConfig},
-    {"sprz.occlusion_volume", "Occlusion Volume",
-     "EFX: sets the direct loudness remaining for sounds behind obstacles. "
-     "Clear-path sounds are unchanged.",
+    {kOcclusionVolumeId, "Occlusion Volume",
+     "EFX: scales down direct loudness for 3D sounds behind walls and obstacles. "
+     "Clear-path and UI sounds stay untouched.",
      true, false, &applyOcclusionVolume, nullptr},
-    {"sprz.doppler", "Doppler Effect", "SPR moving-source Doppler feature toggle.", false,
+    {kDopplerId, "Doppler Effect",
+     "Physical 3D Doppler pitch shift for moving sounds and player movement.", true,
      false, &applyDoppler, nullptr},
+    {kRtAudioId, "RT Audio (Beta)",
+     "Beta: traces reflections from each sound source and plays them as discrete "
+     "early reflections, so reverb starts when the first reflection arrives instead "
+     "of instantly. Changes how the mix sounds - off by default.", false,
+     false, &applyRtAudio, nullptr},
 }};
 
+#if defined(SPZR_NEWER_SUPPORT)
+std::string& runtimeModIdStorage() {
+    static std::string id(spzr::version::Name);
+    return id;
+}
+const char* activeModId() noexcept {
+    const std::string& id = runtimeModIdStorage();
+    return id.empty() ? "SPZR Newer Support" : id.c_str();
+}
+#else
 constexpr const char* kModId = "Sound Physic Zero Remastered";
+constexpr const char* activeModId() noexcept { return kModId; }
+#endif
 
 abi::ModuleInfo buildCard(const CardSpec& spec) {
     abi::ModuleInfo info;
     info.moduleId = spec.id;
     info.displayName = spec.title;
     info.description = spec.description;
-    info.modId = kModId;
+    info.modId = activeModId();
     info.defaultEnabled = spec.defaultEnabled;
     info.hideInHudEditor = false;
 
@@ -218,44 +296,42 @@ bool registerLauncherMenu() noexcept {
     resolveSymbols();
     if (!g_resolvedOk) return false;
 
-    bool all = true;
-    int succeeded = 0;
-    for (const CardSpec& spec : kCards) {
-        // Each card is constructed, registered and then destroyed inside this
-        // scope; the launcher copies what it keeps.
-        const abi::ModuleInfo info = buildCard(spec);
-        const bool ok = g_register(info);
-        SPRZ_LOGI("launcher menu card '{}' registered: {}", spec.id, ok);
-        if (!ok) {
-            // The preloader logs its own rejection reason (missing field, bad config
-            // type, duplicate id) but at its log level, which the device may not show.
-            // Repeat the essentials here so the SPRZ log line alone is actionable.
-            SPRZ_LOGW("launcher menu card '{}' rejected by preloader: modId='{}' "
-                      "configs={} defaultEnabled={} descriptionLen={}", spec.id, kModId,
-                      static_cast<int>(buildCard(spec).configs.size()),
-                      spec.defaultEnabled, static_cast<int>(std::strlen(spec.description)));
+    try {
+        bool all = true;
+        int succeeded = 0;
+        for (const CardSpec& spec : kCards) {
+            if (g_registeredIds.count(spec.id) != 0) {
+                ++succeeded;
+                continue;
+            }
+            // Each card is constructed, registered and then destroyed inside this
+            // scope; the launcher copies what it keeps.
+            const abi::ModuleInfo info = buildCard(spec);
+            const bool ok = g_register(info);
+            SPZR_LOGI("launcher menu card '{}' registered: {}", spec.id, ok);
+            if (!ok) {
+                SPZR_LOGW("launcher menu card '{}' rejected by preloader: modId='{}' "
+                          "configs={} defaultEnabled={} descriptionLen={}",
+                          spec.id, activeModId(), static_cast<int>(info.configs.size()),
+                          spec.defaultEnabled,
+                          static_cast<int>(std::strlen(spec.description)));
+                all = false;
+            } else {
+                g_registeredIds.insert(spec.id);
+                ++succeeded;
+            }
         }
-        // A card that registered before must never be registered again: the preloader
-        // rejects a module_id it already holds ("Rejected duplicate Mod Menu module")
-        // and returns false. The caller retries this function up to 25 times, so
-        // re-sending a successful card turned its own success into a reported failure
-        // on every later attempt.
-        if (ok) {
-            g_registeredIds.insert(spec.id);
-            ++succeeded;
-        } else if (g_registeredIds.count(spec.id) != 0) {
-            // Already ours; the launcher simply refused the duplicate. Not a failure.
-            ++succeeded;
-        } else {
-            all = false;
+        if (all) g_cardsDone = true;
+        if (!all) {
+            SPZR_LOGW("launcher menu: {} of {} SPZR cards were rejected",
+                      static_cast<int>(kCards.size()) - succeeded,
+                      static_cast<int>(kCards.size()));
         }
+        return all;
+    } catch (...) {
+        SPZR_LOGW("launcher menu: registration aborted on unexpected exception");
+        return false;
     }
-    if (all) g_cardsDone = true;
-    if (!all)
-        SPRZ_LOGW("launcher menu: {} of {} SPRZ cards were rejected", 
-                  static_cast<int>(kCards.size()) - succeeded,
-                  static_cast<int>(kCards.size()));
-    return all;
 }
 
 void unregisterLauncherMenu() noexcept {
@@ -266,21 +342,41 @@ void unregisterLauncherMenu() noexcept {
     g_cardsDone = false;
 }
 
+#if defined(SPZR_NEWER_SUPPORT)
+void setRuntimeModId(std::string_view modId) noexcept {
+    try {
+        if (!modId.empty()) {
+            runtimeModIdStorage().assign(modId.data(), modId.size());
+        } else {
+            runtimeModIdStorage().assign(spzr::version::Name.data(),
+                                         spzr::version::Name.size());
+        }
+    } catch (...) {
+    }
+}
+#endif
+
 bool configValue(std::string_view moduleId, std::string_view key, bool fallback) noexcept {
     // Config state is mirrored locally: the launcher exposes no stable getter, so
     // the FeatureState snapshot filled by our own onConfigChanged sinks is the
     // authority. FeatureSnapshot is the only public read path.
     const sprbedrock::bedrock::FeatureSnapshot snap =
         sprbedrock::bedrock::FeatureState::instance().get();
-    if (moduleId == "sprz.occlusion") {
+    if (moduleId == kOcclusionId || moduleId == "spzr.occlusion") {
+        if (key.empty()) return snap.occlusion;
         if (key == "soundOcclusion") return snap.soundOcclusion;
         if (key == "occlusionLowpass") return snap.occlusionLowpass;
     }
-    if (moduleId == "sprz.reverb" && key.empty()) return snap.reverb;
+    if ((moduleId == kOcclusionVolumeId || moduleId == "spzr.occlusion_volume") && key.empty()) {
+        return snap.occlusionVolume;
+    }
+    if ((moduleId == kDopplerId || moduleId == "spzr.doppler") && key.empty()) return snap.doppler;
+    if ((moduleId == kEchoId || moduleId == "spzr.echo") && key.empty()) return snap.echo;
+    if ((moduleId == kReverbId || moduleId == "spzr.reverb") && key.empty()) return snap.reverb;
     return fallback;
 }
 
 const char* registerSymbolName() noexcept { return kRegisterMangled; }
 const char* unregisterSymbolName() noexcept { return kUnregisterMangled; }
 
-} // namespace sprz::launcher
+} // namespace spzr::launcher

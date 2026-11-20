@@ -1,4 +1,4 @@
-#include "sprz/DiagLog.hpp"
+#include "spzr/DiagLog.hpp"
 
 #include <link.h>
 
@@ -13,7 +13,7 @@
 #include "bedrock/FeatureState.hpp"
 #include "bedrock/BedrockRuntime.hpp"
 
-namespace sprz::diag {
+namespace spzr::diag {
 namespace {
 
 std::string yesNo(bool value) { return value ? "on" : "off"; }
@@ -92,6 +92,7 @@ void dumpState(const char* reason) {
     logPrint("I", line("reverb", yesNo(features.reverb).c_str()).c_str());
     logPrint("I", line("echo", yesNo(features.echo).c_str()).c_str());
     logPrint("I", line("occlusion", yesNo(features.occlusion).c_str()).c_str());
+    logPrint("I", line("soundOcclusion", yesNo(features.soundOcclusion).c_str()).c_str());
     logPrint("I", line("occlusionVolume", yesNo(features.occlusionVolume).c_str()).c_str());
     logPrint("I", line("occlusionLowpass", yesNo(features.occlusionLowpass).c_str()).c_str());
     logPrint("I", line("doppler", yesNo(features.doppler).c_str()).c_str());
@@ -118,7 +119,12 @@ void dumpState(const char* reason) {
     // concrete, copy-pasteable prologue to reason about.
     if (!sprbedrock::audio::FmodSourceTap::installed()) {
         logPrint("W", "    [why the tap is off]");
-        logPrint("W", line("reason", tap.installFailure[0] != '\0' ? tap.installFailure : "(no attempt recorded)").c_str());
+        logPrint("W", line("reason",
+                           tap.installFailure[0] != '\0'
+                               ? tap.installFailure
+                               : "(tap was attached earlier, then detached by this "
+                                 "session's teardown - see the counters above)")
+                     .c_str());
         char buffer[192]{};
         std::snprintf(buffer, sizeof(buffer),
                       "%08X %08X %08X %08X %08X %08X %08X %08X", tap.playSoundWords[0],
@@ -151,6 +157,12 @@ void dumpState(const char* reason) {
     logPrint("I", line("reverbSendWired", efx.reverbWired ? 1 : 0).c_str());
     logPrint("I", line("echoSendWired", efx.echoWired ? 1 : 0).c_str());
     logPrint("I", line("wiredSends", static_cast<long long>(efx.wiredSends)).c_str());
+    // RT Audio (Beta) diagnostics. portChamberWired tells you whether the device granted
+    // all six auxiliary sends; if it did not, the port chamber cannot be heard at all and
+    // portChamberActive will stay 0 no matter where you stand.
+    logPrint("I", line("rtAudioEnabled", efx.rtAudioEnabled ? 1 : 0).c_str());
+    logPrint("I", line("portChamberWired", efx.portChamberWired ? 1 : 0).c_str());
+    logPrint("I", line("portChamberActive", efx.portChamberActive ? 1 : 0).c_str());
     logPrint("I", line("acousticUpdates", static_cast<long long>(efx.acousticUpdates)).c_str());
     logPrint("I", line("acousticsAgeMs", static_cast<long long>(efx.acousticsAgeMs)).c_str());
     logPrint("I", line("failClosedBlocks", static_cast<long long>(efx.failClosedBlocks)).c_str());
@@ -173,12 +185,21 @@ void dumpState(const char* reason) {
                   static_cast<double>(efx.appliedRoomDensity));
     logPrint("I", bridgeSummary);
 
-    logPrint("I", "[source occlusion]");
+    logPrint("I", "[source occlusion & doppler]");
     logPrint("I", line("attachedSources", static_cast<long long>(occlusion.attachedSources)).c_str());
     logPrint("I", line("processedBlocks", static_cast<long long>(occlusion.processedBlocks)).c_str());
     logPrint("I", line("evaluatedSources", static_cast<long long>(occlusion.evaluatedSources)).c_str());
+    logPrint("I", line("dopplerUpdates", static_cast<long long>(occlusion.dopplerUpdates)).c_str());
+    logPrint("I", line("pitchControlAvailable", yesNo(occlusion.pitchControlAvailable).c_str()).c_str());
+    char occSummary[160]{};
+    std::snprintf(occSummary, sizeof(occSummary),
+                  "[source occlusion & doppler] lastGain=%.3f lastCutoff=%.3f lastDoppler=%.3f",
+                  static_cast<double>(occlusion.lastGain),
+                  static_cast<double>(occlusion.lastCutoff),
+                  static_cast<double>(occlusion.lastDopplerPitch));
+    logPrint("I", occSummary);
 
     logPrint("I", "--------------------");
 }
 
-} // namespace sprz::diag
+} // namespace spzr::diag

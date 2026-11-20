@@ -143,6 +143,8 @@ int main() {
     check(occluded.evaluated && near(occluded.occlusion, 1.0),
           "one solid wall contributes one upstream occlusion unit");
     check(occluded.directCutoff < 0.06f, "block absorption muffles the direct path");
+    check(occluded.directGain > 0.12f && occluded.directGain < 0.15f,
+          "one full block has realistic broadband transmission (-17.4 dB), not a barely audible 2.6 dB loss");
     check(occluded.occlusionRayCount == 2, "strict occlusion traces through the hit then confirms clear path");
 
     SoundPhysicsConfig softVolume = strict;
@@ -157,6 +159,8 @@ int main() {
     const auto trappedNoLowpass = AcousticEvaluator::evaluate(wall, noLowpass, input);
     check(near(trappedNoLowpass.directCutoff, 1.0),
           "Occlusion Lowpass toggle disables wall low-pass independently");
+    check(near(trappedNoLowpass.directGain, occluded.directGain),
+          "disabling only the low-pass does not disable broadband wall transmission");
     SoundPhysicsConfig noOcclusion = strict;
     noOcclusion.soundOcclusion = false;
     const auto noWallEffect = AcousticEvaluator::evaluate(wall, noOcclusion, input);
@@ -178,6 +182,8 @@ int main() {
     const auto submerged = AcousticEvaluator::evaluate(water, config, input);
     check(near(submerged.directCutoff, 1.0 - config.underwaterFilter),
           "underwater filter applies upstream cutoff multiplier");
+    check(near(submerged.directGain, std::pow(1.0 - config.underwaterFilter, 0.1)),
+          "wall-transmission mapping preserves the previous mild underwater level treatment");
     check(near(submerged.echoSendGain, 0.0), "underwater state parks discrete Echo");
 
     SoundInput redirect = input;

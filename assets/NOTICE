@@ -1,15 +1,15 @@
-Sound Physic Zero Remastered (SPRZ) 0.1.5.7-beta
+Sound Physic Zero Remastered (SPZR) 0.1.5.7-beta
 
 This project is derived from Sound Physics Remastered (SPR), Copyright (C)
 2020-2025 Max Henkel and contributors. Upstream source was pinned to commit
 453654e. Upstream project: https://github.com/henkelmax/sound-physics-remastered
 
-SPRZ is distributed under the GNU General Public License, version 3. See the
+SPZR is distributed under the GNU General Public License, version 3. See the
 LICENSE file included with this package. Modifications and Bedrock-port code are
 copyright their respective contributors and are also covered by GPL-3.0.
 
 Bundled third-party engine: OpenAL Soft (LGPL-2.0-or-later, see the OpenAL Soft
-sources for its license text), compiled from source into libSPRZ.so. No separate
+sources for its license text), compiled from source into libSPZR.so. No separate
 libopenal.so is required at runtime.
 
 What this build contains

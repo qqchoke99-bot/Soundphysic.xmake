@@ -113,10 +113,21 @@ int main() {
     expect(!sprbedrock::spr::isOpenTerrain(canyon),
            "a high-enclosure canyon must not trigger the open-terrain gate");
 
-    // Nothing may leave the range the engine accepts, or apply will be rejected with
-    // AL_INVALID_VALUE and the room silently keeps its previous value.
-    for (float t : {tCloset, tSoft, tHall, tField})
-        expectBetween(t, 0.0f, 20.0f, "decay must stay inside the engine's accepted range");
+    // Nothing may leave the range the engine accepts (0..30 s), or apply will be rejected
+    // with AL_INVALID_VALUE and the room silently keeps its previous value.
+    EnvironmentProbe colossalCavern;
+    colossalCavern.valid = true;
+    colossalCavern.volume = 3.5e6f;       // ~170x170x120 m subterranean cathedral
+    colossalCavern.surfaceArea = 1.4e5f;
+    colossalCavern.meanAbsorption = 0.05f;
+    colossalCavern.enclosure = 0.98f;
+    colossalCavern.openSky = 0.0f;
+    const float tColossal = sprbedrock::spr::sabineDecaySeconds(colossalCavern);
+    expect(tColossal > 25.0f && tColossal <= sprbedrock::spr::kMaxReverbDecaySeconds,
+           "colossal sealed stone cavern sustains full 25..30 s Sabine decay");
+    for (float t : {tCloset, tSoft, tHall, tField, tColossal})
+        expectBetween(t, 0.0f, sprbedrock::spr::kMaxReverbDecaySeconds,
+                      "decay must stay inside the engine's accepted 0..30 s range");
 
     // An invalid probe must produce no room at all, never a default one.
     EnvironmentProbe bad;

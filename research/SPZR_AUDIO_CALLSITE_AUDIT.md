@@ -1,4 +1,4 @@
-# SPRZ Bedrock/FMOD call-site audit — Minecraft 1.26.52.03
+# SPZR Bedrock/FMOD call-site audit — Minecraft 1.26.52.03
 
 ## Input artifact
 

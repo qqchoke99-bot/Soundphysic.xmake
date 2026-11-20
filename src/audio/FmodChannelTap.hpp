@@ -8,7 +8,7 @@ namespace sprbedrock::audio {
 // A per-channel FMOD DSP that hands one channel's audio to the OpenAL renderer.
 //
 // This is the piece that makes per-source sends possible at all. The master-bus path
-// only ever sees FMOD's final stereo sum, which is why SPRZ could not give two sounds
+// only ever sees FMOD's final stereo sum, which is why SPZR could not give two sounds
 // different rooms. Attaching a DSP to the *channel* instead captures that one sound
 // before it is summed, and its read callback is the only place the data exists.
 //
@@ -18,13 +18,38 @@ namespace sprbedrock::audio {
 // keeps playing dry with no wet contribution.
 class FmodChannelTap final {
 public:
-    // Attaches a tap to `channel`. Called from the game thread; the DSP itself is
-    // created through FMOD's own API, which serialises internally.
+    // Attaches a tap to `channel` (idempotent if `channel` already has an active tap).
     // Returns the tap id, or 0 if this channel cannot be tapped.
     static std::uint32_t attach(void* fmodSystem, void* channel, void* fmodDsp) noexcept;
 
-    // Detaches by tap id. Safe to call from the game thread at any time.
+    // Attaches a tap for a brand-new `playSound` 3D channel, retiring any stale tap
+    // that previously occupied the same recycled FMOD channel pointer.
+    static std::uint32_t attachFresh(void* fmodSystem, void* channel) noexcept;
+
+    // Detaches by tap id or raw channel pointer. Safe to call from game/audio threads.
     static void detach(std::uint32_t tapId) noexcept;
+    static void detachChannel(void* channel) noexcept;
+
+    // Detaches and releases all active channel taps and clears streaming 3D activity
+    // (invoked on world exit / runtime disable so menus never retain world state).
+    static void stop() noexcept;
+
+    // Tap id for a raw FMOD channel handle, or 0 if that channel has no active tap.
+    // Purely a lookup: it lets a caller that already holds a channel pointer reach the
+    // renderer's per-channel slot without threading ids through the playSound hook.
+    static std::uint32_t tapIdForChannel(void* channel) noexcept;
+
+    // Visits every currently active 3D channel handle (invoked outside the tap lock)
+    // so FmodSourceOcclusion can adopt already-streaming sounds such as music discs.
+    static void forEachActiveChannel(void (*visitor)(void* channel) noexcept) noexcept;
+
+    // Monotonic timestamp (same clock as FmodSourceTap::nowMonotonicNs) of the most
+    // recent mix block where an active explicit-3D channel produced audible audio.
+    // Never updated by 2D UI clicks, 2D menu/background music, or paused channels.
+    static std::uint64_t lastActiveAudioNs() noexcept;
+#if defined(SPZR_HOST_TEST)
+    static void resetActiveAudioForTest() noexcept;
+#endif
 
     struct Status {
         std::uint32_t activeTaps = 0;

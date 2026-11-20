@@ -6,4 +6,4 @@
 // preloader that is already in the process. This target produces a tiny shared
 // object with that soname; the stub itself is never shipped inside the levipack.
 
-extern "C" int sprzPreloaderLinkStub() noexcept { return 0; }
+extern "C" int spzrPreloaderLinkStub() noexcept { return 0; }

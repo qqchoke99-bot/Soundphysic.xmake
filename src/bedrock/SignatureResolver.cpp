@@ -9,7 +9,8 @@
 #include <string>
 #include <vector>
 
-#include "sprz/Log.hpp"
+#include "bedrock/Arm64Prologue.hpp"
+#include "spzr/Log.hpp"
 
 namespace sprbedrock::memory {
 namespace {
@@ -275,14 +276,343 @@ std::uintptr_t findIn(const std::vector<ReadableRange>& ranges, const Pattern& p
 }
 
 // --- Anchor fallback -------------------------------------------------------
-// Core bytes of ClientInstance::update: MRS x25,TPIDR_EL0 / MOV x19,x0 / MOV w20,w1.
-// See the header comment for why this is a safe relaxation.
+// Core bytes of OG 1.26.52 ClientInstance::update: MRS x25,TPIDR_EL0 / MOV x19,x0 / MOV w20,w1.
 constexpr std::uint8_t kAnchorCore[] = {
     0x59, 0xD0, 0x3B, 0xD5, 0xF3, 0x03, 0x00, 0xAA, 0xF4, 0x03, 0x01, 0x2A};
 constexpr std::size_t kAnchorCoreSize = sizeof(kAnchorCore);
 
+#if defined(SPZR_NEWER_SUPPORT)
+// Structural fallback for 1.26.60 / 1.26.62+ `bool ClientInstance::update(bool, bool)`:
+//   [STR Dd,[SP,#-N]! / SUB SP,SP,#N] + callee-save STPs + ADD/MOV X29,SP,#imm +
+//   SUB SP,SP,#big(>=0x180) + MRS Xc,TPIDR_EL0 + {MOV Wa,W2, MOV Wb,W1, MOV Xd,X0,
+//   canary LDR/STUR, LDR Xv,[X0]} in any scheduler order (rejecting sret X8, 64-bit
+//   X1/X2, and >=4-arg X3/W3). Also rewinds cleanly across 4 B..20 B inline-hook stubs.
+SignatureMatch anchorTwoBoolUpdateIn(const std::vector<ReadableRange>& ranges,
+                                     AnchorDiagnostic* diagnostics,
+                                     std::size_t maxDiagnostics) noexcept {
+    std::vector<AnchorDiagnostic> accepted;
+    std::size_t reported = 0;
+
+    for (const ReadableRange& range : ranges) {
+        const std::size_t size = static_cast<std::size_t>(range.end - range.begin);
+        if (size < 64u) continue;
+        const uint8_t* const data = range.begin;
+        const auto rangeBegin = reinterpret_cast<std::uintptr_t>(data);
+        const auto rangeEnd = rangeBegin + size;
+        auto readWordAt = [&](std::uintptr_t addr, std::uint32_t& out) noexcept -> bool {
+            if (addr < rangeBegin || addr + 4u > rangeEnd) return false;
+            std::memcpy(&out, reinterpret_cast<const void*>(addr), 4u);
+            return true;
+        };
+
+        // Scan for `MRS Xc, TPIDR_EL0` (`5? D0 3B D5`) at `i >= 12` with >=40 B tail.
+        const std::size_t limit = size - 40u;
+        std::size_t i = 12u;
+        while (i <= limit) {
+            const void* hit = std::memchr(data + i + 1u, 0xD0, limit - i + 1u);
+            if (hit == nullptr) break;
+            i = static_cast<std::size_t>(static_cast<const uint8_t*>(hit) - data) - 1u;
+            if ((i & 3u) != 0u || i < 12u || data[i + 2u] != 0x3Bu || data[i + 3u] != 0xD5u ||
+                (data[i] & 0xE0u) != 0x40u) {
+                ++i;
+                continue;
+            }
+            const unsigned canaryBase = static_cast<unsigned>(data[i] & 0x1Fu);
+
+            // Immediately preceding pair: `ADD/MOV X29, SP, #imm` + `SUB SP, SP, #big(>=0x180)`.
+            std::uint32_t fpInsn = 0, subInsn = 0;
+            std::memcpy(&fpInsn, data + i - 8u, 4u);
+            std::memcpy(&subInsn, data + i - 4u, 4u);
+            if ((fpInsn & 0xFFC003FFu) != 0x910003FDu || (subInsn & 0xFF8003FFu) != 0xD10003FFu) {
+                i += 4u;
+                continue;
+            }
+            const std::uint32_t imm12 = (subInsn >> 10) & 0xFFFu;
+            const std::uint32_t subBytes = ((subInsn >> 22) & 1u) ? (imm12 << 12) : imm12;
+            if (subBytes < 0x180u) {
+                i += 4u;
+                continue;
+            }
+
+            // Inspect up to 10 tail instructions in any Clang post-RA schedule order.
+            bool sawX0 = false, sawW1 = false, sawW2 = false;
+            bool sawCanaryLdr = false, sawCanaryStore = false, sawVtableLdr = false;
+            bool badSig = false;
+            int x0SavedReg = -1;
+            for (std::size_t k = 1u; k <= 10u && i + k * 4u + 4u <= size; ++k) {
+                std::uint32_t w = 0;
+                std::memcpy(&w, data + i + k * 4u, 4u);
+                if ((w & 0xFC000000u) == 0x94000000u || (w & 0xFFFFFC1Fu) == 0xD63F0000u ||
+                    (w & 0xFF000010u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u ||
+                    (w & 0x7E000000u) == 0x36000000u) {
+                    break;
+                }
+                if (w == 0xD65F03C0u || (w & 0xFC000000u) == 0x14000000u ||
+                    (w & 0xFFFFFC1Fu) == 0xD61F0000u ||
+                    (w & 0xFFFFFFE0u) == 0xAA0803E0u || // sret X8
+                    (w & 0xFFFFFFE0u) == 0xAA0103E0u || // 64-bit X1
+                    (w & 0xFFFFFFE0u) == 0xAA0203E0u || // 64-bit X2
+                    (w & 0xFFFFFFE0u) == 0xAA0303E0u || // X3
+                    (w & 0xFFFFFFE0u) == 0x2A0303E0u || // W3
+                    (w & 0xFFFFFFE0u) == 0xF9400060u) { // [X3]
+                    badSig = true;
+                    break;
+                }
+                const unsigned rd = w & 0x1Fu;
+                if (rd >= 19u && rd <= 28u) {
+                    if ((w & 0xFFFFFFE0u) == 0xAA0003E0u) {
+                        sawX0 = true;
+                        x0SavedReg = static_cast<int>(rd);
+                    } else if ((w & 0xFFFFFFE0u) == 0x2A0103E0u) {
+                        sawW1 = true;
+                    } else if ((w & 0xFFFFFFE0u) == 0x2A0203E0u) {
+                        sawW2 = true;
+                    }
+                }
+                // LDR Xt, [Xcanary, #0x28]
+                if ((w & 0xFFFFFFE0u) == (0xF9401400u | (canaryBase << 5))) sawCanaryLdr = true;
+                // STUR Xt, [X29, #-simm9] or STR Xt, [SP, #uimm12*8]
+                if ((w & 0xFFE00FE0u) == 0xF80003A0u || (w & 0xFFC003E0u) == 0xF90003E0u) {
+                    sawCanaryStore = true;
+                }
+                // LDR Xv, [X0] or LDR Xv, [XsavedThis] (vtable load for ClientInstance calls)
+                if ((w & 0xFFFFFFE0u) == 0xF9400000u ||
+                    (x0SavedReg >= 0 &&
+                     (w & 0xFFFFFFE0u) == (0xF9400000u | (static_cast<unsigned>(x0SavedReg) << 5)))) {
+                    sawVtableLdr = true;
+                }
+            }
+
+            const bool tailOk = !badSig && sawX0 && sawW1 && sawW2 &&
+                                sawCanaryLdr && sawCanaryStore && sawVtableLdr;
+            if (!tailOk) {
+                i += 4u;
+                continue;
+            }
+
+            // Rewind from `ADD/MOV X29, SP, #imm` at `i - 8` to the true entry
+            // (over signed-offset SP saves + STR D/STP/SUB SP opener + PACIASP/BTI,
+            // or over an active 4 B..20 B inline-hook detour stub).
+            AnchorDiagnostic candidate;
+            candidate.tailOk = true;
+            std::size_t start = i - 8u;
+            std::uint32_t maxSpOff = 0u;
+            bool hadOpener = false;
+            while (start >= 4u && candidate.storePairs < 16u) {
+                std::uint32_t prev = 0;
+                std::memcpy(&prev, data + start - 4u, 4u);
+                std::uint32_t off = 0;
+                if (arm64::decodeSignedOffsetSpStore(prev, off)) {
+                    ++candidate.storePairs;
+                    if (off > maxSpOff) maxSpOff = off;
+                    start -= 4u;
+                    continue;
+                }
+                const std::uint32_t opened = arm64::frameOpeningSpBytes(prev);
+                if (opened != 0u && opened >= maxSpOff + 8u) {
+                    start -= 4u;
+                    hadOpener = true;
+                } else if (arm64::isSubSpImm(prev)) {
+                    start -= 4u;
+                    hadOpener = true;
+                }
+                break;
+            }
+            if (hadOpener && start >= 4u) {
+                std::uint32_t pad = 0;
+                std::memcpy(&pad, data + start - 4u, 4u);
+                if (arm64::isPacSp(pad) || arm64::isBtiLandingPad(pad)) {
+                    start -= 4u;
+                }
+            }
+
+            std::uintptr_t entry = 0;
+            bool stubRewound = false;
+            if (hadOpener && candidate.storePairs >= 2u && candidate.storePairs <= 12u) {
+                entry = rangeBegin + start;
+            } else if (!hadOpener && candidate.storePairs >= 1u && start >= 4u) {
+                const std::uintptr_t midAddr = rangeBegin + start;
+                const std::size_t stub =
+                    arm64::detectDetourStubBefore(midAddr, maxSpOff, readWordAt);
+                if (stub != 0u && start >= stub) {
+                    entry = midAddr - stub;
+                    stubRewound = true;
+                }
+            }
+
+            candidate.address = entry;
+            candidate.accepted = (entry != 0u);
+            candidate.note = candidate.accepted
+                                 ? (stubRewound ? "ok-2bool-hooked" : "ok-2bool")
+                                 : "mid-prologue-without-opener";
+            if (diagnostics != nullptr && reported < maxDiagnostics) {
+                diagnostics[reported++] = candidate;
+            }
+            if (candidate.accepted) accepted.push_back(candidate);
+            i += 4u;
+        }
+    }
+
+    SignatureMatch match;
+    if (accepted.size() == 1u) {
+        match.address = accepted.front().address;
+        match.kind = MatchKind::Anchor;
+        match.variant = -1;
+        match.hits = 1;
+    } else if (accepted.size() > 1u) {
+        match.hits = accepted.size();
+    }
+    return match;
+}
+
+// Read-only Itanium C++ ABI RTTI primary-vtable resolver.
+RttiVtableMatch rttiPrimaryVtableIn(const std::vector<ReadableRange>& roRanges,
+                                    const std::vector<ReadableRange>& dataRanges,
+                                    const std::vector<ReadableRange>& execRanges,
+                                    std::string_view ztsName) noexcept {
+    RttiVtableMatch out;
+    if (ztsName.empty() || roRanges.empty() || dataRanges.empty() || execRanges.empty()) {
+        return out;
+    }
+
+    auto stripTag = [](std::uintptr_t p) noexcept -> std::uintptr_t {
+#if defined(__aarch64__)
+        return p & 0x00FFFFFFFFFFFFFFULL;
+#else
+        return p;
+#endif
+    };
+    auto isIdentChar = [](uint8_t c) noexcept -> bool {
+        return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+               (c >= 'a' && c <= 'z') || c == '_';
+    };
+    auto isInExec = [&](std::uintptr_t p) noexcept -> bool {
+        const std::uintptr_t u = stripTag(p);
+        if (u < 0x10000u || (u & 3u) != 0u) return false;
+        for (const ReadableRange& r : execRanges) {
+            const auto lo = stripTag(reinterpret_cast<std::uintptr_t>(r.begin));
+            const auto hi = stripTag(reinterpret_cast<std::uintptr_t>(r.end));
+            if (u >= lo && u + 4u <= hi) return true;
+        }
+        return false;
+    };
+
+    // Step 1: Collect exact NUL-terminated `_ZTS<type>` string addresses.
+    const std::size_t need = ztsName.size() + 1u; // include trailing '\0'
+    const auto firstCh = static_cast<uint8_t>(ztsName[0]);
+    std::vector<std::uintptr_t> ztsAddrs;
+    for (const ReadableRange& r : roRanges) {
+        const std::size_t sz = static_cast<std::size_t>(r.end - r.begin);
+        if (sz < need) continue;
+        const uint8_t* const d = r.begin;
+        const std::size_t limit = sz - need;
+        std::size_t i = 0;
+        while (i <= limit) {
+            const void* hit = std::memchr(d + i, firstCh, limit - i + 1u);
+            if (hit == nullptr) break;
+            i = static_cast<std::size_t>(static_cast<const uint8_t*>(hit) - d);
+            const bool cleanPrefix = (i == 0u) || !isIdentChar(d[i - 1u]);
+            if (cleanPrefix && d[i + ztsName.size()] == 0u &&
+                std::memcmp(d + i, ztsName.data(), ztsName.size()) == 0) {
+                ztsAddrs.push_back(stripTag(reinterpret_cast<std::uintptr_t>(d + i)));
+                if (ztsAddrs.size() > 8u) return out;
+            }
+            ++i;
+        }
+    }
+    if (ztsAddrs.empty()) return out;
+
+    // Step 2: Locate `_ZTI<type>` structs in readable data (`+0 = typeinfo vptr`, `+8 = __name`).
+    std::vector<std::uintptr_t> ztiAddrs;
+    for (const ReadableRange& r : dataRanges) {
+        auto cur = (reinterpret_cast<std::uintptr_t>(r.begin) + 7u) & ~std::uintptr_t{7u};
+        const auto end = reinterpret_cast<std::uintptr_t>(r.end);
+        for (; cur + 16u <= end; cur += 8u) {
+            std::uintptr_t namePtr = 0;
+            std::memcpy(&namePtr, reinterpret_cast<const void*>(cur + 8u), sizeof(namePtr));
+            const std::uintptr_t uName = stripTag(namePtr);
+            bool matchName = false;
+            for (std::uintptr_t z : ztsAddrs) {
+                if (uName == z) {
+                    matchName = true;
+                    break;
+                }
+            }
+            if (!matchName) continue;
+            std::uintptr_t tiVptr = 0;
+            std::memcpy(&tiVptr, reinterpret_cast<const void*>(cur), sizeof(tiVptr));
+            const std::uintptr_t uVptr = stripTag(tiVptr);
+            if (uVptr < 0x10000u || (uVptr & 7u) != 0u || isInExec(tiVptr)) continue;
+            ztiAddrs.push_back(stripTag(cur));
+            if (ztiAddrs.size() > 8u) return out;
+        }
+    }
+    if (ztiAddrs.empty()) return out;
+
+    // Step 3: Locate primary `_ZTV<type>` (`slot[-2] == 0`, `slot[-1] == _ZTI`,
+    // `slot[0..3]` in executable segment, and >= 32 mapped slots from `slot[0]`).
+    std::uintptr_t foundAddrPoint = 0;
+    std::size_t foundSlots = 0;
+    std::size_t candidates = 0;
+    for (const ReadableRange& r : dataRanges) {
+        auto cur = (reinterpret_cast<std::uintptr_t>(r.begin) + 7u) & ~std::uintptr_t{7u};
+        const auto end = reinterpret_cast<std::uintptr_t>(r.end);
+        // Need `[cur - 8] == offset_to_top(0)`, `[cur] == _ZTI`, `[cur + 8 .. cur + 8 + 32*8]`
+        if (cur + 8u + 32u * sizeof(std::uintptr_t) > end) continue;
+        cur += 8u;
+        for (; cur + 8u + 32u * sizeof(std::uintptr_t) <= end; cur += 8u) {
+            std::uintptr_t tiPtr = 0;
+            std::memcpy(&tiPtr, reinterpret_cast<const void*>(cur), sizeof(tiPtr));
+            const std::uintptr_t uTi = stripTag(tiPtr);
+            bool matchTi = false;
+            for (std::uintptr_t z : ztiAddrs) {
+                if (uTi == z) {
+                    matchTi = true;
+                    break;
+                }
+            }
+            if (!matchTi) continue;
+            std::intptr_t offsetToTop = -1;
+            std::memcpy(&offsetToTop, reinterpret_cast<const void*>(cur - 8u), sizeof(offsetToTop));
+            if (offsetToTop != 0) continue; // skip secondary base-subobject vtables
+
+            const std::uintptr_t addrPoint = cur + 8u;
+            bool headExec = true;
+            for (std::size_t s = 0; s < 4u; ++s) {
+                std::uintptr_t fn = 0;
+                std::memcpy(&fn, reinterpret_cast<const void*>(addrPoint + s * 8u), sizeof(fn));
+                if (!isInExec(fn)) {
+                    headExec = false;
+                    break;
+                }
+            }
+            if (!headExec) continue;
+
+            const std::size_t availSlots =
+                static_cast<std::size_t>((end - addrPoint) / sizeof(std::uintptr_t));
+            ++candidates;
+            foundAddrPoint = addrPoint;
+            foundSlots = availSlots < 64u ? availSlots : 64u;
+        }
+    }
+
+    out.candidates = candidates;
+    if (candidates == 1u) {
+        out.addressPoint = foundAddrPoint;
+        out.readableSlots = foundSlots;
+    }
+    return out;
+}
+#endif
+
 SignatureMatch anchorIn(const std::vector<ReadableRange>& ranges, AnchorDiagnostic* diagnostics,
                         std::size_t maxDiagnostics) noexcept {
+#if defined(SPZR_NEWER_SUPPORT)
+    // Try the verified 1.26.60 / 1.26.62+ 2-bool `ClientInstance::update(bool, bool)`
+    // anchor first; fall back to the 1-bool anchor only if zero 2-bool candidates exist.
+    const SignatureMatch twoBool = anchorTwoBoolUpdateIn(ranges, diagnostics, maxDiagnostics);
+    if (twoBool || twoBool.hits > 1u) return twoBool;
+#endif
     std::vector<AnchorDiagnostic> accepted;
     std::size_t reported = 0;
 
@@ -310,26 +640,53 @@ SignatureMatch anchorIn(const std::vector<ReadableRange>& ranges, AnchorDiagnost
 
             // Frame setup within the 16 bytes before the core, then walk back over
             // the store pairs and the opening SUB SP, SP, #imm to the real entry.
+            // If another mod's 16B/20B detour stub already overwrote the opening
+            // 4..5 pairs of a 5..6-pair prologue, only 1..2 pairs remain ahead of
+            // `MOV X29, SP`; accept 1 surviving pair only when immediately preceded
+            // by a verified AArch64 detour stub so unhooked 1-pair functions stay
+            // rejected.
             std::uintptr_t entry = 0;
+            bool precededByHookStub = false;
             for (std::size_t back = 4; back <= 16; back += 4) {
                 if (i < back + 4) break;
                 const std::size_t ins = i - back;
                 if (data[ins + 3] == 0x91 && data[ins] == 0xFD && (data[ins + 1] & 0x03) == 0x03) {
                     std::size_t start = ins;
-                    while (start >= 4 && data[start - 1] == 0xA9) {
+                    while (start >= 4 &&
+                           (data[start - 1] == 0xA9 || data[start - 1] == 0x6D)) {
                         ++candidate.storePairs;
                         start -= 4;
                     }
-                    if (start >= 4 && data[start - 1] == 0xD1 && (data[start - 3] & 0x03) == 0x03)
-                        start -= 4; // SUB SP, SP, #imm opens the prologue
+                    const bool hadSubSp =
+                        start >= 4 && data[start - 1] == 0xD1 && (data[start - 3] & 0x03) == 0x03;
+                    if (hadSubSp) start -= 4; // SUB SP, SP, #imm opens the prologue
                     entry = reinterpret_cast<std::uintptr_t>(data + start);
+                    if (!hadSubSp && candidate.storePairs == 1 && start >= 16) {
+                        std::uint32_t firstWord = 0;
+                        std::memcpy(&firstWord, data + start, sizeof(firstWord));
+                        std::uint32_t spOff = 0;
+                        if (arm64::decodeSignedOffsetSpStore(firstWord, spOff)) {
+                            const auto rangeBegin = reinterpret_cast<std::uintptr_t>(data);
+                            const auto rangeEnd = rangeBegin + size;
+                            const std::size_t stub = arm64::detectDetourStubBefore(
+                                entry, spOff,
+                                [&](std::uintptr_t addr, std::uint32_t& out) noexcept {
+                                    if (addr < rangeBegin || addr + 4 > rangeEnd) return false;
+                                    std::memcpy(&out, reinterpret_cast<const void*>(addr), 4);
+                                    return true;
+                                });
+                            precededByHookStub = (stub >= 16u);
+                        }
+                    }
                     break;
                 }
             }
 
             candidate.address = entry;
-            candidate.accepted = entry != 0 && candidate.tailOk &&
-                                 candidate.storePairs >= 2 && candidate.storePairs <= 12;
+            const bool enoughPairs =
+                (candidate.storePairs >= 2 && candidate.storePairs <= 12) ||
+                (candidate.storePairs == 1 && precededByHookStub);
+            candidate.accepted = entry != 0 && candidate.tailOk && enoughPairs;
             candidate.note = candidate.accepted ? "ok"
                             : (!candidate.tailOk ? "tail-mismatch"
                                                  : (entry == 0 ? "no-frame-setup" : "odd-prologue"));
@@ -363,7 +720,7 @@ SignatureMatch resolveSignatureVariants(const char* const* variants, std::size_t
         if (variants[i] == nullptr) continue;
         const Pattern pattern = compile(variants[i]);
         if (pattern.bytes.empty()) {
-            SPRZ_LOGW("signature variant {} failed to parse; skipped", i);
+            SPZR_LOGW("signature variant {} failed to parse; skipped", i);
             continue;
         }
         std::size_t hits = 0;
@@ -403,6 +760,112 @@ SignatureMatch resolveByAnchor(std::string_view moduleName, AnchorDiagnostic* di
     return anchorIn(ranges, diagnostics, maxDiagnostics);
 }
 
+#if defined(SPZR_NEWER_SUPPORT)
+RttiVtableMatch resolveRttiPrimaryVtable(std::string_view moduleName,
+                                         std::string_view ztsName) noexcept {
+    if (ztsName.empty()) return {};
+    const std::vector<ReadableRange> readable = allReadableRanges();
+    std::vector<ReadableRange> roRanges;
+    std::vector<ReadableRange> dataRanges;
+    std::vector<ReadableRange> execRanges;
+
+    struct Ctx {
+        std::string_view module;
+        const std::vector<ReadableRange>* readable{nullptr};
+        std::vector<ReadableRange>* ro{nullptr};
+        std::vector<ReadableRange>* data{nullptr};
+        std::vector<ReadableRange>* exec{nullptr};
+    } ctx{moduleName, &readable, &roRanges, &dataRanges, &execRanges};
+
+    dl_iterate_phdr([](dl_phdr_info* info, size_t, void* raw) -> int {
+        auto* c = static_cast<Ctx*>(raw);
+        if (!moduleMatches(info, c->module)) return 0;
+        const uintptr_t base = static_cast<uintptr_t>(info->dlpi_addr);
+        for (int i = 0; i < info->dlpi_phnum; ++i) {
+            const ElfW(Phdr)& ph = info->dlpi_phdr[i];
+            if (ph.p_type != PT_LOAD || (ph.p_flags & PF_R) == 0) continue;
+            const uintptr_t segBegin = base + static_cast<uintptr_t>(ph.p_vaddr);
+            const uintptr_t segEnd = segBegin + static_cast<uintptr_t>(ph.p_memsz);
+            if (segEnd <= segBegin) continue;
+            const bool isExec = (ph.p_flags & PF_X) != 0;
+            const bool isWrite = (ph.p_flags & PF_W) != 0;
+            std::vector<ReadableRange>* bucket =
+                isExec ? c->exec : (isWrite ? c->data : c->ro);
+            if (c->readable->empty()) {
+                bucket->push_back(ReadableRange{reinterpret_cast<const uint8_t*>(segBegin),
+                                                reinterpret_cast<const uint8_t*>(segEnd), isExec});
+            } else {
+                (void)appendClippedRanges(segBegin, segEnd, *c->readable, isExec, *bucket);
+            }
+        }
+        return 0;
+    }, &ctx);
+
+    // If a future linker merges .rodata into .text (`--no-rosegment`), include exec as fallback.
+    RttiVtableMatch m = rttiPrimaryVtableIn(roRanges, dataRanges, execRanges, ztsName);
+    if (!m && m.candidates == 0u && !dataRanges.empty() && !execRanges.empty()) {
+        m = rttiPrimaryVtableIn(execRanges, dataRanges, execRanges, ztsName);
+    }
+    return m;
+}
+#endif
+
+#if defined(SPZR_NEWER_SUPPORT)
+std::string mappedModulePath(std::string_view moduleName) {
+    struct Ctx {
+        std::string_view module;
+        std::string path;
+    } ctx{moduleName, {}};
+    dl_iterate_phdr(
+        [](dl_phdr_info* info, size_t, void* raw) -> int {
+            auto* c = static_cast<Ctx*>(raw);
+            if (info == nullptr || info->dlpi_name == nullptr) return 0;
+            if (!moduleMatches(info, c->module)) return 0;
+            c->path.assign(info->dlpi_name);
+            return 1;
+        },
+        &ctx);
+    return ctx.path;
+}
+
+std::uintptr_t mappedModuleBase(std::string_view moduleName) noexcept {
+    struct Ctx {
+        std::string_view module;
+        std::uintptr_t base{0};
+    } ctx{moduleName, 0};
+    dl_iterate_phdr(
+        [](dl_phdr_info* info, size_t, void* raw) -> int {
+            auto* c = static_cast<Ctx*>(raw);
+            if (info == nullptr || info->dlpi_name == nullptr) return 0;
+            if (!moduleMatches(info, c->module)) return 0;
+            c->base = static_cast<std::uintptr_t>(info->dlpi_addr);
+            return 1;
+        },
+        &ctx);
+    return ctx.base;
+}
+
+std::string parseBedrockVersionFromPath(std::string_view path) {
+    // The launcher stores each installed build under `Minecraft_<version>`.
+    constexpr std::string_view kMarker = "Minecraft_";
+    const std::size_t start = path.find(kMarker);
+    if (start == std::string_view::npos) return {};
+    std::size_t pos = start + kMarker.size();
+    std::string out;
+    for (; pos < path.size(); ++pos) {
+        const char ch = path[pos];
+        const bool digitOrDot = (ch >= '0' && ch <= '9') || ch == '.';
+        if (digitOrDot) {
+            out.push_back(ch);
+            continue;
+        }
+        break;
+    }
+    while (!out.empty() && out.back() == '.') out.pop_back();
+    return out;
+}
+#endif
+
 ScanReport scanDiagnostics(std::string_view pattern, std::string_view moduleName) noexcept {
     ScanReport report;
     report.patternBytes = compile(pattern).bytes.size();
@@ -410,7 +873,7 @@ ScanReport scanDiagnostics(std::string_view pattern, std::string_view moduleName
     return report;
 }
 
-#if defined(SPRZ_HOST_TEST)
+#if defined(SPZR_HOST_TEST)
 namespace detail {
 bool clipToMappedTest(uintptr_t begin, uintptr_t end,
                       const std::pair<uintptr_t, uintptr_t>* ranges, std::size_t count,
@@ -465,6 +928,59 @@ std::uintptr_t anchorRanges(const unsigned char* const* begins, const std::size_
     }
     return anchorIn(ranges, diagnostics, maxDiagnostics).address;
 }
+
+SignatureMatch scanVariantsRanges(const unsigned char* const* begins, const std::size_t* sizes,
+                                  std::size_t rangeCount, const char* const* variants,
+                                  std::size_t variantCount) noexcept {
+    SignatureMatch match;
+    if (variants == nullptr || variantCount == 0) return match;
+    std::vector<ReadableRange> ranges;
+    for (std::size_t i = 0; i < rangeCount; ++i) {
+        if (begins[i] == nullptr) continue;
+        ranges.push_back(ReadableRange{begins[i], begins[i] + sizes[i], true});
+    }
+    for (std::size_t i = 0; i < variantCount; ++i) {
+        if (variants[i] == nullptr) continue;
+        const Pattern pattern = compile(variants[i]);
+        if (pattern.bytes.empty()) continue;
+        std::size_t hits = 0;
+        const std::uintptr_t address = findIn(ranges, pattern, &hits);
+        if (address == 0) continue;
+        if (hits > 1) {
+            match.hits = hits;
+            continue;
+        }
+        match.address = address;
+        match.kind = i == 0 ? MatchKind::Primary : MatchKind::Variant;
+        match.variant = static_cast<int>(i);
+        match.hits = 1;
+        return match;
+    }
+    return match;
+}
+
+#if defined(SPZR_NEWER_SUPPORT)
+RttiVtableMatch rttiPrimaryVtableRanges(
+    const unsigned char* const* roBegins, const std::size_t* roSizes, std::size_t roCount,
+    const unsigned char* const* dataBegins, const std::size_t* dataSizes, std::size_t dataCount,
+    const unsigned char* const* execBegins, const std::size_t* execSizes, std::size_t execCount,
+    std::string_view ztsName) noexcept {
+    auto build = [](const unsigned char* const* b, const std::size_t* s, std::size_t n,
+                    bool isExec) {
+        std::vector<ReadableRange> v;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (b != nullptr && s != nullptr && b[i] != nullptr && s[i] > 0u) {
+                v.push_back(ReadableRange{b[i], b[i] + s[i], isExec});
+            }
+        }
+        return v;
+    };
+    return rttiPrimaryVtableIn(build(roBegins, roSizes, roCount, false),
+                               build(dataBegins, dataSizes, dataCount, false),
+                               build(execBegins, execSizes, execCount, true),
+                               ztsName);
+}
+#endif
 } // namespace detail
 #endif
 

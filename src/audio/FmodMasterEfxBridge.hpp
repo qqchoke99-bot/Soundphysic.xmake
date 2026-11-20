@@ -36,6 +36,13 @@ struct FmodMasterEfxStatus {
     int wiredSends = 0;
     bool echoWired = false;
     bool reverbWired = false;
+    // RT Audio may consult this. The port chamber needs a 6th auxiliary send, and OpenAL
+    // Soft hard-caps sends at MaxSendCount = 6, so a device that grants 5 or fewer silently
+    // drops it. Without these two fields there is no way to tell "no connected space was
+    // measured" apart from "this device cannot carry the send".
+    bool rtAudioEnabled = false;
+    bool portChamberWired = false;
+    bool portChamberActive = false;
     bool perSourceEnabled = false;
     std::uint32_t perSourceLive = 0;
     std::uint64_t perSourceRendered = 0;
@@ -65,6 +72,13 @@ public:
 
     // Publishes measured room shape (T60 decay, modal density, HF damping).
     static void publishRoomShape(float decaySeconds, float density, float gainHF) noexcept;
+
+    // Ray Tracing Audio (beta). Publishes the measured early-reflection pattern so the
+    // mixer thread can drive the EAX early-reflection cluster from it. `enabled=false`
+    // restores the pre-feature voicing exactly.
+    static void publishReflectionShape(bool enabled, float earlyVisibility,
+                                       float earlyArrivalMeters, float portDistanceMeters,
+                                       float portVisibility) noexcept;
     static void stop() noexcept;
     static bool attached() noexcept;
     static FmodMasterEfxStatus status() noexcept;

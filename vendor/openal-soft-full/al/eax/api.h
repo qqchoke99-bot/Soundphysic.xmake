@@ -176,7 +176,7 @@ inline constexpr auto EAX2LISTENER_MAXROOMROLLOFFFACTOR = 10.0F;
 inline constexpr auto EAX2LISTENER_DEFAULTROOMROLLOFFFACTOR = 0.0F;
 
 inline constexpr auto EAX2LISTENER_MINDECAYTIME = 0.1F;
-inline constexpr auto EAX2LISTENER_MAXDECAYTIME = 20.0F;
+inline constexpr auto EAX2LISTENER_MAXDECAYTIME = 30.0F;
 inline constexpr auto EAX2LISTENER_DEFAULTDECAYTIME = 1.49F;
 
 inline constexpr auto EAX2LISTENER_MINDECAYHFRATIO = 0.1F;
@@ -959,7 +959,7 @@ inline constexpr auto EAXREVERB_MAXROOMLF = 0_eax_long;
 inline constexpr auto EAXREVERB_DEFAULTROOMLF = 0_eax_long;
 
 inline constexpr auto EAXREVERB_MINDECAYTIME = 0.1F;
-inline constexpr auto EAXREVERB_MAXDECAYTIME = 20.0F;
+inline constexpr auto EAXREVERB_MAXDECAYTIME = 30.0F;
 inline constexpr auto EAXREVERB_DEFAULTDECAYTIME = 1.49F;
 
 inline constexpr auto EAXREVERB_MINDECAYHFRATIO = 0.1F;

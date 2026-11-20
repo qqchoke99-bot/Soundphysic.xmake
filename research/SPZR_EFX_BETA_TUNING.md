@@ -1,4 +1,4 @@
-# SPRZ EFX beta tuning from device test
+# SPZR EFX beta tuning from device test
 
 User's device report for 0.1.3-beta:
 - Master FMOD DSP attaches at 24 kHz.

@@ -8,7 +8,7 @@
 #include <mutex>
 #include <vector>
 
-#if !defined(SPRZ_HOST_TEST)
+#if !defined(SPZR_HOST_TEST)
 #include <dlfcn.h>
 #endif
 
@@ -16,13 +16,13 @@
 #include "bedrock/Arm64Reloc.hpp"
 #endif
 
-#include "sprz/Log.hpp"
+#include "spzr/Log.hpp"
 
 namespace sprbedrock::memory {
 
 // Instruction-cache maintenance lives outside the anonymous namespace so both the
 // runtime and the host test can call it by its C name.
-extern "C" void sprzInlineHookFlushCode(void* begin, void* end) noexcept {
+extern "C" void spzrInlineHookFlushCode(void* begin, void* end) noexcept {
 #if defined(__aarch64__)
     __builtin___clear_cache(static_cast<char*>(begin), static_cast<char*>(end));
 #else
@@ -57,7 +57,7 @@ HookRecord* findHook(void* target) noexcept {
     return nullptr;
 }
 
-#if !defined(SPRZ_HOST_TEST)
+#if !defined(SPZR_HOST_TEST)
 // LeviLauncher's libpreloader.so exports pl::memory::hook / pl::memory::unhook
 // (ABI-pure void*/int signature, backed by GlossHook with priority hook chaining).
 // Delegating when available avoids overwriting another mod's detour stub and uses
@@ -69,6 +69,8 @@ constexpr int kPreloaderPriorityNormal = 200;
 constexpr const char* kPreloaderHookSym =
     "_ZN2pl6memory4hookEPvS1_PS1_NS0_12HookPriorityE";
 constexpr const char* kPreloaderUnhookSym = "_ZN2pl6memory6unhookEPvS1_";
+constexpr const char* kPreloaderLegacyHookSym = "pl_hook";
+constexpr const char* kPreloaderLegacyUnhookSym = "pl_unhook";
 
 struct PreloaderHookApi {
     PreloaderHookFn hook{nullptr};
@@ -76,15 +78,31 @@ struct PreloaderHookApi {
     bool resolved{false};
 };
 
+void lookupPreloaderHookPair(void* scope, PreloaderHookApi& api) noexcept {
+    if (scope == nullptr || api.resolved) return;
+    auto h = reinterpret_cast<PreloaderHookFn>(dlsym(scope, kPreloaderHookSym));
+    auto u = reinterpret_cast<PreloaderUnhookFn>(dlsym(scope, kPreloaderUnhookSym));
+    if (h == nullptr || u == nullptr) {
+        h = reinterpret_cast<PreloaderHookFn>(dlsym(scope, kPreloaderLegacyHookSym));
+        u = reinterpret_cast<PreloaderUnhookFn>(dlsym(scope, kPreloaderLegacyUnhookSym));
+    }
+    if (h != nullptr && u != nullptr) {
+        api.hook = h;
+        api.unhook = u;
+        api.resolved = true;
+    }
+}
+
 PreloaderHookApi& preloaderHookApi() noexcept {
     static PreloaderHookApi api{};
     if (!api.resolved) {
         void* handle = dlopen("libpreloader.so", RTLD_NOW | RTLD_NOLOAD);
         if (handle != nullptr) {
-            api.hook = reinterpret_cast<PreloaderHookFn>(dlsym(handle, kPreloaderHookSym));
-            api.unhook = reinterpret_cast<PreloaderUnhookFn>(dlsym(handle, kPreloaderUnhookSym));
+            lookupPreloaderHookPair(handle, api);
             dlclose(handle);
-            api.resolved = (api.hook != nullptr && api.unhook != nullptr);
+        }
+        if (!api.resolved) {
+            lookupPreloaderHookPair(RTLD_DEFAULT, api);
         }
     }
     return api;
@@ -105,7 +123,7 @@ void writeJump(uint8_t* where, void* destination) noexcept {
     const uint64_t dest = reinterpret_cast<uint64_t>(destination);
     std::memcpy(where + 8, &dest, 8);
     __atomic_store_n(reinterpret_cast<uint32_t*>(where + 4), br, __ATOMIC_RELEASE);
-    sprzInlineHookFlushCode(where + 4, where + 16);
+    spzrInlineHookFlushCode(where + 4, where + 16);
     __atomic_store_n(reinterpret_cast<uint32_t*>(where), ldr, __ATOMIC_RELEASE);
 }
 
@@ -119,7 +137,7 @@ void logWordRun(const char* what, const uint8_t* code, size_t count) noexcept {
                               "%08x ", insn);
     }
     if (used > 0) text[used - 1] = '\0';
-    SPRZ_LOGW("hook: {} {}", what, text);
+    SPZR_LOGW("hook: {} {}", what, text);
 }
 
 #else // host build (x86-64)
@@ -288,20 +306,25 @@ void* mapTrampoline(void* target, size_t size) noexcept {
 } // namespace
 
 int hook(void* target, void* detour, void** originalTarget) noexcept {
+    return hookWithExistingStub(target, detour, originalTarget, 0);
+}
+
+int hookWithExistingStub(void* target, void* detour, void** originalTarget,
+                         std::size_t existingStubBytes) noexcept {
     if (target == nullptr || detour == nullptr || originalTarget == nullptr) return -1;
     std::lock_guard<std::mutex> lock(g_hookMutex);
     if (findHook(target) != nullptr) {
-        SPRZ_LOGW("hook: target {} already hooked", target);
+        SPZR_LOGW("hook: target {} already hooked", target);
         return -2;
     }
 
     HookRecord* slot = findHook(nullptr);
     if (slot == nullptr) {
-        SPRZ_LOGW("hook: hook table full");
+        SPZR_LOGW("hook: hook table full");
         return -6;
     }
 
-#if !defined(SPRZ_HOST_TEST)
+#if !defined(SPZR_HOST_TEST)
     // Prefer LeviLauncher's chained preloader hook API when present in-process.
     // Note: originalTarget must point to static-lifetime storage because the
     // preloader may re-point it when another mod enters or leaves the chain.
@@ -313,14 +336,23 @@ int hook(void* target, void* detour, void** originalTarget) noexcept {
             slot->detour = detour;
             slot->trampoline = *originalTarget;
             slot->viaPreloader = true;
-            SPRZ_LOGI("hook installed (preloader): target={} detour={} trampoline={}",
-                      target, detour, *originalTarget);
+            SPZR_LOGI("hook installed (preloader): target={} detour={} trampoline={} "
+                      "existingStub={}B",
+                      target, detour, *originalTarget, existingStubBytes);
             return 0;
         }
-        SPRZ_LOGW("hook: preloader hook returned {} for {}, trying inline fallback",
-                  rc, target);
+        SPZR_LOGW("hook: preloader hook returned {} for {} (existingStub={}B), "
+                  "trying inline fallback",
+                  rc, target, existingStubBytes);
     }
 #endif
+
+    // Never stomp a non-16B foreign hook stub with a raw fallback overwrite.
+    if (existingStubBytes != 0 && existingStubBytes != kStubSize) {
+        SPZR_LOGW("hook: refusing fallback over {}B existing stub at {} (needs preloader)",
+                  existingStubBytes, target);
+        return -8;
+    }
 
     uint8_t* prologue = static_cast<uint8_t*>(target);
     const long pageSize = sysconf(_SC_PAGESIZE);
@@ -329,7 +361,7 @@ int hook(void* target, void* detour, void** originalTarget) noexcept {
 
     void* tramp = mapTrampoline(target, mapped);
     if (tramp == MAP_FAILED) {
-        SPRZ_LOGW("hook: trampoline mmap failed");
+        SPZR_LOGW("hook: trampoline mmap failed");
         return -5;
     }
     auto* trampCode = static_cast<uint8_t*>(tramp);
@@ -341,40 +373,77 @@ int hook(void* target, void* detour, void** originalTarget) noexcept {
     size_t displaced = 0;
     size_t relocatedCount = 0;
     bool directReturn = false;
+#if defined(__aarch64__)
+    uint32_t singleWordChainB = 0;
+#endif
 
 #if defined(__aarch64__)
     const auto reloc = arm64::relocateWindow(prologue,
                                              reinterpret_cast<uint64_t>(prologue),
                                              kWindow, body);
     if (!reloc.ok) {
-        SPRZ_LOGW("hook: prologue at {} refused ({})", target, reloc.reason);
+        SPZR_LOGW("hook: prologue at {} refused ({})", target, reloc.reason);
         logWordRun("hook: prologue words:", prologue, 4);
         munmap(tramp, mapped);
         return -3;
     }
+    if (existingStubBytes != 0 && !reloc.selfContainedJump) {
+        SPZR_LOGW("hook: existing 16B stub at {} is not a self-contained jump; refusing fallback",
+                  target);
+        logWordRun("hook: prologue words:", prologue, 4);
+        munmap(tramp, mapped);
+        return -8;
+    }
     displaced = reloc.displacedBytes;
     relocatedCount = reloc.relocatedPcRelative;
 
-    // Return into the original function. A direct branch is preferred: it stays
-    // inside +-128 MB, costs one word, and sidesteps BTI landing-pad checks.
-    const auto continuation = reinterpret_cast<std::uintptr_t>(prologue + displaced);
-    const auto branchPc = reinterpret_cast<std::uintptr_t>(tramp) + body.size() * 4;
-    const auto distance = static_cast<std::int64_t>(continuation) -
-                          static_cast<std::int64_t>(branchPc);
-    if (distance >= -(1LL << 27) && distance < (1LL << 27)) {
-        body.push_back(arm64::encodeB(static_cast<std::int32_t>(distance)));
-        directReturn = true;
-    } else {
+    if (reloc.selfContainedJump) {
+        // `body` already jumps unconditionally to the prior hook's detour. Append
+        // an 8-byte-aligned dispatch stub in `tramp` and patch ONLY word 0 of
+        // `prologue` with a single architecturally atomic `B dispatch` (ARM DDI
+        // 0487 B2.2.5), leaving `prologue + 4..15` completely untouched for any
+        // concurrent thread and avoiding unaligned 64-bit literal writes.
         if ((body.size() % 2) != 0) body.push_back(arm64::kNop);
+        const auto dispatchAddr = reinterpret_cast<std::uintptr_t>(tramp) + body.size() * 4;
+        const auto entryPc = reinterpret_cast<std::uintptr_t>(prologue);
+        const auto fwdDist = static_cast<std::int64_t>(dispatchAddr) -
+                             static_cast<std::int64_t>(entryPc);
+        if (fwdDist < -(1LL << 27) || fwdDist >= (1LL << 27)) {
+            SPZR_LOGW("hook: trampoline island out of +-128MB range for existing hook at {}",
+                      target);
+            munmap(tramp, mapped);
+            return -8;
+        }
+        const auto detourAddr = reinterpret_cast<std::uint64_t>(detour);
         body.push_back(arm64::kLdrX17Literal);
         body.push_back(arm64::kBrX17);
-        body.push_back(static_cast<uint32_t>(continuation & 0xFFFFFFFFu));
-        body.push_back(static_cast<uint32_t>(continuation >> 32));
+        body.push_back(static_cast<uint32_t>(detourAddr & 0xFFFFFFFFu));
+        body.push_back(static_cast<uint32_t>(detourAddr >> 32));
+        singleWordChainB = arm64::encodeB(static_cast<std::int32_t>(fwdDist));
+        displaced = 4; // only word 0 is patched and restored on unhook
+        directReturn = true;
+    } else {
+        // Return into the original function. A direct branch is preferred: it stays
+        // inside +-128 MB, costs one word, and sidesteps BTI landing-pad checks.
+        const auto continuation = reinterpret_cast<std::uintptr_t>(prologue + displaced);
+        const auto branchPc = reinterpret_cast<std::uintptr_t>(tramp) + body.size() * 4;
+        const auto distance = static_cast<std::int64_t>(continuation) -
+                              static_cast<std::int64_t>(branchPc);
+        if (distance >= -(1LL << 27) && distance < (1LL << 27)) {
+            body.push_back(arm64::encodeB(static_cast<std::int32_t>(distance)));
+            directReturn = true;
+        } else {
+            if ((body.size() % 2) != 0) body.push_back(arm64::kNop);
+            body.push_back(arm64::kLdrX17Literal);
+            body.push_back(arm64::kBrX17);
+            body.push_back(static_cast<uint32_t>(continuation & 0xFFFFFFFFu));
+            body.push_back(static_cast<uint32_t>(continuation >> 32));
+        }
     }
 #else
     displaced = displacedLength(prologue);
     if (displaced == 0) {
-        SPRZ_LOGW("hook: prologue at {} is not safely relocatable", target);
+        SPZR_LOGW("hook: prologue at {} is not safely relocatable", target);
         munmap(tramp, mapped);
         return -3;
     }
@@ -385,7 +454,7 @@ int hook(void* target, void* detour, void** originalTarget) noexcept {
 #endif
 
     if (displaced > kOriginalSnapshot) {
-        SPRZ_LOGW("hook: displaced window too large ({})", displaced);
+        SPZR_LOGW("hook: displaced window too large ({})", displaced);
         munmap(tramp, mapped);
         return -3;
     }
@@ -396,7 +465,7 @@ int hook(void* target, void* detour, void** originalTarget) noexcept {
     const size_t trampolineSize = displaced + kReturnJumpSize;
 #endif
     if (trampolineSize > mapped) {
-        SPRZ_LOGW("hook: trampoline does not fit in one page ({})", trampolineSize);
+        SPZR_LOGW("hook: trampoline does not fit in one page ({})", trampolineSize);
         munmap(tramp, mapped);
         return -5;
     }
@@ -405,8 +474,8 @@ int hook(void* target, void* detour, void** originalTarget) noexcept {
 #endif
 
     if (mprotect(tramp, mapped, PROT_READ | PROT_EXEC) != 0)
-        SPRZ_LOGW("hook: trampoline mprotect failed, leaving page RWX");
-    sprzInlineHookFlushCode(trampCode, trampCode + trampolineSize);
+        SPZR_LOGW("hook: trampoline mprotect failed, leaving page RWX");
+    spzrInlineHookFlushCode(trampCode, trampCode + trampolineSize);
 
     // Patch the entry point last, and only once the trampoline is executable AND
     // *originalTarget is already published with release semantics so a thread
@@ -419,7 +488,7 @@ int hook(void* target, void* detour, void** originalTarget) noexcept {
         ((patchEnd + static_cast<size_t>(pageSize) - 1) / static_cast<size_t>(pageSize)) *
         static_cast<size_t>(pageSize);
     if (mprotect(pagePtr, patchPages, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
-        SPRZ_LOGW("hook: code page mprotect failed");
+        SPZR_LOGW("hook: code page mprotect failed");
         munmap(tramp, mapped);
         return -7;
     }
@@ -435,16 +504,23 @@ int hook(void* target, void* detour, void** originalTarget) noexcept {
     slot->viaPreloader = false;
     __atomic_store_n(originalTarget, tramp, __ATOMIC_RELEASE);
 
+#if defined(__aarch64__)
+    if (singleWordChainB != 0) {
+        __atomic_store_n(reinterpret_cast<uint32_t*>(prologue),
+                         singleWordChainB, __ATOMIC_RELEASE);
+    } else {
+        writeJump(prologue, detour);
+    }
+#else
     writeJump(prologue, detour);
-#if !defined(__aarch64__)
     // Pad the remainder of the patched window with NOPs.
     std::memset(prologue + 12, 0x90, displaced - 12);
 #endif
-    sprzInlineHookFlushCode(prologue, prologue + displaced);
+    spzrInlineHookFlushCode(prologue, prologue + displaced);
     if (mprotect(pagePtr, patchPages, PROT_READ | PROT_EXEC) != 0)
-        SPRZ_LOGW("hook: restoring RX on code page failed");
+        SPZR_LOGW("hook: restoring RX on code page failed");
 
-    SPRZ_LOGI("hook installed: target={} detour={} trampoline={} displaced={} relocated={} "
+    SPZR_LOGI("hook installed: target={} detour={} trampoline={} displaced={} relocated={} "
               "directReturn={}",
               target, detour, tramp, displaced, relocatedCount, directReturn);
     return 0;
@@ -455,7 +531,7 @@ bool unhook(void* target, void* detour) noexcept {
     HookRecord* slot = findHook(target);
     if (slot == nullptr || (detour != nullptr && slot->detour != detour)) return false;
 
-#if !defined(SPRZ_HOST_TEST)
+#if !defined(SPZR_HOST_TEST)
     if (slot->viaPreloader) {
         PreloaderHookApi& plApi = preloaderHookApi();
         const bool ok = plApi.resolved && plApi.unhook(slot->target, slot->detour);
@@ -481,7 +557,7 @@ bool unhook(void* target, void* detour) noexcept {
     // Restore the trailing 12 bytes first, then atomically restore the entry word.
     if (slot->displaced > 4) {
         std::memcpy(prologue + 4, slot->original + 4, slot->displaced - 4);
-        sprzInlineHookFlushCode(prologue + 4, prologue + slot->displaced);
+        spzrInlineHookFlushCode(prologue + 4, prologue + slot->displaced);
     }
     uint32_t firstWord = 0;
     std::memcpy(&firstWord, slot->original, 4);
@@ -489,10 +565,10 @@ bool unhook(void* target, void* detour) noexcept {
 #else
     std::memcpy(prologue, slot->original, slot->displaced);
 #endif
-    sprzInlineHookFlushCode(prologue, prologue + slot->displaced);
+    spzrInlineHookFlushCode(prologue, prologue + slot->displaced);
     if (mprotect(reinterpret_cast<uint8_t*>(pageStart), patchPages,
                  PROT_READ | PROT_EXEC) != 0)
-        SPRZ_LOGW("unhook: restoring RX failed");
+        SPZR_LOGW("unhook: restoring RX failed");
 
     munmap(slot->trampoline, slot->trampolineMapped);
     *slot = HookRecord{};
