@@ -13,6 +13,7 @@ using sprbedrock::spr::MaterialAcoustics;
 using sprbedrock::spr::kDefaultAbsorption;
 using sprbedrock::spr::kDefaultReflectivity;
 using sprbedrock::spr::materialAcoustics;
+using sprbedrock::spr::blockAcoustics;
 
 namespace {
 
@@ -28,6 +29,12 @@ void expect(bool condition, const char* what) {
 MaterialAcoustics get(const char* name) {
     MaterialAcoustics m;
     materialAcoustics(name, &m);
+    return m;
+}
+
+MaterialAcoustics getBlock(const char* id) {
+    MaterialAcoustics m;
+    blockAcoustics(id, &m);
     return m;
 }
 
@@ -74,6 +81,27 @@ int main() {
     expect(water.fluid, "water is flagged as a fluid");
     expect(water.absorption == 0.25f, "water occlusion is 0.25");
     expect(get("lava").fluid, "lava is flagged as a fluid");
+
+    // BAR's block-ID lookup: exact vanilla IDs can carry their own profile, even when
+    // two blocks share a sound family. Namespaced and bare vanilla identifiers agree.
+    const auto stoneBlock = getBlock("minecraft:stone");
+    const auto woolBlock = getBlock("wool");
+    const auto glassBlock = getBlock("minecraft:glass");
+    expect(stoneBlock.reflectivity == 1.50f && stoneBlock.absorption == 1.0f,
+           "BAR maps stone block ID to the SPR stone profile");
+    expect(woolBlock.reflectivity == 0.10f && woolBlock.absorption == 1.5f && woolBlock.diffuse,
+           "BAR maps wool block ID to its independent soft profile");
+    expect(glassBlock.reflectivity == 0.75f && glassBlock.absorption == 0.1f,
+           "BAR maps glass block ID to its low-occlusion reflective profile");
+    MaterialAcoustics waterBlock;
+    expect(blockAcoustics("minecraft:water", &waterBlock) && waterBlock.fluid &&
+               waterBlock.absorption == 0.25f,
+           "BAR maps water block ID to the upstream fluid profile");
+    MaterialAcoustics customNamespace;
+    expect(!blockAcoustics("example:stone", &customNamespace) &&
+               customNamespace.reflectivity == kDefaultReflectivity &&
+               customNamespace.absorption == kDefaultAbsorption,
+           "BAR does not misclassify a foreign namespace from its final path component");
 
     // Unknown materials fall back to upstream's defaults, not to zero and not to
     // something invented.
