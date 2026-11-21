@@ -1,6 +1,7 @@
 #pragma once
 
 #include "spr/SoundPhysicsConfig.hpp"
+#include "spr/BlockMaterials.hpp"
 
 #include <array>
 #include <cstddef>
@@ -33,7 +34,18 @@ struct RayHit {
 class IBlockWorld {
 public:
     virtual ~IBlockWorld() = default;
+    // Distinguishes a real clear path from a world query that could not be performed.
+    virtual bool queriesAvailable() const noexcept { return true; }
     virtual RayHit raycast(Vec3 from, Vec3 to, const BlockPos* ignore) const noexcept = 0;
+    // Unified per-block acoustic profile. Existing adapters retain their behavior via
+    // this default; Bedrock can override it once stable block identity is available.
+    virtual MaterialAcoustics acousticsAt(BlockPos block) const noexcept {
+        MaterialAcoustics value;
+        value.reflectivity = reflectivity(block);
+        value.absorption = occlusion(block);
+        value.fluid = water(block);
+        return value;
+    }
     virtual float occlusion(BlockPos block) const noexcept = 0;
     virtual float reflectivity(BlockPos block) const noexcept = 0;
     virtual bool sturdyFace(BlockPos block, Vec3 outwardNormal) const noexcept = 0;

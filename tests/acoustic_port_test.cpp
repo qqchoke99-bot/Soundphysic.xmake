@@ -13,7 +13,7 @@ struct Cell {
     float refl = 0.5f;
 };
 
-class TestWorld final : public sprbedrock::spr::IBlockWorld {
+class TestWorld : public sprbedrock::spr::IBlockWorld {
 public:
     using BlockPos = sprbedrock::spr::BlockPos;
     using RayHit = sprbedrock::spr::RayHit;
@@ -71,6 +71,14 @@ public:
 private:
     static bool same(BlockPos a, BlockPos b) noexcept {
         return a.x == b.x && a.y == b.y && a.z == b.z;
+    }
+};
+
+class ProfileWorld final : public TestWorld {
+public:
+    sprbedrock::spr::MaterialAcoustics profile{};
+    sprbedrock::spr::MaterialAcoustics acousticsAt(BlockPos) const noexcept override {
+        return profile;
     }
 };
 
@@ -146,6 +154,50 @@ int main() {
     check(occluded.directGain > 0.12f && occluded.directGain < 0.15f,
           "one full block has realistic broadband transmission (-17.4 dB), not a barely audible 2.6 dB loss");
     check(occluded.occlusionRayCount == 2, "strict occlusion traces through the hit then confirms clear path");
+
+    // Approximate the reported scene: a four-block-wide, two-block-tall wall on a
+    // 30-block source/listener line. The clear-path control uses the exact same range.
+    TestWorld twoHighBarrier;
+    for (int y = 64; y <= 65; ++y) {
+        for (int z = -1; z <= 2; ++z) {
+            twoHighBarrier.cells.push_back({{15, y, z}, 1.0f, 0.8f});
+        }
+    }
+    SoundInput farInput;
+    farInput.source = {0.5, 65.5, 0.5};
+    farInput.listener = {30.5, 65.5, 0.5};
+    SoundPhysicsConfig farConfig = config;
+    farConfig.occlusionVolume = 1.0f;
+    const auto farBlocked = AcousticEvaluator::evaluateDirectOcclusion(
+        twoHighBarrier, farConfig, farInput, OcclusionModeFlags{});
+    const auto farOpen = AcousticEvaluator::evaluateDirectOcclusion(
+        clear, farConfig, farInput, OcclusionModeFlags{});
+    check(near(farBlocked.occlusion, 1.0) && farBlocked.directGain < 0.14f,
+          "runtime ray bundle detects a 4-wide by 2-high barrier at 30 blocks and attenuates one wall");
+    check(near(farOpen.directGain, 1.0),
+          "same 30-block range remains unchanged with a clear path");
+
+    TestWorld fourDeepBarrier;
+    for (int x = 15; x <= 18; ++x) {
+        for (int y = 64; y <= 65; ++y) {
+            for (int z = -1; z <= 2; ++z) {
+                fourDeepBarrier.cells.push_back({{x, y, z}, 1.0f, 0.8f});
+            }
+        }
+    }
+    const auto farDeepBlocked = AcousticEvaluator::evaluateDirectOcclusion(
+        fourDeepBarrier, farConfig, farInput, OcclusionModeFlags{});
+    check(near(farDeepBlocked.occlusion, 4.0) && farDeepBlocked.directGain < 0.001f,
+          "four solid layers suppress direct transmission at 30 blocks without a distance mute");
+
+    ProfileWorld customMaterial;
+    customMaterial.cells.push_back({{2, 0, 0}, 1.0f, 0.8f});
+    customMaterial.profile = MaterialAcoustics{0.75f, 0.25f, true, false};
+    const auto customMaterialResult = AcousticEvaluator::evaluateDirectOcclusion(
+        customMaterial, farConfig, input, OcclusionModeFlags{});
+    check(near(customMaterialResult.occlusion, 0.25) &&
+              near(customMaterialResult.directGain, std::exp(-0.5), 1.0e-5),
+          "direct evaluator uses a block's own MaterialAcoustics absorption profile");
 
     SoundPhysicsConfig softVolume = strict;
     softVolume.occlusionVolume = 0.0f;

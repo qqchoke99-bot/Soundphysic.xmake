@@ -61,6 +61,9 @@ bool run() {
 
     HitWorld world;
     sprbedrock::spr::SoundPhysicsConfig config;
+    // Isolate Occlusion Volume from broadband material transmission; this test covers
+    // only the volume control's mute/restore lifecycle.
+    config.soundOcclusion = false;
     // occlusionVolume stages the depth: 0.0 mutes an obstructed source, 1.0 restores it.
     // The ramp lengths below matter because occlusion is slewed on the mixer thread
     // rather than snapped; the last block of each run is the settled one.

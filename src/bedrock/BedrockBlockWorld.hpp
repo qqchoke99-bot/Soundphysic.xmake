@@ -19,9 +19,11 @@ public:
               float defaultReflectivity) noexcept;
     void clear() noexcept;
     bool available() const noexcept;
+    bool queriesAvailable() const noexcept override;
 
     spr::RayHit raycast(spr::Vec3 from, spr::Vec3 to,
                         const spr::BlockPos* ignore) const noexcept override;
+    spr::MaterialAcoustics acousticsAt(spr::BlockPos block) const noexcept override;
     float occlusion(spr::BlockPos block) const noexcept override;
     float reflectivity(spr::BlockPos block) const noexcept override;
     bool sturdyFace(spr::BlockPos block, spr::Vec3 outwardNormal) const noexcept override;

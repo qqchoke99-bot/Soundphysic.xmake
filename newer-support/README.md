@@ -9,10 +9,10 @@ It does **not** replace or modify the original **OG 1.26.52** package (`Sound Ph
 | Property | OG Edition (1.26.52) | Newer Support Edition (1.26.60+) |
 | --- | --- | --- |
 | Manifest Name | `Sound Physic Zero Remastered` | `SPZR Newer Support` |
-| Version | `0.1.9.8-spp-stage1` | `0.1.9.9-mc26.60+` |
+| Version | `0.2.0.0` | `0.1.9.9-mc26.60+` |
 | Target Minecraft | `1.26.52` | `1.26.60+` (`26.60+`) |
 | Entry Library | `libSPZR.so` | `libSPZR_NewerSupport.so` |
-| LeviPack File | `release/SPZR-EFX-0_1_9_8.levipack` | `release/newer-support/SPZR-Newer-Support-0_1_9_9-mc26_60.levipack` |
+| LeviPack File | `SPZR-EFX-0_2_0_0.levipack` | `release/newer-support/SPZR-Newer-Support-0_1_9_9-mc26_60.levipack` |
 | ModMenu Module IDs | `spzr.*` | `spzr_ns.*` |
 | CMake Flag | `-DSPZR_NEWER_SUPPORT=OFF` (default) | `-DSPZR_NEWER_SUPPORT=ON` |
 
@@ -26,7 +26,7 @@ Static AArch64 reverse-engineering of Minecraft Bedrock `1.26.60` (`libminecraft
 2. **`ClientInstance` primary vtable (`0x1388fe70`) `-1` slot shift** — `getRegion()` moved from slot `31` to slot `30` (`+0xF0`, `0x09b7f57c`), `getLocalPlayer()` moved from slot `32` to slot `31` (`+0xF8`, `0x09b7f610`), and slot `32` (`0x09b7f680`) became a bare `RET` stub. Newer Support resolves both methods directly by unique signature and cross-checks their adjacent `[slot - 1, slot]` vtable pair at runtime while validating every returned `BlockSource*` vtable before binding.
 3. **`Actor::mStateVectorComponent` `+0x20` layout shift (`+0x208` -> `+0x228`)** — Verified across `Actor`, `Player`, and `LocalPlayer` vtables via `getPosition()` (slot `13`, `0x0fd8e62c`) and `setPosDelta()` (slot `23`, `0x0fd9b858`), with `mPos = +0x00`, `mPosPrev = +0x0C`, `mPosDelta = +0x18` unchanged. Newer Support defaults to `+0x228` and automatically cross-checks/decodes `Actor::mStateVectorComponent` read-only from the live `LocalPlayer` vtable to survive future `26.70+` shifts without speculative calls.
 
-All audio, DSP, and safety features match OG `0.1.9.8-spp-stage1` 100%, including extended 30 s OpenAL Soft EFX reverb, long-tunnel/canyon echo, all 4 Occlusion toggle combinations, streaming music-disc repeated occlusion-toggle support, physical 3D Doppler, 16 KiB ELF page alignment, and strict zero EFX in menus/loading/pause/UI (with natural smooth pre-menu tail decay).
+Both editions share the audio, DSP, and safety implementation, including extended 30 s OpenAL Soft EFX reverb, long-tunnel/canyon echo, all 4 Occlusion toggle combinations, streaming music-disc repeated occlusion-toggle support, physical 3D Doppler, 16 KiB ELF page alignment, and strict zero EFX in menus/loading/pause/UI (with natural smooth pre-menu tail decay). The 0.2.0.0 acoustic-profile work is in progress; distinct Bedrock block identities are not yet resolved by the live adapter and still use the conservative fallback.
 
 ## Building Newer Support
 

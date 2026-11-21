@@ -49,6 +49,10 @@ bool BedrockBlockWorld::available() const noexcept {
            solidFunction_.load(std::memory_order_acquire) != nullptr;
 }
 
+bool BedrockBlockWorld::queriesAvailable() const noexcept {
+    return available() && onGameThread();
+}
+
 bool BedrockBlockWorld::onGameThread() const noexcept {
     const auto owner = gameThread_.load(std::memory_order_acquire);
     return owner != std::thread::id{} && std::this_thread::get_id() == owner;
@@ -131,6 +135,20 @@ spr::RayHit BedrockBlockWorld::raycast(spr::Vec3 from, spr::Vec3 to,
         if (!std::isfinite(t)) break;
     }
     return miss;
+}
+
+spr::MaterialAcoustics BedrockBlockWorld::acousticsAt(spr::BlockPos block) const noexcept {
+    // Resolve the legacy solid predicate once for the unified profile. Until the
+    // version-checked block-identity path is in place, solid cells use the documented
+    // upstream defaults and empty cells contribute no transmission loss or reflection.
+    if (!solidAt(block)) {
+        return spr::MaterialAcoustics{0.0f, 0.0f, false, false};
+    }
+    return spr::MaterialAcoustics{
+        defaultReflectivity_.load(std::memory_order_relaxed),
+        spr::kDefaultAbsorption,
+        false,
+        false};
 }
 
 float BedrockBlockWorld::reflectivity(spr::BlockPos block) const noexcept {

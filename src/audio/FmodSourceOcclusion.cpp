@@ -69,13 +69,9 @@ constexpr float kOcclusionCutoffTauSec = 0.095f; // shelf, slightly slower than 
 // sample rates a merely-near-unity cutoff is still audibly filtered), so a fully open
 // target converges fast instead of asymptotically.
 constexpr float kOcclusionSnapOpenTauSec = 0.030f; // clear line of sight: ~95% in 90 ms
-// Snap threshold: anything larger than this between blocks is a teleport/respawn/portal,
-// not a walk, and is snapped instead of slewed so re-entry never sweeps a stale filter.
-// It has to stay far above any per-block rate a player can reach: 0.55 was reachable by
-// sprinting through water with depth strider (~18 m/s => ~0.4 per 512-frame block at
-// 24 kHz) and stuttered, so 0.70 leaves that - and ordinary creative flight - as walks.
-constexpr float kOcclusionSnapGain = 0.70f;
-constexpr float kOcclusionSnapCutoff = 0.70f;
+// Gain/cutoff target differences are not evidence of a teleport: a newly detected wall
+// can legitimately move broadband gain from unity to nearly zero. Always slew these
+// acoustic targets; position/slot lifecycle handles source teleports separately.
 
 using CreateDspFn = Result (*)(void* system, const DspDescription*, void** out);
 using AddDspFn = Result (*)(void* channelControl, int index, void* dsp);
@@ -311,7 +307,6 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
         const float dt = (std::isfinite(blockDt) && blockDt > 0.0f) ? blockDt : 0.01f;
         const auto slew = [dt](float current, float target, float tau) noexcept {
             if (!std::isfinite(current)) return target;
-            if (std::abs(target - current) >= 0.70f) return target; // teleport, not a walk
             const float alpha = 1.0f - std::exp(-dt / tau);
             const float next = current + (target - current) * std::clamp(alpha, 0.0f, 1.0f);
             return std::isfinite(next) ? next : target;
@@ -1044,7 +1039,7 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
         static_cast<int>(std::floor(listener.x)),
         static_cast<int>(std::floor(listener.y)),
         static_cast<int>(std::floor(listener.z))};
-    const bool listenerUnderwater = world.water(listenerBlock);
+    const bool listenerUnderwater = world.acousticsAt(listenerBlock).fluid;
 
     struct EvalOutput {
         std::size_t slotIndex{0};

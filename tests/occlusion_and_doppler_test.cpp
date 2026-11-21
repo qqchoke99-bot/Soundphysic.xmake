@@ -289,8 +289,8 @@ void testAllEightOcclusionModes(FakeFmodApi& fmod) {
     const auto allOn = measureChannelResponse(
         fmod, ch, oneWall, true, true, true, true, ear, behindWall);
     const double allOnHfDropDb = ratioDb(allOn.highGain / std::max(1.0e-9, allOn.lowGain));
-    expect(allOn.lowGain > 0.22 && allOn.lowGain < 0.36,
-           "ALL ON: 1-wall direct body attenuated to ~0.30 (-10.5 dB)");
+    expect(allOn.lowGain > 0.045 && allOn.lowGain < 0.065,
+           "ALL ON: 1-wall transmission plus Occlusion Volume is ~0.052 (-25.7 dB)");
     expect(allOnHfDropDb <= -18.0,
            "ALL ON: 2-pole wall lowpass muffles 5.2 kHz by >= 18 dB relative to 220 Hz");
 
@@ -298,24 +298,24 @@ void testAllEightOcclusionModes(FakeFmodApi& fmod) {
     const auto noVol = measureChannelResponse(
         fmod, ch, oneWall, true, true, true, false, ear, behindWall);
     const double noVolHfDropDb = ratioDb(noVol.highGain / std::max(1.0e-9, noVol.lowGain));
-    expect(noVol.lowGain > 0.70 && noVol.lowGain < 0.84 && noVol.lowGain > allOn.lowGain * 2.1,
-           "OccVolume=OFF restores body loudness while keeping Sound Occlusion attenuation");
+    expect(noVol.lowGain > 0.12 && noVol.lowGain < 0.15 && noVol.lowGain > allOn.lowGain * 2.1,
+           "OccVolume=OFF removes its extra scale while retaining material transmission loss");
     expect(noVolHfDropDb <= -18.0,
            "OccVolume=OFF preserves full 2-pole lowpass wall muffling");
 
     // 3. Occlusion=ON, SoundOcc=ON, Lowpass=OFF, OccVolume=ON
     const auto noLp = measureChannelResponse(
         fmod, ch, oneWall, true, true, false, true, ear, behindWall);
-    expect(noLp.lowGain > 0.24 && noLp.lowGain < 0.35 &&
+    expect(noLp.lowGain > 0.045 && noLp.lowGain < 0.065 &&
            std::abs(noLp.highGain - noLp.lowGain) < 1.0e-4,
-           "Lowpass=OFF disables frequency filtering while keeping SoundOcc + OccVolume drop");
+           "Lowpass=OFF disables filtering while retaining broadband wall transmission");
 
     // 4. Sound Occlusion ONLY: Occlusion=ON, SoundOcc=ON, Lowpass=OFF, OccVolume=OFF
     const auto soundOccOnly = measureChannelResponse(
         fmod, ch, oneWall, true, true, false, false, ear, behindWall);
-    expect(soundOccOnly.lowGain > 0.72 && soundOccOnly.lowGain < 0.84 &&
+    expect(soundOccOnly.lowGain > 0.12 && soundOccOnly.lowGain < 0.15 &&
            std::abs(soundOccOnly.highGain - soundOccOnly.lowGain) < 1.0e-4,
-           "Sound Occlusion ONLY applies flat physical wall attenuation without lowpass");
+           "Sound Occlusion ONLY applies broadband material transmission without lowpass");
 
     // 5. Occlusion Lowpass ONLY: Occlusion=ON, SoundOcc=OFF, Lowpass=ON, OccVolume=OFF
     const auto lpOnly = measureChannelResponse(
@@ -418,8 +418,8 @@ void testVoxelGeometryClickFreeAndBurstAdoption(FakeFmodApi& fmod) {
            w1.directGain > w2.directGain &&
            w2.directGain > w3.directGain &&
            w3.directGain > w5.directGain &&
-           w5.directGain > 0.14f,
-           "direct gain decreases monotonically across 0, glass, 1, 2, 3, 5 walls");
+           w5.directGain > 0.0f && w5.directGain < 0.0001f,
+           "direct gain decreases monotonically and strongly suppresses thick walls");
     std::fprintf(stderr,
                  "[wall-depth] w0=(occ=%.2f,g=%.3f,c=%.4f) glass=(%.2f,%.3f,%.4f) "
                  "w1=(%.2f,%.3f,%.4f) w2=(%.2f,%.3f,%.4f) w3=(%.2f,%.3f,%.4f) w5=(%.2f,%.3f,%.4f)\n",
@@ -609,7 +609,7 @@ void testVoxelGeometryClickFreeAndBurstAdoption(FakeFmodApi& fmod) {
         fmod.processChannel(c, dcIn.data(), dcOut.data(), 128, 2);
         const float y = dcOut.back();
         if (i % 2 == 0) {
-            if (!(y > 0.10f && y < 0.20f)) allBurstCorrect = false;
+            if (!(y > 0.02f && y < 0.04f)) allBurstCorrect = false;
         } else {
             if (std::abs(y - 0.5f) > 1.0e-6f) allBurstCorrect = false;
         }
@@ -863,8 +863,11 @@ void testDopplerEffectComprehensive(FakeFmodApi& fmod) {
 
     // Turn ALL occlusion off while leaving Doppler ON -> bit-exact unity audio + active Doppler!
     audio::FmodSourceOcclusion::clearOcclusionTargets();
-    fmod.processChannel(chCart, inBuf.data(), outBuf.data(), kMixBlock, 2); // ramp to 1
-    fmod.processChannel(chCart, inBuf.data(), outBuf.data(), kMixBlock, 2); // settled unity
+    // Stronger wall transmission needs the configured opening tau to settle before
+    // demanding bit-exact dry passthrough.
+    for (int i = 0; i < 24; ++i) {
+        fmod.processChannel(chCart, inBuf.data(), outBuf.data(), kMixBlock, 2);
+    }
     float dryDiff = 0.0f;
     for (std::size_t i = 0; i < inBuf.size(); ++i) {
         dryDiff = std::max(dryDiff, std::abs(outBuf[i] - inBuf[i]));
