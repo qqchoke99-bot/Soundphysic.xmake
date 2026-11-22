@@ -239,55 +239,93 @@ bool copyBlockIdentity2662(void* region, const std::int32_t* position,
         return true;
     }
 
-    // Copy the remote libc++ string representation to local bytes first. Never call
-    // std::string::size()/data() on the target address: a bad layout must fail closed.
-    const auto typeAddress = reinterpret_cast<std::uintptr_t>(blockType);
-    const auto stringAddress = typeAddress + kBlockTypeNameStringOffset2662;
-    if (stringAddress < typeAddress) return fail("name-string address overflow");
-    std::uint8_t raw[24]{};
-    if (!safeRead(reinterpret_cast<const void*>(stringAddress), raw, sizeof(raw),
-                  alignof(void*))) return fail("name-string object unreadable");
-
-    std::size_t length = 0;
-    const char* name = nullptr;
-    std::array<char, 23> shortString{};
-    if ((raw[0] & 1u) == 0u) {
-        // Current candidate libc++ short-string form: encoded size at byte zero.
-        length = raw[0] >> 1u;
-        if (length == 0 || length > shortString.size())
-            return failRaw("short-string size encoding", raw);
-        std::memcpy(shortString.data(), raw + 1, length);
-        name = shortString.data();
-    } else {
-        // Current candidate libc++ long-string form: size at +8, data at +16.
-        std::uint64_t remoteLength = 0;
-        const char* remoteData = nullptr;
-        std::memcpy(&remoteLength, raw + 8, sizeof(remoteLength));
-        std::memcpy(&remoteData, raw + 16, sizeof(remoteData));
-        if (remoteLength == 0 || remoteLength > 127 || remoteLength >= outCapacity ||
-            !spzr::mem::plausibleUserRange(remoteData, static_cast<std::size_t>(remoteLength))) {
-            return failRaw("long-string size/pointer encoding", raw);
+    // Read strings as raw libc++ object bytes; never call std::string methods on a
+    // target address. Prefer NameInfo::mFullName.mStr (+0xe8). If it is empty in this
+    // runtime object, build the same canonical identifier from mNamespaceName (+0xc0)
+    // and mRawName.mStr (+0x98), which are separate fields in BlockType::NameInfo.
+    auto readRemoteString = [&](std::size_t fieldOffset, char* dest, std::size_t capacity,
+                                std::uint8_t rawObject[24]) noexcept -> bool {
+        if (!dest || capacity < 2) return false;
+        dest[0] = '\0';
+        const auto typeAddress = reinterpret_cast<std::uintptr_t>(blockType);
+        const auto address = typeAddress + fieldOffset;
+        if (address < typeAddress ||
+            !safeRead(reinterpret_cast<const void*>(address), rawObject, 24, alignof(void*))) {
+            return false;
         }
-        length = static_cast<std::size_t>(remoteLength);
-        if (!safeRead(remoteData, out, length)) return failRaw("long-string data unreadable", raw);
-        name = out;
+
+        std::size_t stringLength = 0;
+        if ((rawObject[0] & 1u) == 0u) {
+            // libc++ short-string representation: byte-zero length tag, bytes at +1.
+            stringLength = rawObject[0] >> 1u;
+            if (stringLength == 0 || stringLength > 23 || stringLength >= capacity) return false;
+            std::memcpy(dest, rawObject + 1, stringLength);
+        } else {
+            // libc++ long-string representation used by the candidate Android ABI.
+            std::uint64_t remoteLength = 0;
+            const char* remoteData = nullptr;
+            std::memcpy(&remoteLength, rawObject + 8, sizeof(remoteLength));
+            std::memcpy(&remoteData, rawObject + 16, sizeof(remoteData));
+            if (remoteLength == 0 || remoteLength > 127 || remoteLength >= capacity ||
+                !spzr::mem::plausibleUserRange(
+                    remoteData, static_cast<std::size_t>(remoteLength)) ||
+                !safeRead(remoteData, dest, static_cast<std::size_t>(remoteLength))) {
+                return false;
+            }
+            stringLength = static_cast<std::size_t>(remoteLength);
+        }
+        dest[stringLength] = '\0';
+        return true;
+    };
+    const auto validPart = [](std::string_view part) noexcept {
+        if (part.empty()) return false;
+        for (char c : part) {
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' ||
+                  c == '-' || c == '.' || c == '/')) return false;
+        }
+        return true;
+    };
+    const auto validIdentifier = [&](std::string_view id) noexcept {
+        const std::size_t colon = id.find(':');
+        return colon != std::string_view::npos &&
+               id.find(':', colon + 1) == std::string_view::npos &&
+               validPart(id.substr(0, colon)) && validPart(id.substr(colon + 1));
+    };
+
+    std::uint8_t fullNameRaw[24]{};
+    std::size_t length = 0;
+    bool resolved = readRemoteString(kBlockTypeNameStringOffset2662, out, outCapacity, fullNameRaw);
+    if (resolved) {
+        length = std::strlen(out);
+        resolved = validIdentifier(std::string_view(out, length));
     }
-    if (length >= outCapacity || length > 127) return failRaw("name length invalid", raw);
-    if (name != out) std::memcpy(out, name, length);
-    out[length] = '\0';
+
+    std::uint8_t rawNameRaw[24]{};
+    std::uint8_t namespaceRaw[24]{};
+    if (!resolved) {
+        std::array<char, 64> rawName{};
+        std::array<char, 64> namespaceName{};
+        const bool haveRawName = readRemoteString(0x98, rawName.data(), rawName.size(), rawNameRaw);
+        const bool haveNamespace = readRemoteString(0xc0, namespaceName.data(),
+                                                    namespaceName.size(), namespaceRaw);
+        if (haveRawName && haveNamespace) {
+            const std::string_view namePart(rawName.data());
+            const std::string_view namespacePart(namespaceName.data());
+            if (validPart(namePart) && validPart(namespacePart) &&
+                namespacePart.size() + 1 + namePart.size() < outCapacity) {
+                length = namespacePart.size();
+                std::memcpy(out, namespacePart.data(), length);
+                out[length++] = ':';
+                std::memcpy(out + length, namePart.data(), namePart.size());
+                length += namePart.size();
+                out[length] = '\0';
+                resolved = validIdentifier(std::string_view(out, length));
+            }
+        }
+    }
+    if (!resolved) return failRaw("full-name and split namespace/name fields unresolved", fullNameRaw);
 
     const std::string_view id(out, length);
-    const std::size_t colon = id.find(':');
-    if (colon == std::string_view::npos || colon == 0 || colon + 1 >= length ||
-        id.find(':', colon + 1) != std::string_view::npos) {
-        return failRaw("identifier format invalid", raw);
-    }
-    for (char c : id) {
-        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' ||
-              c == '-' || c == '.' || c == '/' || c == ':')) {
-            return failRaw("identifier contains invalid characters", raw);
-        }
-    }
     if (id.starts_with("minecraft:")) {
         auto& entry = cache[replacement++ % cache.size()];
         entry.type = blockType;
