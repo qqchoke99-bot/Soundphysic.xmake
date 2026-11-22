@@ -340,6 +340,51 @@ int main() {
     check(!smallStone.echoAuthorized && !smallWood.echoAuthorized && !smallWool.echoAuthorized,
           "small 7x7x4 indoor rooms produce zero discrete echo");
 
+    // Large/tall residential interiors: slanted ceiling rays must not leave the room
+    // through its walls before reaching a high roof and classify the space as open field.
+    const auto tallHouse = evalFresh(makeBox(15, 24, kWood));
+    const auto wideHouse = evalFresh(makeBox(24, 12, kWood));
+    SyntheticWorld tallOpenPlan([](BlockPos p) {
+        if (p.y <= 0) return kWood;
+        if (p.y >= 48 && std::abs(p.x) <= 15 && std::abs(p.z) <= 15) return kWood;
+        if (p.y < 48) {
+            const bool opposingCore =
+                (std::abs(p.x) >= 15 && std::abs(p.z) <= 3) ||
+                (std::abs(p.z) >= 15 && std::abs(p.x) <= 3);
+            const bool oneSidedWings =
+                (p.x >= 15 && std::abs(p.z) > 3 && std::abs(p.z) <= 12) ||
+                (p.z >= 15 && std::abs(p.x) > 3 && std::abs(p.x) <= 12);
+            if (opposingCore || oneSidedWings) return kWood;
+        }
+        return 0.0f;
+    });
+    const auto tallOpenHouse = evalFresh(tallOpenPlan);
+    std::printf("[room-ctrl] house probes: tall kind=%s ceil=%.2f hits=%u t60=%.2f wet=%.3f; "
+                "wide kind=%s ceil=%.2f hits=%u t60=%.2f wet=%.3f; "
+                "open-plan wall=%.2f pairs=%u ceil=%.2f hits=%u t60=%.2f wet=%.3f\n",
+                spaceKindName(tallHouse.directional.spaceKind),
+                tallHouse.directional.ceilingCoverage,
+                static_cast<unsigned>(tallHouse.directional.ceilingHits),
+                tallHouse.decaySeconds, tallHouse.environmentWet,
+                spaceKindName(wideHouse.directional.spaceKind),
+                wideHouse.directional.ceilingCoverage,
+                static_cast<unsigned>(wideHouse.directional.ceilingHits),
+                wideHouse.decaySeconds, wideHouse.environmentWet,
+                tallOpenHouse.directional.wallCoverage,
+                static_cast<unsigned>(tallOpenHouse.directional.opposingWallPairs),
+                tallOpenHouse.directional.ceilingCoverage,
+                static_cast<unsigned>(tallOpenHouse.directional.ceilingHits),
+                tallOpenHouse.decaySeconds, tallOpenHouse.environmentWet);
+    check(tallHouse.reverbAuthorized && tallHouse.decaySeconds > 1.0f &&
+              tallHouse.environmentWet > 0.50f,
+          "tall enclosed house receives a long, audible reverb tail");
+    check(wideHouse.reverbAuthorized && wideHouse.decaySeconds > 0.4f,
+          "large footprint house receives a nonzero enclosed-room reverb tail");
+    check(tallOpenHouse.directional.wallCoverage >= 0.42f &&
+              tallOpenHouse.directional.opposingWallPairs >= 2 &&
+              tallOpenHouse.reverbAuthorized && tallOpenHouse.decaySeconds > 0.4f,
+          "partially open tall house uses wall-backed upper hits as roof evidence");
+
     // 9. Medium cave chamber (20x20x12) vs massive cavern (120x120x82, radius 60 > 48m!).
     const auto medCave = evalFresh(makeBox(10, 12, kStone));
     const auto megaCavern = evalFresh(makeBox(60, 82, kStone));

@@ -53,7 +53,8 @@ public:
     // OpenAL Soft HRTF direct renderer. Returns false when no slot exists or the pose
     // is invalid.
     static bool publishChannelHrtfPosition(std::uint32_t channelId, float x, float y,
-                                           float z) noexcept;
+                                           float z, float minDistance = 1.0f,
+                                           float maxDistance = 1.0e7f) noexcept;
     static void clearChannelHrtfPosition(std::uint32_t channelId) noexcept;
 
     // User-facing state API: enabling succeeds only when the OpenAL Soft HRTF

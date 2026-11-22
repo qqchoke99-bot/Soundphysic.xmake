@@ -96,6 +96,7 @@ struct SourceSlot {
     spr::AcousticResult acoustics{};
     bool hasAcoustics = false;
     float hrtfX = 0.0f, hrtfY = 0.0f, hrtfZ = 0.0f;
+    float hrtfMinDistance = 1.0f, hrtfMaxDistance = 1.0e7f;
     bool hasHrtfPosition = false;
     bool retired = false;
 };
@@ -117,6 +118,10 @@ std::atomic<int> g_rate{0};
 
 constexpr std::size_t kMaxFreeBuffers = 64;
 constexpr ALint kMaxQueuedPerSource = 8;
+// Loopback HRTF convolution in the vendored OpenAL Soft profile measured about
+// 9.5 dB below a dry equal-energy reference at one unit. This ~9.54 dB makeup gain
+// restores broadband level; the master bridge's soft limiter remains the peak guard.
+constexpr float kHrtfLoudnessCompensation = 3.0f;
 
 std::vector<short> g_pcm;
 std::vector<ALuint> g_freeBuffers;
@@ -126,6 +131,7 @@ struct HrtfSubmission {
     int frames = 0;
     float gain = 1.0f;
     float x = 0.0f, y = 0.0f, z = 0.0f;
+    float minDistance = 1.0f, maxDistance = 1.0e7f;
     std::array<float, PushSourceRenderer::kMaxFrames> mono{};
 };
 std::array<HrtfSubmission, PushSourceRenderer::kBatchSlots> g_hrtfPending{};
@@ -239,6 +245,8 @@ public:
                     if (alGetError() != AL_NO_ERROR) recycle(buffer);
                 }
             }
+            alSourcef(slot->source, AL_REFERENCE_DISTANCE, input.minDistance);
+            alSourcef(slot->source, AL_MAX_DISTANCE, input.maxDistance);
             alSource3f(slot->source, AL_POSITION, input.x, input.y, input.z);
             ALint state = 0;
             alGetSourcei(slot->source, AL_SOURCE_STATE, &state);
@@ -247,6 +255,9 @@ public:
         }
 
         render_(device_, output, frames);
+        // AL_GAIN is constrained by AL_MAX_GAIN (default 1.0 on OpenAL Soft), so
+        // loudness makeup must be applied to the float loopback return, not the source.
+        for (std::size_t i = 0; i < outputSamples; ++i) output[i] *= kHrtfLoudnessCompensation;
         for (auto& slot : slots_) {
             if (slot.source != 0 && frame_ - slot.lastTouched > 120) clearSlot(slot);
         }
@@ -346,9 +357,10 @@ private:
         alGenSources(1, &slot.source);
         if (slot.source == 0) return false;
         alSourcei(slot.source, AL_SOURCE_RELATIVE, AL_TRUE);
-        // This tap is placed at the head of FMOD's channel DSP chain, before its
-        // spatial panner/attenuation. Apply OpenAL's inverse-distance curve here so
-        // replacing the FMOD path does not make distant 3D sounds unnaturally loud.
+        // This tap precedes FMOD's spatial panner/attenuation. Keep OpenAL's inverse
+        // distance model, but publish each channel's FMOD min/max range so its
+        // reference distance and far clamp match the original source instead of using
+        // a hard-coded one-unit reference for every sound.
         alSourcef(slot.source, AL_ROLLOFF_FACTOR, 1.0f);
         alSourcef(slot.source, AL_REFERENCE_DISTANCE, 1.0f);
         alSourcef(slot.source, AL_MAX_DISTANCE, 1.0e7f);
@@ -404,6 +416,8 @@ bool appendHrtfSubmission(const PushSourceRenderer::Block& block) noexcept {
         submission.x = slot.hrtfX;
         submission.y = slot.hrtfY;
         submission.z = slot.hrtfZ;
+        submission.minDistance = slot.hrtfMinDistance;
+        submission.maxDistance = slot.hrtfMaxDistance;
     }
     submission.channelId = block.channelId;
     submission.frames = std::clamp(block.frames, 0, PushSourceRenderer::kMaxFrames);
@@ -746,10 +760,13 @@ void PushSourceRenderer::publishChannelAcoustics(std::uint32_t channelId,
 }
 
 bool PushSourceRenderer::publishChannelHrtfPosition(std::uint32_t channelId,
-                                                   float x, float y,
-                                                   float z) noexcept {
+                                                   float x, float y, float z,
+                                                   float minDistance,
+                                                   float maxDistance) noexcept {
     if (!g_running.load(std::memory_order_acquire) || channelId == 0 ||
-        !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+        !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+        !std::isfinite(minDistance) || !std::isfinite(maxDistance) ||
+        minDistance <= 1.0e-4f || maxDistance < minDistance) {
         return false;
     }
     std::lock_guard<std::mutex> lock(g_mapMutex);
@@ -758,6 +775,8 @@ bool PushSourceRenderer::publishChannelHrtfPosition(std::uint32_t channelId,
     slot->hrtfX = std::clamp(x, -1.0e7f, 1.0e7f);
     slot->hrtfY = std::clamp(y, -1.0e7f, 1.0e7f);
     slot->hrtfZ = std::clamp(z, -1.0e7f, 1.0e7f);
+    slot->hrtfMinDistance = std::clamp(minDistance, 1.0e-3f, 1.0e7f);
+    slot->hrtfMaxDistance = std::clamp(maxDistance, slot->hrtfMinDistance, 1.0e7f);
     slot->hasHrtfPosition = true;
     return true;
 }

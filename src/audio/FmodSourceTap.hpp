@@ -100,6 +100,10 @@ public:
     // captured in ChannelControl::set3DAttributes for occlusion and Doppler tracking.
     static bool findChannelPosition(void* channel, float& x, float& y, float& z) noexcept;
     static bool findChannelKinematics(void* channel, FmodChannelKinematics& out) noexcept;
+    // Read the FMOD source's distance attenuation bounds so the replacement HRTF
+    // renderer can preserve that source's near/far falloff instead of assuming 1 unit.
+    static bool channel3DMinMaxDistance(void* channel, float& minDistance,
+                                        float& maxDistance) noexcept;
     // Applies an RT Audio reflected position through FMOD's original wrapper, bypassing
     // the set3DAttributes detour so the game's unreflected source pose remains cached.
     static bool applyRtAudioPosition(void* channel, float x, float y, float z) noexcept;

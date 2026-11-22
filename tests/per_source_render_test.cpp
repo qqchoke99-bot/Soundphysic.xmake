@@ -16,6 +16,7 @@
 
 #include "audio/FmodMasterEfxBridge.hpp"
 #include "audio/FmodChannelTap.hpp"
+#include "audio/FmodSourceTap.hpp"
 #include "audio/PushSourceRenderer.hpp"
 
 namespace {
@@ -101,7 +102,7 @@ int main(int argc, char** argv) {
         return (after.blocksSubmitted == 0 && after.liveSources == 0 && leak == 0.0) ? 0 : 1;
     }
 
-    if (mode == "hrtf") {
+    if (mode == "hrtf" || mode == "hrtf_level") {
         using Renderer = sprbedrock::audio::PushSourceRenderer;
         if (!Renderer::hrtfAvailable() || !Renderer::setHrtfEnabled(true)) {
             std::fprintf(stderr, "[per-source] OpenAL Soft HRTF loopback unavailable\n");
@@ -111,8 +112,21 @@ int main(int argc, char** argv) {
         void* const channel = reinterpret_cast<void*>(kHrtfChannelAddress);
         const std::uint32_t tapId =
             sprbedrock::audio::FmodChannelTap::attachFresh(getSystem(), channel);
-        if (tapId == 0 ||
-            !Renderer::publishChannelHrtfPosition(tapId, -2.0f, 0.0f, -3.0f)) {
+        using SetDistanceRangeFn = void (*)(void*, float, float);
+        auto setDistanceRange = reinterpret_cast<SetDistanceRangeFn>(
+            dlsym(library, "fakeFmodSetChannel3DMinMaxDistance"));
+        if (mode == "hrtf_level" && setDistanceRange != nullptr)
+            setDistanceRange(channel, 2.0f, 32.0f);
+        float minDistance = 1.0f, maxDistance = 1.0e7f;
+        const bool distanceRangeRead =
+            sprbedrock::audio::FmodSourceTap::channel3DMinMaxDistance(
+                channel, minDistance, maxDistance);
+        if (tapId == 0 || !distanceRangeRead ||
+            (mode == "hrtf_level" &&
+             (std::abs(minDistance - 2.0f) > 1.0e-4f ||
+              std::abs(maxDistance - 32.0f) > 1.0e-4f)) ||
+            !Renderer::publishChannelHrtfPosition(tapId, -2.0f, 0.0f, -3.0f,
+                                                   minDistance, maxDistance)) {
             std::fprintf(stderr, "[per-source] HRTF channel/pose setup failed\n");
             return 1;
         }
@@ -121,6 +135,50 @@ int main(int argc, char** argv) {
         for (int f = 0; f < 96; ++f) {
             source[static_cast<std::size_t>(f) * 2] = 0.45f;
             source[static_cast<std::size_t>(f) * 2 + 1] = 0.45f;
+        }
+        if (mode == "hrtf_level") {
+            // Equal-energy tones make the input RMS and HRTF makeup gain measurable;
+            // same-angle positions at 2 and 4 units check the FMOD min-distance scale
+            // and inverse-distance attenuation without introducing occlusion.
+            for (int n = 0; n < kFrames; ++n) {
+                const float tone = 0.2f * std::sin(
+                    2.0 * 3.14159265358979323846 * 5 * n / kFrames) +
+                    0.2f * std::sin(
+                    2.0 * 3.14159265358979323846 * 50 * n / kFrames);
+                source[static_cast<std::size_t>(2 * n)] = tone;
+                source[static_cast<std::size_t>(2 * n + 1)] = tone;
+            }
+            auto measureAt = [&](float distance) {
+                Renderer::publishChannelHrtfPosition(tapId, 0.0f, 0.0f, -distance,
+                                                      minDistance, maxDistance);
+                double energy = 0.0;
+                for (int block = 0; block < 80; ++block) {
+                    std::array<float, kFrames * 2> channelOut{};
+                    std::array<float, kFrames * 2> dryIn{};
+                    std::array<float, kFrames * 2> dryOut{};
+                    processChannel(channel, source.data(), channelOut.data(), kFrames, 2);
+                    processMaster(dryIn.data(), dryOut.data(), kFrames, 2);
+                    if (block >= 16) {
+                        for (float sample : dryOut)
+                            energy += static_cast<double>(sample) * sample;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                return energy;
+            };
+            const double nearEnergy = measureAt(2.0f);
+            const double farEnergy = measureAt(4.0f);
+            const double inputEnergy = 0.2 * 0.2 * 2.0 * kFrames * 64.0;
+            const double nearRatio = nearEnergy / inputEnergy;
+            const double distanceRatio = nearEnergy / farEnergy;
+            std::printf("[per-source] HRTF level: near/input=%g near/far=%g\n",
+                        nearRatio, distanceRatio);
+            Renderer::setHrtfEnabled(false);
+            sprbedrock::audio::FmodChannelTap::detachChannel(channel);
+            return nearRatio > 0.6 && nearRatio < 1.5 &&
+                           distanceRatio > 3.2 && distanceRatio < 4.8
+                       ? 0
+                       : 1;
         }
         double returnedEnergy = 0.0;
         double leftEnergy = 0.0;

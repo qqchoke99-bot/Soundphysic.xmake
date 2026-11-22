@@ -47,10 +47,15 @@ void publishHrtfPose(void* channel, std::uint32_t tapId) noexcept {
     audio::FmodChannelKinematics source{};
     const auto listener = audio::FmodSourceTap::listenerPose();
     audio::hrtf::RelativePosition relative{};
+    float minDistance = 1.0f;
+    float maxDistance = 1.0e7f;
+    // Match this channel's FMOD near/far attenuation bounds. If the optional wrapper
+    // cannot be resolved, retain the previous conservative OpenAL defaults.
+    audio::FmodSourceTap::channel3DMinMaxDistance(channel, minDistance, maxDistance);
     const bool routable = audio::FmodSourceTap::findChannelKinematics(channel, source) &&
         audio::hrtf::toListenerSpace(listener, source.x, source.y, source.z, relative) &&
         audio::PushSourceRenderer::publishChannelHrtfPosition(
-            tapId, relative.x, relative.y, relative.z);
+            tapId, relative.x, relative.y, relative.z, minDistance, maxDistance);
     if (!routable) audio::PushSourceRenderer::clearChannelHrtfPosition(tapId);
     audio::FmodChannelTap::setHrtfRoutable(channel, routable);
 }

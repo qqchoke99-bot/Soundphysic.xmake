@@ -29,6 +29,7 @@ using GetSoundNameFn = Result (*)(void*, char*, int);
 using Set3DAttributesFn = Result (*)(void*, const FmodVector*, const FmodVector*);
 using Set3DListenerFn = Result (*)(void*, int, const FmodVector*, const FmodVector*,
                                    const FmodVector*, const FmodVector*);
+using Get3DMinMaxDistanceFn = Result (*)(void*, float*, float*);
 
 constexpr char kPlaySoundName[] =
     "_ZN4FMOD6System9playSoundEPNS_5SoundEPNS_12ChannelGroupEbPPNS_7ChannelE";
@@ -38,6 +39,8 @@ constexpr char kSetSource3DName[] =
     "_ZN4FMOD14ChannelControl15set3DAttributesEPK11FMOD_VECTORS3_";
 constexpr char kSetListener3DName[] =
     "_ZN4FMOD6System23set3DListenerAttributesEiPK11FMOD_VECTORS3_S3_S3_";
+constexpr char kGet3DMinMaxDistanceName[] =
+    "_ZN4FMOD14ChannelControl19get3DMinMaxDistanceEPfS1_";
 
 std::mutex g_installMutex;
 // Held while our detours live inside libfmod.so so the mapping cannot be unmapped
@@ -685,6 +688,34 @@ bool FmodSourceTap::findChannelKinematics(void* channel,
         }
     }
     return found;
+}
+
+bool FmodSourceTap::channel3DMinMaxDistance(void* channel, float& minDistance,
+                                            float& maxDistance) noexcept {
+    if (channel == nullptr) return false;
+    static std::atomic<Get3DMinMaxDistanceFn> getDistanceRange{nullptr};
+    auto get = getDistanceRange.load(std::memory_order_acquire);
+    if (get == nullptr) {
+        get = reinterpret_cast<Get3DMinMaxDistanceFn>(
+            spzr::audio::fmod_lookup::resolveModuleSymbol(
+                kGet3DMinMaxDistanceName, "libfmod.so"));
+        if (get == nullptr) return false;
+        Get3DMinMaxDistanceFn expected = nullptr;
+        getDistanceRange.compare_exchange_strong(expected, get,
+                                                  std::memory_order_release,
+                                                  std::memory_order_relaxed);
+        if (expected != nullptr) get = expected;
+    }
+    float queriedMin = 0.0f;
+    float queriedMax = 0.0f;
+    if (get(channel, &queriedMin, &queriedMax) != 0 ||
+        !std::isfinite(queriedMin) || !std::isfinite(queriedMax) ||
+        queriedMin <= 1.0e-4f || queriedMax < queriedMin) {
+        return false;
+    }
+    minDistance = std::clamp(queriedMin, 1.0e-3f, 1.0e7f);
+    maxDistance = std::clamp(queriedMax, minDistance, 1.0e7f);
+    return true;
 }
 
 bool FmodSourceTap::applyRtAudioPosition(void* channel, float x, float y,
