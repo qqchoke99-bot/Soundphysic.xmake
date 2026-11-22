@@ -863,7 +863,7 @@ void testRuntimeBuildFingerprint() {
 
 void testNewerSupportIdentityAndMenu() {
     CHECK(spzr::version::Name == "SPZR Newer Support");
-    CHECK(spzr::version::Version == "0.1.9.9-mc26.60+");
+    CHECK(spzr::version::Version == "0.2.0.0-mc26.60+");
     CHECK(spzr::version::TargetMinecraftVersion == "1.26.60+");
 
     spzr::launcher::setRuntimeModId("SPZR Newer Support");

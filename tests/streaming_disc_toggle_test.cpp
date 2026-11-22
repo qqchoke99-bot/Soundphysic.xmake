@@ -610,8 +610,8 @@ void testStreamingDiscMasterEfxAndStrictMenuNoEfx(const FmodFns& fmod) {
 
 int main() {
 #if defined(SPZR_NEWER_SUPPORT)
-    expect(spzr::version::Version == "0.1.9.9-mc26.60+",
-           "Newer Support version string is 0.1.9.9-mc26.60+");
+    expect(spzr::version::Version == "0.2.0.0-mc26.60+",
+           "Newer Support version string is 0.2.0.0-mc26.60+");
     expect(spzr::version::Name == "SPZR Newer Support",
            "Newer Support name is SPZR Newer Support");
 #else
