@@ -36,7 +36,9 @@ public:
     // requested rate of 0 means let the device choose, then query the real rate.
     bool initializePhysical(const char* deviceName = nullptr, int requestedRate = 0) noexcept;
     // Hybrid-only path: use the actual FMOD software rate for loopback rendering.
-    bool initializeLoopback(int negotiatedFmodRate) noexcept;
+    // HRTF may be requested for the per-source renderer; callers must still query
+    // hrtfEnabled() and keep the FMOD dry path intact when the device refuses it.
+    bool initializeLoopback(int negotiatedFmodRate, bool requestHrtf = false) noexcept;
     void shutdown() noexcept;
     float roomDecay() const noexcept { return roomDecay_; }
     float roomDensity() const noexcept { return roomDensity_; }
@@ -44,6 +46,7 @@ public:
     bool isLoopback() const noexcept { return loopback_; }
     int outputRate() const noexcept { return outputRate_; }
     int maxAuxiliarySends() const noexcept { return maxAuxSends_; }
+    bool hrtfEnabled() const noexcept { return hrtfEnabled_; }
 
     // Call from the thread that owns the OpenAL context; restore the returned
     // prior context before leaving the worker if it was not null.
@@ -147,6 +150,7 @@ private:
     int outputRate_ = 0;
     bool loopback_ = false;
     bool loopbackVoiced_ = false;
+    bool hrtfEnabled_ = false;
     std::array<ALuint, kReverbBands> slots_{};
     std::array<ALuint, kReverbBands> reverbs_{};
     ALuint directFilter_ = 0;

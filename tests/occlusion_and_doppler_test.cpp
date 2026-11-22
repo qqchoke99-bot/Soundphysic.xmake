@@ -19,6 +19,7 @@
 
 #include "audio/DopplerMath.hpp"
 #include "audio/FmodSourceOcclusion.hpp"
+#include "audio/HrtfSpatializer.hpp"
 #include "audio/FmodSourceTap.hpp"
 #include "bedrock/FeatureState.hpp"
 #include "spr/AcousticEvaluator.hpp"
@@ -601,14 +602,26 @@ void testVoxelGeometryClickFreeAndBurstAdoption(FakeFmodApi& fmod) {
     expect(std::abs(forwardLength - 1.0f) < 1.0e-6f &&
            std::abs(upLength - 1.0f) < 1.0e-6f && std::abs(basisDot) < 1.0e-6f,
            "FMOD listener forward/up vectors are normalized and orthogonal for HRTF");
+    audio::hrtf::RelativePosition hrtfPosition{};
+    expect(audio::hrtf::toListenerSpace(capturedPose, 1.0f, 2.0f, 13.0f, hrtfPosition) &&
+           std::abs(hrtfPosition.x) < 1.0e-6f && std::abs(hrtfPosition.y) < 1.0e-6f &&
+           std::abs(hrtfPosition.z + 10.0f) < 1.0e-6f,
+           "HRTF coordinates map a source in front to OpenAL negative Z");
+    expect(audio::hrtf::toListenerSpace(capturedPose, 11.0f, 2.0f, 3.0f, hrtfPosition) &&
+           std::abs(hrtfPosition.x - 10.0f) < 1.0e-6f &&
+           std::abs(hrtfPosition.y) < 1.0e-6f && std::abs(hrtfPosition.z) < 1.0e-6f,
+           "HRTF coordinates map world-right to listener-right");
     listenerPose.forwardX = 1.0f;
     listenerPose.forwardZ = 0.0f;
     listenerPose.upX = 2.0f;
     listenerPose.upY = 0.0f;
     listenerPose.upZ = 0.0f; // parallel vectors cannot define a valid head orientation
     audio::FmodSourceTap::recordListenerPoseForTest(listenerPose);
-    expect(!audio::FmodSourceTap::listenerPose().hasOrientation,
+    const auto invalidPose = audio::FmodSourceTap::listenerPose();
+    expect(!invalidPose.hasOrientation,
            "invalid FMOD listener basis is rejected instead of used for HRTF");
+    expect(!audio::hrtf::toListenerSpace(invalidPose, 0.0f, 0.0f, 1.0f, hrtfPosition),
+           "HRTF routing refuses to guess when listener orientation is invalid");
 
     constexpr int kBurst = 24;
     for (int i = 0; i < kBurst; ++i) {

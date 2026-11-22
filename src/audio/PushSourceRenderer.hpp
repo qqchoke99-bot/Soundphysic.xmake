@@ -49,6 +49,10 @@ public:
     // the worker applies to that channel's OpenAL source before its next render.
     static void publishChannelAcoustics(std::uint32_t channelId,
                                         const spr::AcousticResult& acoustics) noexcept;
+    // Game thread. Publishes a listener-relative position for a future HRTF direct path.
+    // Returns false when the source has no renderer slot or the position is invalid.
+    static bool publishChannelHrtfPosition(std::uint32_t channelId, float x, float y,
+                                           float z) noexcept;
 
     // Game thread. Ends tracking for a channel; its source is released on the worker.
     static void retire(std::uint32_t channelId) noexcept;

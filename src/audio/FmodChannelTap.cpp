@@ -59,6 +59,7 @@ struct Tap {
     std::atomic<void*> channel{nullptr};
     void* dsp = nullptr;
     std::atomic<bool> active{false};
+    std::atomic<bool> hrtfRoutable{false};
 };
 
 std::array<Tap, kMaxTaps> g_taps{};
@@ -187,6 +188,7 @@ void retireTapLocked(Tap& tap, bool channelStillValid) noexcept {
     const std::uint32_t retiredId = tap.channelId.load(std::memory_order_relaxed);
     const bool wasActive = tap.active.load(std::memory_order_relaxed);
     if (g_lockDsp != nullptr && g_system != nullptr) g_lockDsp(g_system);
+    tap.hrtfRoutable.store(false, std::memory_order_release);
     tap.active.store(false, std::memory_order_release);
     tap.channelId.store(0, std::memory_order_release);
     if (channelStillValid && ch != nullptr && tap.dsp != nullptr && g_removeDsp != nullptr) {
@@ -272,6 +274,7 @@ std::uint32_t attachTapImpl(void* fmodSystem, void* channel,
     const auto* description = static_cast<const DspDescription*>(FmodChannelTap::description());
     void* dsp = nullptr;
     if (g_lockDsp != nullptr) g_lockDsp(fmodSystem);
+    target->hrtfRoutable.store(false, std::memory_order_relaxed);
     target->active.store(false, std::memory_order_relaxed);
     target->channel.store(channel, std::memory_order_release);
     target->channelId.store(channelId, std::memory_order_release);
@@ -385,6 +388,17 @@ std::uint32_t FmodChannelTap::tapIdForChannel(void* channel) noexcept {
         }
     }
     return 0;
+}
+
+void FmodChannelTap::setHrtfRoutable(void* channel, bool routable) noexcept {
+    if (channel == nullptr) return;
+    for (auto& tap : g_taps) {
+        if (tap.channel.load(std::memory_order_acquire) == channel &&
+            tap.active.load(std::memory_order_acquire)) {
+            tap.hrtfRoutable.store(routable, std::memory_order_release);
+            return;
+        }
+    }
 }
 
 void FmodChannelTap::forEachActiveChannel(

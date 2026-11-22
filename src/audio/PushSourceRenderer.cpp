@@ -95,6 +95,8 @@ struct SourceSlot {
     std::uint64_t lastSeenBlock = 0;
     spr::AcousticResult acoustics{};
     bool hasAcoustics = false;
+    float hrtfX = 0.0f, hrtfY = 0.0f, hrtfZ = 0.0f;
+    bool hasHrtfPosition = false;
     bool retired = false;
 };
 
@@ -425,6 +427,23 @@ void PushSourceRenderer::publishChannelAcoustics(std::uint32_t channelId,
     if (slot == nullptr) return;
     slot->acoustics = acoustics;
     slot->hasAcoustics = true;
+}
+
+bool PushSourceRenderer::publishChannelHrtfPosition(std::uint32_t channelId,
+                                                   float x, float y,
+                                                   float z) noexcept {
+    if (!g_running.load(std::memory_order_acquire) || channelId == 0 ||
+        !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_mapMutex);
+    SourceSlot* slot = claimOrFindLocked(channelId);
+    if (slot == nullptr) return false;
+    slot->hrtfX = std::clamp(x, -1.0e7f, 1.0e7f);
+    slot->hrtfY = std::clamp(y, -1.0e7f, 1.0e7f);
+    slot->hrtfZ = std::clamp(z, -1.0e7f, 1.0e7f);
+    slot->hasHrtfPosition = true;
+    return true;
 }
 
 void PushSourceRenderer::retire(std::uint32_t channelId) noexcept {

@@ -5,6 +5,7 @@
 #include "audio/PushSourceRenderer.hpp"
 #include "audio/FmodLookup.hpp"
 #include "audio/FmodSourceOcclusion.hpp"
+#include "audio/HrtfSpatializer.hpp"
 #include "bedrock/FeatureState.hpp"
 
 #include "bedrock/Arm64Prologue.hpp"
@@ -43,9 +44,20 @@ static spr::AcousticResult g_publishedRoomAcoustics{};
 // result to every live tapped channel's renderer slot.
 void publishRoomToChannel(void* channel) noexcept {
     const std::uint32_t tapId = audio::FmodChannelTap::tapIdForChannel(channel);
-    if (tapId != 0) {
-        audio::PushSourceRenderer::publishChannelAcoustics(tapId, g_publishedRoomAcoustics);
-    }
+    if (tapId == 0) return;
+    audio::PushSourceRenderer::publishChannelAcoustics(tapId, g_publishedRoomAcoustics);
+
+    // Keep the future HRTF route supplied with FMOD's current source position and
+    // listener head orientation. The direct FMOD path is not replaced until the
+    // renderer confirms this per-source pose is usable.
+    audio::FmodChannelKinematics source{};
+    const auto listener = audio::FmodSourceTap::listenerPose();
+    audio::hrtf::RelativePosition relative{};
+    const bool routable = audio::FmodSourceTap::findChannelKinematics(channel, source) &&
+        audio::hrtf::toListenerSpace(listener, source.x, source.y, source.z, relative) &&
+        audio::PushSourceRenderer::publishChannelHrtfPosition(
+            tapId, relative.x, relative.y, relative.z);
+    audio::FmodChannelTap::setHrtfRoutable(channel, routable);
 }
 
 #if defined(SPZR_NEWER_SUPPORT)
