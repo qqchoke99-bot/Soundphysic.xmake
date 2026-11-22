@@ -1,5 +1,7 @@
 #pragma once
 
+#include "spr/RayMasterSettings.hpp"
+
 // Single authoritative room-acoustics controller for SPZR.
 //
 // Additively combines three measurements against any IBlockWorld:
@@ -66,6 +68,9 @@ public:
         config_ = config;
     }
     const SoundPhysicsConfig& config() const noexcept { return config_; }
+
+    void setRayCounts(RayCounts counts) noexcept { rayCounts_ = clampRayCounts(counts); }
+    RayCounts rayCounts() const noexcept { return rayCounts_; }
 
     // RT Audio (Beta): select Sabine decay computed from the measured spans (real V/S)
     // instead of the assumed-cube V/S. Off by default so the shipped mix is unchanged;
@@ -189,26 +194,30 @@ private:
                                            float dt, double movedDistance) noexcept {
         RoomAcousticSnapshot out;
 
-        // 1. Original SPR spherical environment probe (32 Fibonacci rays, 48 m).
+        // 1. Spherical environment probe: 32 normally, 200 with Ray Master.
         RaycastSettings raySettings{};
+        raySettings.rayCount = rayCounts_.basic;
         out.base = measureEnvironment(world, listener, raySettings);
         if (!probeIsSane(out.base.probe)) {
             return withdraw();
         }
 
-        // 2. Additive high-density directional probe (24 horiz + 24 upper + 21 ceil + 21 floor).
-        out.directional = measureDirectionalRoom(world, listener);
+        // 2. Directional probe: 90 normally, 200 with Ray Master.
+        DirectionalRoomSettings directionalSettings{};
+        directionalSettings.rayCount = rayCounts_.directional;
+        out.directional = measureDirectionalRoom(world, listener, directionalSettings);
         if (!out.directional.valid) {
             return withdraw();
         }
         out.base.probe.listenerUnderwater = out.directional.listenerUnderwater;
 
-        // 3. Additive SPP Stage 1 multi-bounce visibility & enhanced Sabine (24 primary rays).
-        out.spp = measureSppRoom(world, listener, out.base, &out.directional);
+        // 3. SPP multi-bounce visibility: 24 normally, 32 with Ray Master.
+        out.spp = measureSppRoom(world, listener, out.base, &out.directional,
+                                 rayCounts_.primary);
 
-        // 4. Original SPR 4-band + echo evaluator (24 primary rays x 2 bounces).
+        // 4. SPR 4-band + echo evaluator: 24 or 32 primary rays x 2 bounces.
         SoundPhysicsConfig evalConfig = config_;
-        evalConfig.environmentEvaluationRayCount = 24;
+        evalConfig.environmentEvaluationRayCount = rayCounts_.primary;
         evalConfig.environmentEvaluationRayBounces = 2;
         evalConfig.evaluateAmbientSounds = true;
         const Vec3 probeSource = listener + out.directional.clearProbeOffset;
@@ -273,8 +282,8 @@ private:
             chordAnchorValid_ = false;
         }
 
-        // Cross-validate irregular underground cave enclosures against the 32-ray 3D
-        // spherical probe and 24-ray SPP visibility. Requires verified structural walls
+        // Cross-validate irregular underground cave enclosures against the spherical 3D
+        // spherical probe and SPP visibility. Requires verified structural walls
         // AND structural upper rims (so forests/foliage stay strictly 0) plus sealed 3D
         // enclosure with confirmed overhead rock (so open-sky canyons are untouched),
         // preventing momentary ceiling-angle dips on jagged cave ledges or stacked caves.
@@ -842,6 +851,7 @@ private:
     }
 
     SoundPhysicsConfig config_{};
+    RayCounts rayCounts_{};
     bool useMeasuredRoomGeometry_ = false;
     // RT Audio (Beta): diffuse chord walk that measures 4V/S, so a small pocket inside a
     // big cave is not read as a small room.

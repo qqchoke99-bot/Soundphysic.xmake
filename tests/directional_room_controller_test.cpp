@@ -156,6 +156,26 @@ int main() {
     // 1. Flat open field (ground at y <= 0, open sky, zero walls).
     SyntheticWorld openField([](BlockPos p) { return p.y <= 0 ? kGrass : 0.0f; });
     const auto field = evalFresh(openField);
+    RoomAcousticController qualityController;
+    const auto standard = qualityController.evaluateNow(openField, {0.5, 2.62, 0.5}, 0.5f);
+    check(standard.base.raysCast == 32 && standard.directional.raysCast >= 90,
+          "Ray Master off uses the original room probe counts");
+    qualityController.setRayCounts({200, 200, 32});
+    qualityController.reset();
+    const auto high = qualityController.evaluateNow(openField, {0.5, 2.62, 0.5}, 0.5f);
+    check(high.base.raysCast == 200 && high.directional.raysCast >= 200,
+          "Ray Master on uses the high quality room probe counts");
+    qualityController.setRayCounts({80, 137, 16});
+    qualityController.reset();
+    const auto custom = qualityController.evaluateNow(openField, {0.5, 2.62, 0.5}, 0.5f);
+    check(custom.base.raysCast == 80 && custom.directional.raysCast >= 137 &&
+              qualityController.rayCounts().primary == 16,
+          "custom ray counts reach the room controller");
+    qualityController.setRayCounts({32, 90, 24});
+    qualityController.reset();
+    const auto restored = qualityController.evaluateNow(openField, {0.5, 2.62, 0.5}, 0.5f);
+    check(restored.base.raysCast == 32 && restored.directional.raysCast == standard.directional.raysCast,
+          "turning Ray Master off restores original probe counts without disabling acoustics");
     check(field.valid && allFinite(field), "open field valid and finite");
     check(field.directional.spaceKind == AcousticSpaceKind::OpenField, "open field classified");
     check(!field.inputAuthorized && !field.reverbAuthorized && !field.echoAuthorized,
@@ -164,9 +184,9 @@ int main() {
               field.acoustics.echoSendGain == 0.0f && field.decaySeconds == 0.0f,
           "open field zeroes wet, all 4 reverb bands, echo send, and decay");
     check(field.directional.wallHits == 0 &&
-              field.directional.wallUnresolved == DirectionalRoomAnalysis::kHorizontalRays &&
+              field.directional.wallUnresolved == 24 &&
               field.directional.ceilingHits == 0 &&
-              field.directional.ceilingUnresolved == DirectionalRoomAnalysis::kCeilingRays &&
+              field.directional.ceilingUnresolved == 21 &&
               field.directional.nadirHit && field.directional.floorDistance > 1.5f &&
               field.directional.floorDistance < 1.8f,
           "open field tracks explicit unresolved wall/ceiling counts and exact floor distance");
@@ -420,7 +440,7 @@ int main() {
     });
     const auto ultraSnap = evalFresh(netherUltraHigh);
     check(ultraSnap.directional.ceilingHits == 0 &&
-              ultraSnap.directional.ceilingUnresolved == DirectionalRoomAnalysis::kCeilingRays &&
+              ultraSnap.directional.ceilingUnresolved == 21 &&
               ultraSnap.directional.wallCoverage == 1.0f &&
               ultraSnap.inputAuthorized && ultraSnap.echoAuthorized &&
               ultraSnap.decaySeconds < netherCave.decaySeconds,
@@ -680,6 +700,9 @@ int main() {
         check(caveSteps >= 25 && caveDropouts == 0 && maxStepDelta <= 0.14f,
               "stacked jagged cave with thin bridge & pillars has zero dropouts or abrupt dips");
     }
+
+    static_assert(DirectionalRoomAnalysis::kTotalRays == 200,
+                  "directional analysis must use 200 rays");
 
     // 15. Game-thread ray count, voxel query count, and execution time budget.
     struct BenchCase { const char* name; const SyntheticWorld* world; };

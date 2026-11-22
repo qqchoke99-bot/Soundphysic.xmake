@@ -2,6 +2,7 @@
 #pragma once
 
 #include "spr/AcousticEvaluator.hpp"
+#include "spr/RayMasterSettings.hpp"
 #include "spr/SoundPhysicsConfig.hpp"
 
 #include <atomic>
@@ -21,6 +22,9 @@ struct FeatureSnapshot {
     // as it does today until the user asks for it.
     bool rtAudio = false;
     bool hrtf = false;
+    spr::RayPreset rayPreset = spr::RayPreset::Default;
+    spr::RayCounts customRayCounts{};
+    spr::RayCounts effectiveRayCounts() const noexcept { return spr::rayCountsForPreset(rayPreset, customRayCounts); }
 
     constexpr spr::OcclusionModeFlags occlusionModes() const noexcept {
         return {occlusion, soundOcclusion, occlusionLowpass, occlusionVolume};
@@ -43,6 +47,8 @@ public:
     void setOcclusionLowpass(bool value) noexcept;
     void setRtAudio(bool value) noexcept;
     void setHrtf(bool value) noexcept;
+    void setRayPreset(spr::RayPreset preset) noexcept;
+    void setCustomRayCounts(spr::RayCounts counts) noexcept;
 
 private:
     std::atomic<bool> reverb_{true};
@@ -54,6 +60,11 @@ private:
     std::atomic<bool> occlusionLowpass_{true};
     std::atomic<bool> rtAudio_{false};
     std::atomic<bool> hrtf_{false};
+    std::atomic<unsigned> rayPreset_{0};
+    std::atomic<unsigned> basicRays_{32};
+    std::atomic<unsigned> directionalRays_{90};
+    std::atomic<unsigned> primaryRays_{24};
+    std::atomic<unsigned> occlusionRays_{20};
 };
 
 bool registerFeatureModules() noexcept;

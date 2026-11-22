@@ -7,6 +7,7 @@
 #include <time.h>
 
 #include <cstdint>
+#include <charconv>
 
 #include <array>
 #include <cstring>
@@ -24,12 +25,15 @@ namespace {
 
 using RegisterFn = bool (*)(const abi::ModuleInfo&);
 using UnregisterFn = void (*)(std::string_view);
+using SetSchemaFn = bool (*)(std::string_view, std::string_view);
 
 // The launcher exports these from the preloader it loads into the process. They
 // are resolved at run time instead of being left as undefined symbols so the mod
 // still loads (and still logs) on a launcher build that predates the mod menu.
 RegisterFn g_register = nullptr;
 UnregisterFn g_unregister = nullptr;
+SetSchemaFn g_setSchema = nullptr;
+bool g_raySchemaActive = false;
 bool g_resolved = false;
 bool g_resolvedOk = false;
 std::uint64_t g_nextRetryNs = 0;
@@ -89,6 +93,11 @@ void resolveSymbols() noexcept {
 
     g_register = nullptr;
     g_unregister = nullptr;
+    // V2 is optional; older preloaders continue to receive legacy ConfigEntry sliders.
+    g_setSchema = reinterpret_cast<SetSchemaFn>(dlsym(handle,
+        "_ZN2pl7modmenu19setConfigSchemaJsonENSt6__ndk117basic_string_viewIcNS1_11char_traitsIcEEEES5_"));
+    if (!g_setSchema) g_setSchema = reinterpret_cast<SetSchemaFn>(dlsym(handle,
+        "_ZN2pl7modmenu19setConfigSchemaJsonESt17basic_string_viewIcSt11char_traitsIcEES4_"));
     for (const char* candidate : kRegisterAlternatives) {
         g_register = reinterpret_cast<RegisterFn>(dlsym(handle, candidate));
         if (g_register != nullptr) break;
@@ -176,6 +185,7 @@ constexpr const char* kOcclusionVolumeId = "spzr_ns.occlusion_volume";
 constexpr const char* kDopplerId = "spzr_ns.doppler";
 constexpr const char* kRtAudioId = "spzr_ns.rt_audio";
 constexpr const char* kHrtfId = "spzr_ns.hrtf";
+constexpr const char* kRayMasterId = "spzr_ns.ray_master";
 #else
 constexpr const char* kReverbId = "spzr.reverb";
 constexpr const char* kEchoId = "spzr.echo";
@@ -184,6 +194,7 @@ constexpr const char* kOcclusionVolumeId = "spzr.occlusion_volume";
 constexpr const char* kDopplerId = "spzr.doppler";
 constexpr const char* kRtAudioId = "spzr.rt_audio";
 constexpr const char* kHrtfId = "spzr.hrtf";
+constexpr const char* kRayMasterId = "spzr.ray_master";
 #endif
 
 void applyReverb(bool on) {
@@ -210,6 +221,78 @@ void applyRtAudio(bool on) {
     sprbedrock::bedrock::FeatureState::instance().setRtAudio(on);
     SPZR_LOGI("feature toggle: {} = {}", kRtAudioId, on);
 }
+// The launcher consumes JSON synchronously. Values are bounded unsigned integers;
+// all strings and labels are fixed, so no untrusted input is interpolated into JSON.
+std::string rayMasterSchema() {
+    const auto snapshot = sprbedrock::bedrock::FeatureState::instance().get();
+    const auto& counts = snapshot.customRayCounts;
+    const unsigned preset = static_cast<unsigned>(snapshot.rayPreset);
+    std::string result = R"json({"version":2,"default_category":"quality","categories":[{"id":"quality","title":"Preset"},{"id":"room","title":"Reverb & Echo"},{"id":"occlusion","title":"Occlusion"}],"nodes":[{"id":"preset","key":"preset","title":"Ray Master preset","description":"Default: 32 basic, 90 directional, 24 primary, 20 occlusion. High: 200 basic, 200 directional, 32 primary, 32 occlusion. Custom uses your values.","category":"quality","type":"choice","style":"dropdown","default_value":"0","current_value":")json";
+    result += std::to_string(preset);
+    result += R"json(","options":[{"value":"0","label":"Default"},{"value":"1","label":"Custom"},{"value":"2","label":"High"}]})json";
+    if (snapshot.rayPreset == sprbedrock::spr::RayPreset::Custom) {
+        const auto slider = [&](const char* key, const char* title, const char* category,
+                                unsigned value, unsigned def, unsigned min, unsigned max) {
+            result += R"json(,{"id":")json"; result += key;
+            result += R"json(","key":")json"; result += key;
+            result += R"json(","title":")json"; result += title;
+            result += R"json(","description":"Only used by the Custom preset.","category":")json";
+            result += category;
+            result += R"json(","type":"slider_int","default_value":")json";
+            result += std::to_string(def);
+            result += R"json(","current_value":")json"; result += std::to_string(value);
+            result += R"json(","min_value":")json"; result += std::to_string(min);
+            result += R"json(","max_value":")json"; result += std::to_string(max);
+            result += R"json(","step":"1"})json";
+        };
+        slider("basic", "Basic environment rays", "room", counts.basic, 32, 8, 200);
+        slider("directional", "Directional rays", "room", counts.directional, 90, 90, 200);
+        slider("primary", "Primary rays per stage", "room", counts.primary, 24, 8, 32);
+        slider("occlusion", "Occlusion ray limit", "occlusion", counts.occlusion, 20, 1, 32);
+    }
+    result += "]}";
+    return result;
+}
+
+void refreshRayMasterSchema() noexcept {
+    if (!g_setSchema) return;
+    // Avoid re-entrant schema updates if the launcher reports a value during refresh.
+    static thread_local bool refreshing = false;
+    if (refreshing) return;
+    refreshing = true;
+    try {
+        const auto schema = rayMasterSchema();
+        g_raySchemaActive = g_setSchema(kRayMasterId, schema);
+    } catch (...) {
+        g_raySchemaActive = false;
+    }
+    refreshing = false;
+}
+
+void applyRayMaster(bool on) {
+    // Disabling the card safely restores Default; it never disables reverb.
+    if (!on) sprbedrock::bedrock::FeatureState::instance().setRayPreset(
+        sprbedrock::spr::RayPreset::Default);
+    if (g_raySchemaActive) refreshRayMasterSchema();
+}
+
+void applyRayMasterConfig(std::string_view key, std::string_view text) {
+    unsigned value = 0;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) return;
+    auto& state = sprbedrock::bedrock::FeatureState::instance();
+    if (key == "preset") {
+        if (value <= 2) state.setRayPreset(static_cast<sprbedrock::spr::RayPreset>(value));
+        return;
+    }
+    auto counts = state.get().customRayCounts;
+    if (key == "basic") counts.basic = value;
+    else if (key == "directional") counts.directional = value;
+    else if (key == "primary") counts.primary = value;
+    else if (key == "occlusion") counts.occlusion = value;
+    else return;
+    state.setCustomRayCounts(counts);
+}
 void applyHrtf(bool on) {
     sprbedrock::bedrock::FeatureState::instance().setHrtf(on);
     SPZR_LOGI("feature toggle: {} = {}", kHrtfId, on);
@@ -226,7 +309,7 @@ void applyOcclusionConfig(std::string_view key, bool on) {
     }
 }
 
-constexpr std::array<CardSpec, 7> kCards{{
+constexpr std::array<CardSpec, 8> kCards{{
     {kReverbId, "Reverb", "SPR room reverb feature toggle.", true, false,
      &applyReverb, nullptr},
     {kEchoId, "Echo", "SPR reflected-echo feature toggle.", true, false,
@@ -242,6 +325,10 @@ constexpr std::array<CardSpec, 7> kCards{{
     {kDopplerId, "Doppler Effect",
      "Physical 3D Doppler pitch shift for moving sounds and player movement.", true,
      false, &applyDoppler, nullptr},
+    {kRayMasterId, "Ray Master",
+     "Preset: 0 Default, 1 Custom, 2 High. Occlusion limit: 20 Default, 32 High. "
+     "Custom sliders only affect Custom. High may reduce performance.",
+     true, false, &applyRayMaster, nullptr},
     {kRtAudioId, "RT Audio (Beta)",
      "Beta: traces reflections from each sound source and plays them as discrete "
      "early reflections, so reverb starts when the first reflection arrives instead "
@@ -279,6 +366,29 @@ abi::ModuleInfo buildCard(const CardSpec& spec) {
     if (spec.hasLowpassToggle) {
         info.configs.push_back(toggleEntry("soundOcclusion", "Sound Occlusion"));
         info.configs.push_back(toggleEntry("occlusionLowpass", "Occlusion Lowpass"));
+    }
+
+    if (std::string_view(spec.id) == kRayMasterId) {
+        const auto addSlider = [&](const char* key, const char* title, const char* value,
+                                   const char* min, const char* max) {
+            abi::ConfigEntry e;
+            e.key = key;
+            e.displayName = title;
+            e.type = abi::ConfigType::SliderInt;
+            e.defaultValue = value;
+            e.minValue = min;
+            e.maxValue = max;
+            info.configs.push_back(std::move(e));
+        };
+        addSlider("preset", "Preset: 0 Default / 1 Custom / 2 High", "0", "0", "2");
+        addSlider("basic", "Custom: Basic rays", "32", "8", "200");
+        addSlider("directional", "Custom: Directional rays", "90", "90", "200");
+        addSlider("primary", "Custom: Primary rays per stage", "24", "8", "32");
+        addSlider("occlusion", "Custom: Occlusion ray limit", "20", "1", "32");
+        info.onConfigChanged = [](std::string_view, std::string_view key, std::string_view value) {
+            applyRayMasterConfig(key, value);
+            if (g_raySchemaActive) refreshRayMasterSchema();
+        };
     }
 
     info.onToggle = [apply = spec.apply](std::string_view, bool on) {
@@ -329,6 +439,11 @@ bool registerLauncherMenu() noexcept {
                 all = false;
             } else {
                 g_registeredIds.insert(spec.id);
+                if (std::string_view(spec.id) == kRayMasterId && g_setSchema) {
+                    refreshRayMasterSchema();
+                    if (!g_raySchemaActive)
+                        SPZR_LOGW("Ray Master V2 schema unavailable; using legacy controls");
+                }
                 ++succeeded;
             }
         }
@@ -350,6 +465,7 @@ void unregisterLauncherMenu() noexcept {
     if (!g_resolvedOk || g_unregister == nullptr) return;
     for (const CardSpec& spec : kCards) g_unregister(std::string_view(spec.id));
     g_registeredIds.clear();
+    g_raySchemaActive = false;
     g_cardsDone = false;
 }
 

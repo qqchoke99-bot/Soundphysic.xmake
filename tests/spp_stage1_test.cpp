@@ -39,7 +39,7 @@ int main() {
     dir=spr::measureDirectionalRoom(world,listener);
     result=spr::measureSppRoom(world,listener,base,&dir);
     assert(!result.valid && !result.roofDetected && result.visibleReturns == 0);
-    assert(dir.ceilingHits == 0 && dir.ceilingUnresolved == spr::DirectionalRoomAnalysis::kCeilingRays);
+    assert(dir.ceilingHits == 0 && dir.ceilingUnresolved == 21);
     assert(spr::isOpenTerrain(base.probe));
     world.clear();
     assert(!world.available());

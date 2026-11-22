@@ -16,8 +16,22 @@ int main() {
           "all five EFX modules match the UI defaults");
     check(!value.rtAudio, "RT Audio (Beta) defaults to off");
     check(!value.hrtf, "HRTF (Beta) defaults to off");
+    check(value.rayPreset == sprbedrock::spr::RayPreset::Default, "Ray Master defaults to Default");
+    state.setCustomRayCounts({80, 120, 16, 11});
+    state.setRayPreset(sprbedrock::spr::RayPreset::Custom);
+    check(state.get().effectiveRayCounts().basic == 80 && state.get().effectiveRayCounts().directional == 120 && state.get().effectiveRayCounts().primary == 16 && state.applyTo({}).maxOcclusionRays == 11, "Custom uses the chosen counts");
+    state.setRayPreset(sprbedrock::spr::RayPreset::High);
+    check(state.get().effectiveRayCounts().basic == 200 && state.get().effectiveRayCounts().directional == 200 && state.get().effectiveRayCounts().primary == 32 && state.applyTo({}).maxOcclusionRays == 32 && state.get().reverb, "High uses fixed maximum counts");
+    state.setRayPreset(sprbedrock::spr::RayPreset::Default);
+    check(state.get().effectiveRayCounts().basic == 32 && state.get().effectiveRayCounts().directional == 90 && state.get().effectiveRayCounts().primary == 24 && state.applyTo({}).maxOcclusionRays == 20 && state.get().reverb, "Default restores the original counts");
     check(value.soundOcclusion && value.occlusionLowpass && value.occlusionVolume,
           "occlusion sub-controls and occlusion volume start enabled");
+    state.setRayPreset(sprbedrock::spr::RayPreset::Custom);
+    state.setCustomRayCounts({80, 120, 16, 0});
+    check(state.applyTo({}).maxOcclusionRays == 1, "custom occlusion clamps to minimum");
+    state.setCustomRayCounts({80, 120, 16, 99});
+    check(state.applyTo({}).maxOcclusionRays == 32, "custom occlusion clamps to maximum");
+    state.setRayPreset(sprbedrock::spr::RayPreset::Default);
     auto modes = value.occlusionModes();
     check(modes.soundOcclusionEnabled() && modes.lowpassEnabled() &&
           modes.volumeEnabled() && modes.anyEnabled(),
