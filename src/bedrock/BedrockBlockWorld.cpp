@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -170,18 +171,42 @@ spr::MaterialAcoustics BedrockBlockWorld::acousticsAtImpl(
     const auto logRay = [&](const char* result, std::string_view id,
                             const spr::MaterialAcoustics& profile) noexcept {
         if (!rayHit) return;
-        SPZR_LOGI("BAR ray-hit lookup: result={} block={} pos=({},{},{}) "
+        static std::atomic<std::uint64_t> matchedCount{0};
+        static std::atomic<std::uint64_t> unmappedCount{0};
+        static std::atomic<std::uint64_t> unknownCount{0};
+        static std::atomic<std::int64_t> nextReportMs{0};
+        if (std::strcmp(result, "matched") == 0) {
+            matchedCount.fetch_add(1, std::memory_order_relaxed);
+        } else if (std::strcmp(result, "unmapped-fallback") == 0) {
+            unmappedCount.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            unknownCount.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        auto nextMs = nextReportMs.load(std::memory_order_relaxed);
+        if (nowMs < nextMs || !nextReportMs.compare_exchange_strong(
+                nextMs, nowMs + 5000, std::memory_order_relaxed)) {
+            return;
+        }
+        const auto matched = matchedCount.exchange(0, std::memory_order_relaxed);
+        const auto unmapped = unmappedCount.exchange(0, std::memory_order_relaxed);
+        const auto unknown = unknownCount.exchange(0, std::memory_order_relaxed);
+        SPZR_LOGI("BAR ray-hit summary (5s): matched={} unmapped={} unknown={}; "
+                  "last={} block={} pos=({},{},{}) "
                   "ray=({:.1f},{:.1f},{:.1f})->({:.1f},{:.1f},{:.1f}) "
                   "reflectivity={:.2f} absorption={:.2f} diffuse={} fluid={}",
-                  result, id.empty() ? "unknown" : id,
+                  matched, unmapped, unknown, result, id.empty() ? "unknown" : id,
                   block.x, block.y, block.z, rayFrom.x, rayFrom.y, rayFrom.z,
                   rayTo.x, rayTo.y, rayTo.z, profile.reflectivity,
                   profile.absorption, profile.diffuse, profile.fluid);
     };
 
-    // Resolve a BAR profile for each ray collision. This is deliberately logged per
-    // collision (not once per process) so the device trace reveals every ray-hit lookup.
-    // General source/listener block queries use acousticsAt() and remain quiet.
+    // Resolve BAR per ray collision, but summarize diagnostics at most once every five
+    // seconds. Per-hit logcat output overwhelmed the launcher overlay's bounded Java
+    // heap; profile resolution and application remain per hit. General block queries
+    // use acousticsAt() and remain quiet.
     std::array<char, 128> identifier{};
     std::string_view resolvedId{};
     const auto identityFn = identityFunction_.load(std::memory_order_acquire);
