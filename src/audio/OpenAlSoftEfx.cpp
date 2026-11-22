@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only AND MIT
 #include "OpenAlSoftEfx.hpp"
 #include "spr/EnvironmentProbe.hpp"
 

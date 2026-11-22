@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only AND MIT
 #include "audio/FmodSourceTap.hpp"
 #include "audio/FmodChannelTap.hpp"
 #include "audio/FmodLookup.hpp"

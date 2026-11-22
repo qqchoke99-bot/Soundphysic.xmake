@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only AND MIT
 #include "bedrock/SignatureResolver.hpp"
 
 #include <link.h>

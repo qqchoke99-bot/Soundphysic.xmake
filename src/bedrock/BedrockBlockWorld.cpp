@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only AND MIT
 #include "bedrock/BedrockBlockWorld.hpp"
 
 #include "spr/BlockMaterials.hpp"

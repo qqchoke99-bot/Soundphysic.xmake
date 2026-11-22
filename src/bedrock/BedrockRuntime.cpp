@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only AND MIT
 #include "bedrock/BedrockRuntime.hpp"
 #include "audio/FmodSourceTap.hpp"
 #include "audio/FmodMasterEfxBridge.hpp"
