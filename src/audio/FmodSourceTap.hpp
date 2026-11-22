@@ -12,6 +12,17 @@ struct FmodChannelKinematics {
     double timeSeconds = 0.0;
 };
 
+// Raw FMOD listener pose needed to transform world-space source positions into the
+// listener's head-relative frame for the OpenAL Soft HRTF renderer. forward/up are normalized
+// and orthogonalized by FmodSourceTap before publication.
+struct FmodListenerPose {
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    float vx = 0.0f, vy = 0.0f, vz = 0.0f;
+    float forwardX = 0.0f, forwardY = 0.0f, forwardZ = 1.0f;
+    float upX = 0.0f, upY = 1.0f, upZ = 0.0f;
+    bool hasOrientation = false;
+};
+
 struct FmodSourceTapSnapshot {
     std::uint64_t playSoundCalls = 0;
     std::uint64_t positionedSources = 0;
@@ -20,6 +31,7 @@ struct FmodSourceTapSnapshot {
     float sourceX = 0.0f, sourceY = 0.0f, sourceZ = 0.0f;
     float listenerX = 0.0f, listenerY = 0.0f, listenerZ = 0.0f;
     float listenerVx = 0.0f, listenerVy = 0.0f, listenerVz = 0.0f;
+    FmodListenerPose listenerPose{};
     std::uint64_t uiSoundCalls = 0;
     std::uint64_t explicit3DWorldCandidates = 0;
     std::uint64_t unknownModeCalls = 0;
@@ -63,6 +75,9 @@ public:
     // Same monotonic clock the UI timestamp is taken from, so a delta between the two
     // is meaningful. Exposed rather than duplicated to keep one clock authority.
     static std::uint64_t nowMonotonicNs() noexcept;
+    // Latest listener pose captured by set3DListenerAttributes. `hasOrientation` is
+    // false until valid forward/up vectors have been observed for listener zero.
+    static FmodListenerPose listenerPose() noexcept;
 #if defined(SPZR_HOST_TEST)
     // Test seam: records a UI or 3D world sound without needing a live FMOD playSound.
     static void noteUiSoundForTest() noexcept;
@@ -85,6 +100,13 @@ public:
     // captured in ChannelControl::set3DAttributes for occlusion and Doppler tracking.
     static bool findChannelPosition(void* channel, float& x, float& y, float& z) noexcept;
     static bool findChannelKinematics(void* channel, FmodChannelKinematics& out) noexcept;
+    // Read the FMOD source's distance attenuation bounds so the replacement HRTF
+    // renderer can preserve that source's near/far falloff instead of assuming 1 unit.
+    static bool channel3DMinMaxDistance(void* channel, float& minDistance,
+                                        float& maxDistance) noexcept;
+    // Applies an RT Audio reflected position through FMOD's original wrapper, bypassing
+    // the set3DAttributes detour so the game's unreflected source pose remains cached.
+    static bool applyRtAudioPosition(void* channel, float x, float y, float z) noexcept;
     static void drainChannelPositions(
         void (*visitor)(void* channel, float x, float y, float z) noexcept) noexcept;
     static void drainChannelKinematics(
@@ -95,6 +117,7 @@ public:
     static void recordChannel3DForTest(void* channel, float x, float y, float z,
                                        float vx, float vy, float vz, bool hasVel,
                                        double timeSec) noexcept;
+    static void recordListenerPoseForTest(const FmodListenerPose& pose) noexcept;
     static void resetChannelRingsForTest() noexcept;
 #endif
     static FmodSourceTapSnapshot snapshot() noexcept;

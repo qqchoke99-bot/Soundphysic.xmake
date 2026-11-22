@@ -1,11 +1,16 @@
 #include "bedrock/BedrockBlockWorld.hpp"
 
 #include "spr/BlockMaterials.hpp"
+#include "spzr/Log.hpp"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <string_view>
 
 namespace sprbedrock::bedrock {
 namespace {
@@ -24,29 +29,42 @@ bool same(spr::BlockPos a, spr::BlockPos b) noexcept {
     return a.x == b.x && a.y == b.y && a.z == b.z;
 }
 
+bool validBlockPosition(spr::BlockPos block) noexcept {
+    return block.y >= kMinBuildY && block.y < kMaxBuildYExclusive &&
+           std::abs(static_cast<long long>(block.x)) <= 30'000'000LL &&
+           std::abs(static_cast<long long>(block.z)) <= 30'000'000LL;
+}
+
 } // namespace
 
 void BedrockBlockWorld::bind(void* region, SolidFn solidFunction,
                              std::thread::id gameThread,
-                             float defaultReflectivity) noexcept {
+                             float defaultReflectivity,
+                             BlockIdentityFn identityFunction) noexcept {
     const float safeRefl = std::isfinite(defaultReflectivity)
         ? std::clamp(defaultReflectivity, 0.1f, 4.0f)
         : 0.75f;
     defaultReflectivity_.store(safeRefl, std::memory_order_relaxed);
     gameThread_.store(gameThread, std::memory_order_release);
     solidFunction_.store(solidFunction, std::memory_order_release);
+    identityFunction_.store(identityFunction, std::memory_order_release);
     region_.store(region, std::memory_order_release);
 }
 
 void BedrockBlockWorld::clear() noexcept {
     region_.store(nullptr, std::memory_order_release);
     solidFunction_.store(nullptr, std::memory_order_release);
+    identityFunction_.store(nullptr, std::memory_order_release);
     gameThread_.store(std::thread::id{}, std::memory_order_release);
 }
 
 bool BedrockBlockWorld::available() const noexcept {
     return region_.load(std::memory_order_acquire) != nullptr &&
            solidFunction_.load(std::memory_order_acquire) != nullptr;
+}
+
+bool BedrockBlockWorld::queriesAvailable() const noexcept {
+    return available() && onGameThread();
 }
 
 bool BedrockBlockWorld::onGameThread() const noexcept {
@@ -58,11 +76,7 @@ bool BedrockBlockWorld::solidAt(spr::BlockPos block) const noexcept {
     const auto fn = solidFunction_.load(std::memory_order_acquire);
     void* region = region_.load(std::memory_order_acquire);
     if (!fn || !region || !onGameThread()) return false;
-    if (block.y < kMinBuildY || block.y >= kMaxBuildYExclusive ||
-        std::abs(static_cast<long long>(block.x)) > 30'000'000LL ||
-        std::abs(static_cast<long long>(block.z)) > 30'000'000LL) {
-        return false;
-    }
+    if (!validBlockPosition(block)) return false;
     alignas(4) const std::int32_t position[3] = {block.x, block.y, block.z};
     return fn(region, position);
 }
@@ -133,21 +147,108 @@ spr::RayHit BedrockBlockWorld::raycast(spr::Vec3 from, spr::Vec3 to,
     return miss;
 }
 
+spr::MaterialAcoustics BedrockBlockWorld::acousticsAt(spr::BlockPos block) const noexcept {
+    return acousticsAtImpl(block, false, {}, {});
+}
+
+spr::MaterialAcoustics BedrockBlockWorld::acousticsAtRayHit(
+    spr::BlockPos block, spr::Vec3 rayFrom, spr::Vec3 rayTo) const noexcept {
+    return acousticsAtImpl(block, true, rayFrom, rayTo);
+}
+
+spr::MaterialAcoustics BedrockBlockWorld::acousticsAtImpl(
+    spr::BlockPos block, bool rayHit, spr::Vec3 rayFrom, spr::Vec3 rayTo) const noexcept {
+    const auto fallback = [this]() noexcept {
+        return spr::MaterialAcoustics{
+            defaultReflectivity_.load(std::memory_order_relaxed),
+            spr::kDefaultAbsorption,
+            false,
+            false};
+    };
+    const auto empty = []() noexcept {
+        return spr::MaterialAcoustics{0.0f, 0.0f, false, false};
+    };
+    const auto logRay = [&](const char* result, std::string_view id,
+                            const spr::MaterialAcoustics& profile) noexcept {
+        if (!rayHit) return;
+        static std::atomic<std::uint64_t> matchedCount{0};
+        static std::atomic<std::uint64_t> unmappedCount{0};
+        static std::atomic<std::uint64_t> unknownCount{0};
+        static std::atomic<std::int64_t> nextReportMs{0};
+        if (std::strcmp(result, "matched") == 0) {
+            matchedCount.fetch_add(1, std::memory_order_relaxed);
+        } else if (std::strcmp(result, "unmapped-fallback") == 0) {
+            unmappedCount.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            unknownCount.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        auto nextMs = nextReportMs.load(std::memory_order_relaxed);
+        if (nowMs < nextMs || !nextReportMs.compare_exchange_strong(
+                nextMs, nowMs + 5000, std::memory_order_relaxed)) {
+            return;
+        }
+        const auto matched = matchedCount.exchange(0, std::memory_order_relaxed);
+        const auto unmapped = unmappedCount.exchange(0, std::memory_order_relaxed);
+        const auto unknown = unknownCount.exchange(0, std::memory_order_relaxed);
+        SPZR_LOGI("BAR ray-hit summary (5s): matched={} unmapped={} unknown={}; "
+                  "last={} block={} pos=({},{},{}) "
+                  "ray=({:.1f},{:.1f},{:.1f})->({:.1f},{:.1f},{:.1f}) "
+                  "reflectivity={:.2f} absorption={:.2f} diffuse={} fluid={}",
+                  matched, unmapped, unknown, result, id.empty() ? "unknown" : id,
+                  block.x, block.y, block.z, rayFrom.x, rayFrom.y, rayFrom.z,
+                  rayTo.x, rayTo.y, rayTo.z, profile.reflectivity,
+                  profile.absorption, profile.diffuse, profile.fluid);
+    };
+
+    // Resolve BAR per ray collision, but summarize diagnostics at most once every five
+    // seconds. Per-hit logcat output overwhelmed the launcher overlay's bounded Java
+    // heap; profile resolution and application remain per hit. General block queries
+    // use acousticsAt() and remain quiet.
+    std::array<char, 128> identifier{};
+    std::string_view resolvedId{};
+    const auto identityFn = identityFunction_.load(std::memory_order_acquire);
+    void* region = region_.load(std::memory_order_acquire);
+    if (identityFn && region && onGameThread() && validBlockPosition(block)) {
+        alignas(4) const std::int32_t position[3] = {block.x, block.y, block.z};
+        if (identityFn(region, position, identifier.data(), identifier.size())) {
+            const auto* terminator = static_cast<const char*>(
+                std::memchr(identifier.data(), '\0', identifier.size()));
+            if (terminator && terminator != identifier.data()) {
+                resolvedId = std::string_view(
+                    identifier.data(), static_cast<std::size_t>(terminator - identifier.data()));
+                spr::MaterialAcoustics profile{};
+                if (spr::blockAcoustics(resolvedId, &profile)) {
+                    logRay("matched", resolvedId, profile);
+                    return profile;
+                }
+            }
+        }
+    }
+
+    // Unknown IDs use the runtime-configured conservative fallback for solid voxels,
+    // while unknown non-solids (air/unmapped fluids) contribute no false wall profile.
+    if (!solidAt(block)) {
+        const auto profile = empty();
+        logRay("unknown-nonsolid", resolvedId, profile);
+        return profile;
+    }
+    const auto profile = fallback();
+    logRay(resolvedId.empty() ? "unknown-fallback" : "unmapped-fallback",
+           resolvedId, profile);
+    return profile;
+}
+
 float BedrockBlockWorld::reflectivity(spr::BlockPos block) const noexcept {
-    if (!solidAt(block)) return 0.0f;
-    // Material identity is not resolvable yet - that is the same world-query work as
-    // occlusion - so this falls back to the configured default rather than pretending
-    // to know. The material tables (spr/BlockMaterials.hpp) are in place and land here
-    // the moment a material id is available, with no change to this function's shape.
-    return defaultReflectivity_.load(std::memory_order_relaxed);
+    return acousticsAt(block).reflectivity;
 }
 
 bool BedrockBlockWorld::water(spr::BlockPos block) const noexcept {
-    // Same honest limitation: without a material id we cannot tell water from stone,
-    // so report dry. Reporting "wet" speculatively would apply an underwater filter to
-    // every source in the world, which is far worse than reporting dry.
-    (void)block;
-    return false;
+    // Only report wet when the verified identity lookup maps the voxel to a fluid profile.
+    // acousticsAt() returns a dry zero profile for air and unknown non-solid voxels.
+    return acousticsAt(block).fluid;
 }
 
 float BedrockBlockWorld::occlusion(spr::BlockPos block) const noexcept {
@@ -158,8 +259,7 @@ float BedrockBlockWorld::occlusion(spr::BlockPos block) const noexcept {
 }
 
 float BedrockBlockWorld::materialOcclusion(spr::BlockPos block) const noexcept {
-    if (!solidAt(block)) return 0.0f;
-    return spr::kDefaultAbsorption;
+    return acousticsAt(block).absorption;
 }
 
 bool BedrockBlockWorld::sturdyFace(spr::BlockPos block, spr::Vec3) const noexcept {

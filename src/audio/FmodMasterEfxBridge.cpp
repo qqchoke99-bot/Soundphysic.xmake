@@ -55,6 +55,7 @@ inline float softLimit(float x, float knee, float ceiling) noexcept {
 
 struct Block {
     std::array<float, kMaxBlockFrames * kChannels> samples{};
+    std::array<float, kMaxBlockFrames * kChannels> hrtfSamples{};
     int frames{0};
     std::uint64_t sequence{0};
     bool uiSilentInput{false};
@@ -364,6 +365,7 @@ void workerLoop() noexcept {
     freeBuffers.reserve(kMaxLoopbackQueuedBuffers);
     std::size_t liveQueued = 0;
     std::vector<float> rendered(static_cast<std::size_t>(kMaxBlockFrames) * kChannels, 0.0f);
+    std::vector<float> hrtfRendered(static_cast<std::size_t>(kMaxBlockFrames) * kChannels, 0.0f);
     std::vector<float> floatInput(static_cast<std::size_t>(kMaxBlockFrames) * kChannels, 0.0f);
     std::vector<short> pcm(static_cast<std::size_t>(kMaxBlockFrames) * kChannels, 0);
     std::array<float, 4> smoothedReverbSend{};
@@ -628,11 +630,15 @@ void workerLoop() noexcept {
         }
 
         // Pump per-source channels BEFORE rendering so permitted channel sends feed
-        // this block's EFX render and gated channels are drained silently.
+        // this block's EFX render and gated channels are drained silently. The HRTF
+        // direct return is kept separate from permission-shaped wet output.
+        std::fill_n(hrtfRendered.begin(), static_cast<std::size_t>(frames) * kChannels,
+                    0.0f);
         if (PushSourceRenderer::running()) {
             PushSourceRenderer::pumpGated(rendered.data(), frames, allowed,
                                           reverbAllowed, echoAllowed,
-                                          reverbAllowed ? baseWet : 0.0f);
+                                          reverbAllowed ? baseWet : 0.0f,
+                                          hrtfRendered.data());
         }
 
         // Advance the loopback mixer every block so accumulated tails drain cleanly,
@@ -719,6 +725,7 @@ void workerLoop() noexcept {
             out->frames = frames;
             out->sequence = in->sequence;
             out->uiSilentInput = false;
+            std::copy_n(hrtfRendered.begin(), count, out->hrtfSamples.begin());
             if (curMixGain <= 0.0f && prevMixGain <= 0.0f) {
                 std::fill_n(out->samples.begin(), count, 0.0f);
             } else {
@@ -843,8 +850,11 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
         for (std::size_t i = 0; i < sampleCount; ++i) {
             const float drySample = std::isfinite(out[i]) ? out[i] : 0.0f;
             const float wetSample = selected.samples[i];
-            if (wetSample != 0.0f && std::isfinite(wetSample)) {
-                out[i] = softLimit(drySample + wetSample, 0.88f, 0.99f);
+            const float hrtfSample = selected.hrtfSamples[i];
+            const float direct = std::isfinite(hrtfSample) ? hrtfSample : 0.0f;
+            if ((std::isfinite(wetSample) && wetSample != 0.0f) || direct != 0.0f) {
+                const float wet = std::isfinite(wetSample) ? wetSample : 0.0f;
+                out[i] = softLimit(drySample + wet + direct, 0.88f, 0.99f);
             } else if (!std::isfinite(out[i])) {
                 out[i] = 0.0f;
             }

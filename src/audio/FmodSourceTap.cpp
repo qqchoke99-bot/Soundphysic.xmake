@@ -29,6 +29,7 @@ using GetSoundNameFn = Result (*)(void*, char*, int);
 using Set3DAttributesFn = Result (*)(void*, const FmodVector*, const FmodVector*);
 using Set3DListenerFn = Result (*)(void*, int, const FmodVector*, const FmodVector*,
                                    const FmodVector*, const FmodVector*);
+using Get3DMinMaxDistanceFn = Result (*)(void*, float*, float*);
 
 constexpr char kPlaySoundName[] =
     "_ZN4FMOD6System9playSoundEPNS_5SoundEPNS_12ChannelGroupEbPPNS_7ChannelE";
@@ -38,6 +39,8 @@ constexpr char kSetSource3DName[] =
     "_ZN4FMOD14ChannelControl15set3DAttributesEPK11FMOD_VECTORS3_";
 constexpr char kSetListener3DName[] =
     "_ZN4FMOD6System23set3DListenerAttributesEiPK11FMOD_VECTORS3_S3_S3_";
+constexpr char kGet3DMinMaxDistanceName[] =
+    "_ZN4FMOD14ChannelControl19get3DMinMaxDistanceEPfS1_";
 
 std::mutex g_installMutex;
 // Held while our detours live inside libfmod.so so the mapping cannot be unmapped
@@ -62,6 +65,10 @@ std::atomic<std::uintptr_t> g_lastChannel{0};
 std::atomic<float> g_sourceX{0.0f}, g_sourceY{0.0f}, g_sourceZ{0.0f};
 std::atomic<float> g_listenerX{0.0f}, g_listenerY{0.0f}, g_listenerZ{0.0f};
 std::atomic<float> g_listenerVx{0.0f}, g_listenerVy{0.0f}, g_listenerVz{0.0f};
+std::atomic<float> g_listenerForwardX{0.0f}, g_listenerForwardY{0.0f}, g_listenerForwardZ{1.0f};
+std::atomic<float> g_listenerUpX{0.0f}, g_listenerUpY{1.0f}, g_listenerUpZ{0.0f};
+std::atomic<bool> g_listenerOrientationValid{false};
+std::atomic<std::uint64_t> g_listenerPoseSequence{0};
 std::atomic<std::uint64_t> g_uiSoundCalls{0};
 std::atomic<std::uint64_t> g_world3DCandidates{0};
 std::atomic<std::uint64_t> g_unknownModeCalls{0};
@@ -70,6 +77,72 @@ std::atomic<std::uint64_t> g_lastWorld3DSoundNs{0};
 std::atomic<std::uint32_t> g_lastChannelMode{0};
 std::atomic<bool> g_modeQueryAvailable{false};
 std::atomic<bool> g_soundNameQueryAvailable{false};
+
+bool normalizeListenerBasis(const FmodVector* forward, const FmodVector* up,
+                            FmodListenerPose& pose) noexcept {
+    if (forward == nullptr || up == nullptr ||
+        !std::isfinite(forward->x) || !std::isfinite(forward->y) ||
+        !std::isfinite(forward->z) || !std::isfinite(up->x) ||
+        !std::isfinite(up->y) || !std::isfinite(up->z)) {
+        return false;
+    }
+    const double fLen2 = static_cast<double>(forward->x) * forward->x +
+                         static_cast<double>(forward->y) * forward->y +
+                         static_cast<double>(forward->z) * forward->z;
+    if (!std::isfinite(fLen2) || fLen2 < 1.0e-8) return false;
+    const double invFLen = 1.0 / std::sqrt(fLen2);
+    const double fx = forward->x * invFLen;
+    const double fy = forward->y * invFLen;
+    const double fz = forward->z * invFLen;
+    const double projection = up->x * fx + up->y * fy + up->z * fz;
+    const double ux = up->x - projection * fx;
+    const double uy = up->y - projection * fy;
+    const double uz = up->z - projection * fz;
+    const double uLen2 = ux * ux + uy * uy + uz * uz;
+    if (!std::isfinite(uLen2) || uLen2 < 1.0e-8) return false;
+    const double invULen = 1.0 / std::sqrt(uLen2);
+    pose.forwardX = static_cast<float>(fx);
+    pose.forwardY = static_cast<float>(fy);
+    pose.forwardZ = static_cast<float>(fz);
+    pose.upX = static_cast<float>(ux * invULen);
+    pose.upY = static_cast<float>(uy * invULen);
+    pose.upZ = static_cast<float>(uz * invULen);
+    return true;
+}
+
+void publishListenerPose(const FmodVector& position, const FmodVector* velocity,
+                         const FmodVector* forward, const FmodVector* up) noexcept {
+    std::uint64_t seq = g_listenerPoseSequence.load(std::memory_order_relaxed);
+    if ((seq & 1u) != 0 || !g_listenerPoseSequence.compare_exchange_strong(
+            seq, seq + 1u, std::memory_order_acquire, std::memory_order_relaxed)) {
+        return; // Another listener update is in flight; keep the last coherent pose.
+    }
+    g_listenerX.store(position.x, std::memory_order_relaxed);
+    g_listenerY.store(position.y, std::memory_order_relaxed);
+    g_listenerZ.store(position.z, std::memory_order_relaxed);
+    if (velocity != nullptr && std::isfinite(velocity->x) &&
+        std::isfinite(velocity->y) && std::isfinite(velocity->z)) {
+        g_listenerVx.store(velocity->x, std::memory_order_relaxed);
+        g_listenerVy.store(velocity->y, std::memory_order_relaxed);
+        g_listenerVz.store(velocity->z, std::memory_order_relaxed);
+    } else {
+        g_listenerVx.store(0.0f, std::memory_order_relaxed);
+        g_listenerVy.store(0.0f, std::memory_order_relaxed);
+        g_listenerVz.store(0.0f, std::memory_order_relaxed);
+    }
+    FmodListenerPose pose{};
+    const bool orientationValid = normalizeListenerBasis(forward, up, pose);
+    if (orientationValid) {
+        g_listenerForwardX.store(pose.forwardX, std::memory_order_relaxed);
+        g_listenerForwardY.store(pose.forwardY, std::memory_order_relaxed);
+        g_listenerForwardZ.store(pose.forwardZ, std::memory_order_relaxed);
+        g_listenerUpX.store(pose.upX, std::memory_order_relaxed);
+        g_listenerUpY.store(pose.upY, std::memory_order_relaxed);
+        g_listenerUpZ.store(pose.upZ, std::memory_order_relaxed);
+    }
+    g_listenerOrientationValid.store(orientationValid, std::memory_order_relaxed);
+    g_listenerPoseSequence.store(seq + 2u, std::memory_order_release);
+}
 
 // Lock-free seqlock ring of newly spawned explicit 3D channels so multi-sound bursts
 // in the same game tick never overwrite each other before game-thread adoption.
@@ -247,8 +320,17 @@ Result set3DAttributesDetour(void* control, const FmodVector* position,
     const auto original =
         reinterpret_cast<Set3DAttributesFn>(waitOriginalPtr(&g_sourceOriginalRaw));
     if (!original) return 0;
-    const Result result = original(control, position, velocity);
+    FmodVector redirected{};
+    const FmodVector* forwardedPosition = position;
+    if (control != nullptr && position != nullptr &&
+        FmodSourceOcclusion::rtAudioRedirectPosition(
+            control, redirected.x, redirected.y, redirected.z)) {
+        forwardedPosition = &redirected;
+    }
+    const Result result = original(control, forwardedPosition, velocity);
     if (!g_installed.load(std::memory_order_acquire)) return result;
+    // Preserve the game's real source coordinates in the kinematics cache even though
+    // the FMOD call above receives RT Audio's ray-cast reflected position.
     if (result == 0 && position) {
         g_sourceX.store(position->x, std::memory_order_relaxed);
         g_sourceY.store(position->y, std::memory_order_relaxed);
@@ -290,19 +372,7 @@ Result set3DListenerDetour(void* system, int listener,
         std::isfinite(position->z) &&
         std::abs(position->x) < 3.0e7f && std::abs(position->y) < 3.0e7f &&
         std::abs(position->z) < 3.0e7f) {
-        g_listenerX.store(position->x, std::memory_order_relaxed);
-        g_listenerY.store(position->y, std::memory_order_relaxed);
-        g_listenerZ.store(position->z, std::memory_order_relaxed);
-        if (velocity != nullptr && std::isfinite(velocity->x) &&
-            std::isfinite(velocity->y) && std::isfinite(velocity->z)) {
-            g_listenerVx.store(velocity->x, std::memory_order_relaxed);
-            g_listenerVy.store(velocity->y, std::memory_order_relaxed);
-            g_listenerVz.store(velocity->z, std::memory_order_relaxed);
-        } else {
-            g_listenerVx.store(0.0f, std::memory_order_relaxed);
-            g_listenerVy.store(0.0f, std::memory_order_relaxed);
-            g_listenerVz.store(0.0f, std::memory_order_relaxed);
-        }
+        publishListenerPose(*position, velocity, forward, up);
         g_listenerUpdates.fetch_add(1, std::memory_order_relaxed);
     }
     return result;
@@ -488,6 +558,30 @@ bool FmodSourceTap::uiRecentlyPlayed(std::uint64_t windowNs) noexcept {
 
 std::uint64_t FmodSourceTap::nowMonotonicNs() noexcept { return monotonicNs(); }
 
+FmodListenerPose FmodSourceTap::listenerPose() noexcept {
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const std::uint64_t seq1 = g_listenerPoseSequence.load(std::memory_order_acquire);
+        if ((seq1 & 1u) != 0) continue;
+        FmodListenerPose pose;
+        pose.x = g_listenerX.load(std::memory_order_relaxed);
+        pose.y = g_listenerY.load(std::memory_order_relaxed);
+        pose.z = g_listenerZ.load(std::memory_order_relaxed);
+        pose.vx = g_listenerVx.load(std::memory_order_relaxed);
+        pose.vy = g_listenerVy.load(std::memory_order_relaxed);
+        pose.vz = g_listenerVz.load(std::memory_order_relaxed);
+        pose.forwardX = g_listenerForwardX.load(std::memory_order_relaxed);
+        pose.forwardY = g_listenerForwardY.load(std::memory_order_relaxed);
+        pose.forwardZ = g_listenerForwardZ.load(std::memory_order_relaxed);
+        pose.upX = g_listenerUpX.load(std::memory_order_relaxed);
+        pose.upY = g_listenerUpY.load(std::memory_order_relaxed);
+        pose.upZ = g_listenerUpZ.load(std::memory_order_relaxed);
+        pose.hasOrientation = g_listenerOrientationValid.load(std::memory_order_relaxed);
+        const std::uint64_t seq2 = g_listenerPoseSequence.load(std::memory_order_acquire);
+        if (seq1 == seq2) return pose;
+    }
+    return {};
+}
+
 std::uint64_t FmodSourceTap::lastUiSoundNs() noexcept {
     return g_lastUiSoundNs.load(std::memory_order_relaxed);
 }
@@ -499,6 +593,7 @@ std::uint64_t FmodSourceTap::lastWorld3DSoundNs() noexcept {
 void FmodSourceTap::clearWorldActivity() noexcept {
     g_lastWorld3DSoundNs.store(0, std::memory_order_relaxed);
     g_lastChannel.store(0, std::memory_order_relaxed);
+    g_listenerOrientationValid.store(false, std::memory_order_relaxed);
     g_lastDrainedChannelSeq.store(
         g_pendingChannelSeq.load(std::memory_order_acquire), std::memory_order_release);
     g_lastDrainedSeq.store(
@@ -543,6 +638,16 @@ void FmodSourceTap::recordChannel3DForTest(void* channel, float x, float y, floa
     recordChannelKinematics(bits, x, y, z, vx, vy, vz, hasVel, timeSec, seq);
 }
 
+void FmodSourceTap::recordListenerPoseForTest(const FmodListenerPose& pose) noexcept {
+    const FmodVector position{pose.x, pose.y, pose.z};
+    const FmodVector velocity{pose.vx, pose.vy, pose.vz};
+    const FmodVector forward{pose.forwardX, pose.forwardY, pose.forwardZ};
+    const FmodVector up{pose.upX, pose.upY, pose.upZ};
+    publishListenerPose(position, &velocity,
+                        pose.hasOrientation ? &forward : nullptr,
+                        pose.hasOrientation ? &up : nullptr);
+}
+
 void FmodSourceTap::resetChannelRingsForTest() noexcept {
     g_lastDrainedChannelSeq.store(
         g_pendingChannelSeq.load(std::memory_order_relaxed), std::memory_order_relaxed);
@@ -583,6 +688,51 @@ bool FmodSourceTap::findChannelKinematics(void* channel,
         }
     }
     return found;
+}
+
+bool FmodSourceTap::channel3DMinMaxDistance(void* channel, float& minDistance,
+                                            float& maxDistance) noexcept {
+    if (channel == nullptr) return false;
+    static std::atomic<Get3DMinMaxDistanceFn> getDistanceRange{nullptr};
+    auto get = getDistanceRange.load(std::memory_order_acquire);
+    if (get == nullptr) {
+        get = reinterpret_cast<Get3DMinMaxDistanceFn>(
+            spzr::audio::fmod_lookup::resolveModuleSymbol(
+                kGet3DMinMaxDistanceName, "libfmod.so"));
+        if (get == nullptr) return false;
+        Get3DMinMaxDistanceFn expected = nullptr;
+        getDistanceRange.compare_exchange_strong(expected, get,
+                                                  std::memory_order_release,
+                                                  std::memory_order_relaxed);
+        if (expected != nullptr) get = expected;
+    }
+    float queriedMin = 0.0f;
+    float queriedMax = 0.0f;
+    if (get(channel, &queriedMin, &queriedMax) != 0 ||
+        !std::isfinite(queriedMin) || !std::isfinite(queriedMax) ||
+        queriedMin <= 1.0e-4f || queriedMax < queriedMin) {
+        return false;
+    }
+    minDistance = std::clamp(queriedMin, 1.0e-3f, 1.0e7f);
+    maxDistance = std::clamp(queriedMax, minDistance, 1.0e7f);
+    return true;
+}
+
+bool FmodSourceTap::applyRtAudioPosition(void* channel, float x, float y,
+                                          float z) noexcept {
+    if (!g_installed.load(std::memory_order_acquire) || channel == nullptr ||
+        !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return false;
+    const auto original =
+        reinterpret_cast<Set3DAttributesFn>(waitOriginalPtr(&g_sourceOriginalRaw));
+    if (original == nullptr) return false;
+    FmodVector position{x, y, z};
+    FmodVector velocity{};
+    FmodChannelKinematics kin{};
+    if (findChannelKinematics(channel, kin) && kin.hasVelocity &&
+        std::isfinite(kin.vx) && std::isfinite(kin.vy) && std::isfinite(kin.vz)) {
+        velocity = {kin.vx, kin.vy, kin.vz};
+    }
+    return original(channel, &position, &velocity) == 0;
 }
 
 bool FmodSourceTap::findChannelPosition(void* channel, float& x, float& y, float& z) noexcept {
@@ -667,6 +817,7 @@ FmodSourceTapSnapshot FmodSourceTap::snapshot() noexcept {
     snapshot.listenerVx = g_listenerVx.load(std::memory_order_relaxed);
     snapshot.listenerVy = g_listenerVy.load(std::memory_order_relaxed);
     snapshot.listenerVz = g_listenerVz.load(std::memory_order_relaxed);
+    snapshot.listenerPose = listenerPose();
     snapshot.uiSoundCalls = g_uiSoundCalls.load(std::memory_order_relaxed);
     snapshot.explicit3DWorldCandidates = g_world3DCandidates.load(std::memory_order_relaxed);
     snapshot.unknownModeCalls = g_unknownModeCalls.load(std::memory_order_relaxed);

@@ -49,6 +49,19 @@ public:
     // the worker applies to that channel's OpenAL source before its next render.
     static void publishChannelAcoustics(std::uint32_t channelId,
                                         const spr::AcousticResult& acoustics) noexcept;
+    // Game thread. Publishes the current listener-relative position used by the
+    // OpenAL Soft HRTF direct renderer. Returns false when no slot exists or the pose
+    // is invalid.
+    static bool publishChannelHrtfPosition(std::uint32_t channelId, float x, float y,
+                                           float z, float minDistance = 1.0f,
+                                           float maxDistance = 1.0e7f) noexcept;
+    static void clearChannelHrtfPosition(std::uint32_t channelId) noexcept;
+
+    // User-facing state API: enabling succeeds only when the OpenAL Soft HRTF
+    // loopback context initialized successfully. The default is off.
+    static bool setHrtfEnabled(bool enabled) noexcept;
+    static bool hrtfEnabled() noexcept;
+    static bool hrtfAvailable() noexcept;
 
     // Game thread. Ends tracking for a channel; its source is released on the worker.
     static void retire(std::uint32_t channelId) noexcept;
@@ -56,7 +69,8 @@ public:
     // Worker thread. Queues eligible source blocks into the shared EFX slots.
     static void pump(float* out, int frames) noexcept;
     static void pumpGated(float* out, int frames, bool allowInput, bool reverbEnabled,
-                          bool echoEnabled, float reverbScale = 1.0f) noexcept;
+                          bool echoEnabled, float reverbScale = 1.0f,
+                          float* hrtfOut = nullptr) noexcept;
 
     struct Status {
         std::uint64_t blocksSubmitted = 0;

@@ -831,7 +831,7 @@ void testSourceOcclusionReapingAndStereoIsolation() {
         maxLeftOut = std::max(maxLeftOut, std::abs(out[f * 2]));
         maxRightBleed = std::max(maxRightBleed, std::abs(out[f * 2 + 1]));
     }
-    expect(maxLeftOut > 0.05f, "occluded left channel passes attenuated lowpassed audio");
+    expect(maxLeftOut > 0.005f, "occluded left channel passes strongly attenuated lowpassed audio");
     expect(maxRightBleed == 0.0f, "zero L->R cross-bleed in stereo occlusion lowpass filter");
 
     setFinished(0);

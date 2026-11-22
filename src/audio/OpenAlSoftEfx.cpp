@@ -33,7 +33,7 @@ float smoothstep01(float edge0, float edge1, float x) noexcept {
 
 OpenAlSoftEfx::~OpenAlSoftEfx() { shutdown(); }
 
-bool OpenAlSoftEfx::initializeLoopback(int rate) noexcept {
+bool OpenAlSoftEfx::initializeLoopback(int rate, bool requestHrtf) noexcept {
     if (ready()) return true;
     // Bedrock's FMOD format is the sole rate authority; zero/unknown is rejected.
     if (rate < 8000 || rate > 192000) return false;
@@ -75,14 +75,24 @@ bool OpenAlSoftEfx::initializeLoopback(int rate) noexcept {
     //
     // The Java original does request it, in LibraryMixin:
     //     buffer.put(EXTEfx.ALC_MAX_AUXILIARY_SENDS).put(4).put(0);
-    const ALCint attributes[] = {
-        ALC_FORMAT_CHANNELS_SOFT, ALC_STEREO_SOFT,
-        ALC_FORMAT_TYPE_SOFT, ALC_FLOAT_SOFT,
-        ALC_FREQUENCY, rate,
-        ALC_MAX_AUXILIARY_SENDS, static_cast<ALCint>(kAuxSends),
-        0
-    };
-    context_ = alcCreateContext(device_, attributes);
+    std::array<ALCint, 12> attributes{};
+    std::size_t attributeCount = 0;
+    attributes[attributeCount++] = ALC_FORMAT_CHANNELS_SOFT;
+    attributes[attributeCount++] = ALC_STEREO_SOFT;
+    attributes[attributeCount++] = ALC_FORMAT_TYPE_SOFT;
+    attributes[attributeCount++] = ALC_FLOAT_SOFT;
+    attributes[attributeCount++] = ALC_FREQUENCY;
+    attributes[attributeCount++] = rate;
+    attributes[attributeCount++] = ALC_MAX_AUXILIARY_SENDS;
+    attributes[attributeCount++] = static_cast<ALCint>(kAuxSends);
+    const bool hrtfExtension = requestHrtf &&
+        alcIsExtensionPresent(device_, "ALC_SOFT_HRTF") == ALC_TRUE;
+    if (hrtfExtension) {
+        attributes[attributeCount++] = ALC_HRTF_SOFT;
+        attributes[attributeCount++] = ALC_TRUE;
+    }
+    attributes[attributeCount] = 0;
+    context_ = alcCreateContext(device_, attributes.data());
     if (!context_) {
         shutdown();
         return false;
@@ -95,6 +105,12 @@ bool OpenAlSoftEfx::initializeLoopback(int rate) noexcept {
     }
 
     alcGetIntegerv(device_, ALC_MAX_AUXILIARY_SENDS, 1, &maxAuxSends_);
+    if (hrtfExtension) {
+        ALCint hrtfStatus = ALC_HRTF_DISABLED_SOFT;
+        alcGetIntegerv(device_, ALC_HRTF_STATUS_SOFT, 1, &hrtfStatus);
+        hrtfEnabled_ = hrtfStatus == ALC_HRTF_ENABLED_SOFT ||
+                       hrtfStatus == ALC_HRTF_HEADPHONES_DETECTED_SOFT;
+    }
     const bool resourcesOk = createEfxResources();
     // Never steal FMOD/game's calling-thread current context after setup.
     alcMakeContextCurrent(const_cast<ALCcontext*>(previous));
@@ -907,6 +923,7 @@ void OpenAlSoftEfx::shutdown() noexcept {
     outputRate_ = 0;
     loopback_ = false;
     loopbackVoiced_ = false;
+    hrtfEnabled_ = false;
     roomDecay_ = 0.0f;
     roomDensity_ = 0.0f;
     roomGainHF_ = -1.0f;

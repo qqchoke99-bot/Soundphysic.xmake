@@ -19,6 +19,7 @@ struct FeatureSnapshot {
     // one toggle that deliberately changes how the mix sounds, so SPZR behaves exactly
     // as it does today until the user asks for it.
     bool rtAudio = false;
+    bool hrtf = false;
 
     constexpr spr::OcclusionModeFlags occlusionModes() const noexcept {
         return {occlusion, soundOcclusion, occlusionLowpass, occlusionVolume};
@@ -40,6 +41,7 @@ public:
     void setOcclusionVolume(bool value) noexcept;
     void setOcclusionLowpass(bool value) noexcept;
     void setRtAudio(bool value) noexcept;
+    void setHrtf(bool value) noexcept;
 
 private:
     std::atomic<bool> reverb_{true};
@@ -50,6 +52,7 @@ private:
     std::atomic<bool> occlusionVolume_{true};
     std::atomic<bool> occlusionLowpass_{true};
     std::atomic<bool> rtAudio_{false};
+    std::atomic<bool> hrtf_{false};
 };
 
 bool registerFeatureModules() noexcept;

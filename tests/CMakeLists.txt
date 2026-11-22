@@ -56,6 +56,7 @@ spzr_add_test(feature_state_test)
 spzr_add_test(bedrock_world_adapter_test)
 spzr_add_test(launcher_symbol_test)
 spzr_add_test(segment_clip_test)
+spzr_add_test(hrtf_spatializer_test)
 
 # The launcher symbol test needs the mangled-name accessors from the launcher TU.
 target_sources(launcher_symbol_test PRIVATE ../src/launcher/LauncherMenu.cpp)
@@ -140,7 +141,7 @@ foreach(al_test fmod_openal_efx_bridge_test fmod_source_occlusion_test
     # out of it, so the fake runtime is shipped as a shared library next to them.
     set_target_properties(${al_test} PROPERTIES BUILD_RPATH "$<TARGET_FILE_DIR:fake_fmod>")
     if(al_test STREQUAL "per_source_render_test")
-        foreach(mode silent wet cap)
+        foreach(mode silent wet cap hrtf hrtf_level)
             add_test(NAME ${al_test}_${mode} COMMAND ${al_test} ${mode})
             set_tests_properties(${al_test}_${mode} PROPERTIES ENVIRONMENT
                 "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fake_fmod>:${CMAKE_BINARY_DIR}/vendor/openal-soft-full")

@@ -16,6 +16,15 @@ struct FmodSourceOcclusionStatus {
     float lastCutoff = 1.0f;
     float lastDopplerPitch = 1.0f;
     bool pitchControlAvailable = false;
+    std::uint32_t rtTrackedSources = 0;
+    std::uint32_t rtRedirectedSources = 0;
+    std::uint64_t rtRaycasts = 0;
+    std::uint64_t rtReflectedEvaluations = 0;
+    std::uint64_t rtPositionWrites = 0;
+    std::uint64_t rtSet3DRedirects = 0;
+    float rtLastOffsetMeters = 0.0f;
+    float rtLastSourceX = 0.0f, rtLastSourceY = 0.0f, rtLastSourceZ = 0.0f;
+    float rtLastReflectedX = 0.0f, rtLastReflectedY = 0.0f, rtLastReflectedZ = 0.0f;
 };
 
 // Per-source FMOD channel processor that applies:
@@ -64,7 +73,13 @@ public:
     // publishes gain/cutoff targets honoring all active occlusion toggles.
     static void update(const spr::IBlockWorld& world,
                        const spr::SoundPhysicsConfig& config,
-                       spr::OcclusionModeFlags modes) noexcept;
+                       spr::OcclusionModeFlags modes,
+                       bool rayDirectionEnabled = false) noexcept;
+    // Lock-free query used by the FMOD set3DAttributes detour to forward the game's
+    // source pose as the ray-cast reflected position while retaining the original pose.
+    static bool rtAudioRedirectPosition(void* channel, float& x, float& y,
+                                        float& z) noexcept;
+    static void clearRtAudioRedirects() noexcept;
     static void update(const spr::IBlockWorld& world,
                        const spr::SoundPhysicsConfig& config) noexcept;
 

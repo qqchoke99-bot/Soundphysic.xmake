@@ -5,6 +5,7 @@
 #include "audio/PushSourceRenderer.hpp"
 #include "audio/FmodLookup.hpp"
 #include "audio/FmodSourceOcclusion.hpp"
+#include "audio/HrtfSpatializer.hpp"
 #include "bedrock/FeatureState.hpp"
 
 #include "bedrock/Arm64Prologue.hpp"
@@ -22,11 +23,15 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <unistd.h>
 
@@ -35,13 +40,37 @@ namespace {
 // Current room acoustic result, published to per-source slots each update.
 static spr::AcousticResult g_publishedRoomAcoustics{};
 
+void publishHrtfPose(void* channel, std::uint32_t tapId) noexcept {
+    if (channel == nullptr || tapId == 0) return;
+    // Keep the HRTF source/listener pose fresh independently of the slower 500 ms
+    // room-acoustics measurement cadence.
+    audio::FmodChannelKinematics source{};
+    const auto listener = audio::FmodSourceTap::listenerPose();
+    audio::hrtf::RelativePosition relative{};
+    float minDistance = 1.0f;
+    float maxDistance = 1.0e7f;
+    // Match this channel's FMOD near/far attenuation bounds. If the optional wrapper
+    // cannot be resolved, retain the previous conservative OpenAL defaults.
+    audio::FmodSourceTap::channel3DMinMaxDistance(channel, minDistance, maxDistance);
+    const bool routable = audio::FmodSourceTap::findChannelKinematics(channel, source) &&
+        audio::hrtf::toListenerSpace(listener, source.x, source.y, source.z, relative) &&
+        audio::PushSourceRenderer::publishChannelHrtfPosition(
+            tapId, relative.x, relative.y, relative.z, minDistance, maxDistance);
+    if (!routable) audio::PushSourceRenderer::clearChannelHrtfPosition(tapId);
+    audio::FmodChannelTap::setHrtfRoutable(channel, routable);
+}
+
+void publishHrtfPoseToChannel(void* channel) noexcept {
+    publishHrtfPose(channel, audio::FmodChannelTap::tapIdForChannel(channel));
+}
+
 // Visitor for FmodChannelTap::forEachActiveChannel: hands the current room acoustic
 // result to every live tapped channel's renderer slot.
 void publishRoomToChannel(void* channel) noexcept {
     const std::uint32_t tapId = audio::FmodChannelTap::tapIdForChannel(channel);
-    if (tapId != 0) {
-        audio::PushSourceRenderer::publishChannelAcoustics(tapId, g_publishedRoomAcoustics);
-    }
+    if (tapId == 0) return;
+    audio::PushSourceRenderer::publishChannelAcoustics(tapId, g_publishedRoomAcoustics);
+    publishHrtfPose(channel, tapId);
 }
 
 #if defined(SPZR_NEWER_SUPPORT)
@@ -57,6 +86,9 @@ using ClientUpdateFn = void* (*)(void* self, bool value);
 #endif
 using VtableGetterFn = void* (*)(void* self);
 using SolidFn = BedrockBlockWorld::SolidFn;
+#if defined(SPZR_NEWER_SUPPORT)
+using BlockGetterFn = const void* (*)(void* region, const std::int32_t* blockPosition);
+#endif
 
 constexpr double kWorldLimit = 30'000'000.0;
 
@@ -116,6 +148,9 @@ std::atomic<VtableGetterFn> g_getLocalPlayerFn{nullptr};
 #if defined(SPZR_NEWER_SUPPORT)
 std::atomic<VtableGetterFn> g_getRegionFn{nullptr};
 std::atomic<std::size_t> g_blockSolidVtableSlot{newer2660::kDefaultBlockSolidVtableSlot};
+std::atomic<BlockGetterFn> g_blockGetterFn{nullptr};
+std::atomic<bool> g_blockIdentityEnabled{false};
+std::atomic<bool> g_blockIdentityFailureLogged{false};
 // Cached read-only vtable inspections (game-thread only, reset on unhook).
 void** g_checkedClientVtable = nullptr;
 newer2660::ClientSlotBinding g_clientSlots{};
@@ -139,6 +174,203 @@ template <typename T>
 bool safeField(const void* base, std::size_t offset, T& out) noexcept {
     return spzr::mem::safeReadField<T>(base, offset, out);
 }
+
+#if defined(SPZR_NEWER_SUPPORT)
+// Experimental 1.26.62 identity reader. The target binary confirms BlockSource
+// getBlock at slot 2 and Block::isSolidBlockingBlock loads Block::mBlockType at
+// +0x68. The device log showed an SSO string beginning at BlockType+0xd0 (0x1a
+// followed by "minecraft:..."), while the earlier +0xe8 guess read zeroes. Try the
+// observed candidate first, then +0xe8 and speculative split fields; every candidate
+// must parse as a canonical ID. Keep this path behind the exact 1.26.62 update RVA
+// and exact getBlock function address. Failure remains unknown/fallback.
+constexpr std::uintptr_t kBlockGetRva2662 = 0x10371934u;
+constexpr std::size_t kBlockTypePointerOffset2662 = 0x68;
+constexpr std::size_t kBlockTypeObservedNameOffset2662 = 0xd0;
+constexpr std::size_t kBlockTypeNameStringOffset2662 = 0xe8;
+
+bool copyBlockIdentity2662(void* region, const std::int32_t* position,
+                           char* out, std::size_t outCapacity) noexcept {
+    if (out && outCapacity) out[0] = '\0';
+    if (!g_blockIdentityEnabled.load(std::memory_order_acquire)) return false;
+    void* blockType = nullptr;
+    const auto logFailure = [&](const char* stage, const std::uint8_t* raw) noexcept {
+        if (g_blockIdentityFailureLogged.exchange(true, std::memory_order_acq_rel)) return;
+        if (raw) {
+            char bytes[49]{};
+            for (std::size_t i = 0; i < 24; ++i) {
+                std::snprintf(bytes + i * 2, sizeof(bytes) - i * 2, "%02x", raw[i]);
+            }
+            SPZR_LOGW("BAR identity reader failed stage={} pos=({},{},{}) type={} string24={} "
+                      "(safe fallback)", stage, position ? position[0] : 0,
+                      position ? position[1] : 0, position ? position[2] : 0,
+                      blockType, bytes);
+            if (blockType) {
+                constexpr std::size_t offsets[] = {0x08, 0x98, 0xc0, 0xd0, 0xe8, 0x110};
+                constexpr const char* labels[] = {"description", "rawName", "namespace", "observedName", "fullName", "preFlattening"};
+                for (std::size_t field = 0; field < std::size(offsets); ++field) {
+                    std::uint8_t probe[24]{};
+                    char probeHex[49]{};
+                    const auto address = reinterpret_cast<std::uintptr_t>(blockType) + offsets[field];
+                    const bool readable = address >= reinterpret_cast<std::uintptr_t>(blockType) &&
+                        safeRead(reinterpret_cast<const void*>(address), probe, sizeof(probe), alignof(void*));
+                    if (readable) {
+                        for (std::size_t i = 0; i < sizeof(probe); ++i)
+                            std::snprintf(probeHex + i * 2, sizeof(probeHex) - i * 2, "%02x", probe[i]);
+                    } else {
+                        std::snprintf(probeHex, sizeof(probeHex), "unreadable");
+                    }
+                    SPZR_LOGW("BAR BlockType field probe {}+0x{:x}={}", labels[field], offsets[field], probeHex);
+                }
+            }
+        } else {
+            SPZR_LOGW("BAR identity reader failed stage={} pos=({},{},{}) (safe fallback)",
+                      stage, position ? position[0] : 0, position ? position[1] : 0,
+                      position ? position[2] : 0);
+        }
+    };
+    const auto fail = [&](const char* stage) noexcept {
+        logFailure(stage, nullptr);
+        if (out && outCapacity) out[0] = '\0';
+        return false;
+    };
+    const auto failRaw = [&](const char* stage, const std::uint8_t* raw) noexcept {
+        logFailure(stage, raw);
+        if (out && outCapacity) out[0] = '\0';
+        return false;
+    };
+
+    if (!region || !position || !out || outCapacity < 2) return fail("invalid arguments");
+    const BlockGetterFn getter = g_blockGetterFn.load(std::memory_order_acquire);
+    if (!getter) return fail("getBlock pointer unavailable");
+    const void* block = getter(region, position); // Block const& is returned in x0.
+    if (!spzr::mem::plausibleUserRange(
+            block, kBlockTypePointerOffset2662 + sizeof(void*), alignof(void*))) {
+        return fail("getBlock returned implausible Block");
+    }
+
+    if (!safeField(block, kBlockTypePointerOffset2662, blockType))
+        return fail("Block::mBlockType read failed");
+    if (!spzr::mem::plausibleUserRange(
+            blockType, kBlockTypeNameStringOffset2662 + 24, alignof(void*))) {
+        return fail("Block::mBlockType pointer implausible");
+    }
+
+    struct CachedIdentity { const void* type; char id[128]; };
+    static std::array<CachedIdentity, 96> cache{};
+    static std::size_t replacement = 0;
+    for (const auto& entry : cache) {
+        if (entry.type != blockType || entry.id[0] == '\0') continue;
+        const std::size_t cachedLength = std::strlen(entry.id);
+        if (cachedLength >= outCapacity) return fail("cached identifier exceeds buffer");
+        std::memcpy(out, entry.id, cachedLength + 1);
+        return true;
+    }
+
+    // Read strings as raw libc++ object bytes; never call std::string methods on a
+    // target address. The live probe exposes an SSO-shaped canonical ID at +0xd0;
+    // attempt that observation first. Keep +0xe8 and split-name candidates as guarded
+    // fallbacks, since their layout interpretation is not established.
+    auto readRemoteString = [&](std::size_t fieldOffset, char* dest, std::size_t capacity,
+                                std::uint8_t rawObject[24]) noexcept -> bool {
+        if (!dest || capacity < 2) return false;
+        dest[0] = '\0';
+        const auto typeAddress = reinterpret_cast<std::uintptr_t>(blockType);
+        const auto address = typeAddress + fieldOffset;
+        if (address < typeAddress ||
+            !safeRead(reinterpret_cast<const void*>(address), rawObject, 24, alignof(void*))) {
+            return false;
+        }
+
+        std::size_t stringLength = 0;
+        if ((rawObject[0] & 1u) == 0u) {
+            // libc++ short-string representation: byte-zero length tag, bytes at +1.
+            stringLength = rawObject[0] >> 1u;
+            if (stringLength == 0 || stringLength > 23 || stringLength >= capacity) return false;
+            std::memcpy(dest, rawObject + 1, stringLength);
+        } else {
+            // libc++ long-string representation used by the candidate Android ABI.
+            std::uint64_t remoteLength = 0;
+            const char* remoteData = nullptr;
+            std::memcpy(&remoteLength, rawObject + 8, sizeof(remoteLength));
+            std::memcpy(&remoteData, rawObject + 16, sizeof(remoteData));
+            if (remoteLength == 0 || remoteLength > 127 || remoteLength >= capacity ||
+                !spzr::mem::plausibleUserRange(
+                    remoteData, static_cast<std::size_t>(remoteLength)) ||
+                !safeRead(remoteData, dest, static_cast<std::size_t>(remoteLength))) {
+                return false;
+            }
+            stringLength = static_cast<std::size_t>(remoteLength);
+        }
+        dest[stringLength] = '\0';
+        return true;
+    };
+    const auto validPart = [](std::string_view part) noexcept {
+        if (part.empty()) return false;
+        for (char c : part) {
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' ||
+                  c == '-' || c == '.' || c == '/')) return false;
+        }
+        return true;
+    };
+    const auto validIdentifier = [&](std::string_view id) noexcept {
+        const std::size_t colon = id.find(':');
+        return colon != std::string_view::npos &&
+               id.find(':', colon + 1) == std::string_view::npos &&
+               validPart(id.substr(0, colon)) && validPart(id.substr(colon + 1));
+    };
+
+    std::uint8_t observedNameRaw[24]{};
+    std::uint8_t fullNameRaw[24]{};
+    std::size_t length = 0;
+    bool resolved = readRemoteString(kBlockTypeObservedNameOffset2662, out, outCapacity,
+                                     observedNameRaw);
+    if (resolved) {
+        length = std::strlen(out);
+        resolved = validIdentifier(std::string_view(out, length));
+    }
+    if (!resolved) {
+        resolved = readRemoteString(kBlockTypeNameStringOffset2662, out, outCapacity,
+                                    fullNameRaw);
+        if (resolved) {
+            length = std::strlen(out);
+            resolved = validIdentifier(std::string_view(out, length));
+        }
+    }
+
+    std::uint8_t rawNameRaw[24]{};
+    std::uint8_t namespaceRaw[24]{};
+    if (!resolved) {
+        std::array<char, 64> rawName{};
+        std::array<char, 64> namespaceName{};
+        const bool haveRawName = readRemoteString(0x98, rawName.data(), rawName.size(), rawNameRaw);
+        const bool haveNamespace = readRemoteString(0xc0, namespaceName.data(),
+                                                    namespaceName.size(), namespaceRaw);
+        if (haveRawName && haveNamespace) {
+            const std::string_view namePart(rawName.data());
+            const std::string_view namespacePart(namespaceName.data());
+            if (validPart(namePart) && validPart(namespacePart) &&
+                namespacePart.size() + 1 + namePart.size() < outCapacity) {
+                length = namespacePart.size();
+                std::memcpy(out, namespacePart.data(), length);
+                out[length++] = ':';
+                std::memcpy(out + length, namePart.data(), namePart.size());
+                length += namePart.size();
+                out[length] = '\0';
+                resolved = validIdentifier(std::string_view(out, length));
+            }
+        }
+    }
+    if (!resolved) return failRaw("observed +0xd0/+0xe8 and split fields unresolved", observedNameRaw);
+
+    const std::string_view id(out, length);
+    if (id.starts_with("minecraft:")) {
+        auto& entry = cache[replacement++ % cache.size()];
+        entry.type = blockType;
+        std::memcpy(entry.id, out, length + 1);
+    }
+    return true;
+}
+#endif
 
 bool validObjectInstance(const void* instance, void**& vtableOut) noexcept {
     vtableOut = nullptr;
@@ -254,7 +486,32 @@ void* queryRegion2660(void* client, void* player) noexcept {
         [](std::uintptr_t addr) noexcept {
             return spzr::mem::plausibleCodePointer(reinterpret_cast<const void*>(addr));
         });
-    return valid ? region : nullptr;
+    if (!valid) {
+        g_blockGetterFn.store(nullptr, std::memory_order_release);
+        return nullptr;
+    }
+
+    if (g_blockIdentityEnabled.load(std::memory_order_acquire)) {
+        void** regionVtable = nullptr;
+        void* rawGetter = nullptr;
+        const std::uintptr_t moduleBase =
+            sprbedrock::memory::mappedModuleBase("libminecraftpe.so");
+        const auto expectedGetter = moduleBase ? moduleBase + kBlockGetRva2662
+                                               : std::uintptr_t{0};
+        if (moduleBase && validObjectInstance(region, regionVtable) &&
+            safeValue(regionVtable + 2u, rawGetter) &&
+            spzr::mem::untagPointer(rawGetter) ==
+                spzr::mem::untagAddress(expectedGetter) &&
+            spzr::mem::plausibleCodePointer(rawGetter)) {
+            g_blockGetterFn.store(reinterpret_cast<BlockGetterFn>(rawGetter),
+                                  std::memory_order_release);
+        } else {
+            g_blockGetterFn.store(nullptr, std::memory_order_release);
+        }
+    } else {
+        g_blockGetterFn.store(nullptr, std::memory_order_release);
+    }
+    return region;
 }
 
 std::size_t resolvePlayerStateVectorOffset2660(const void* player) noexcept {
@@ -382,6 +639,7 @@ bool BedrockRuntime::disable() noexcept {
     listenerVelocity_.reset();
     hadOcclusionModeSnapshot_ = false;
     wasAnyPerSourceActive_ = false;
+    wasRtAudioActive_ = false;
     hadValidAcousticInputs_ = false;
     havePublishedRoom_ = false;
     lastPublishedWet_ = 0.0f;
@@ -496,6 +754,11 @@ void BedrockRuntime::pumpAudioWithoutHook() noexcept {
 
 bool BedrockRuntime::installHook() noexcept {
     if (hookInstalled_.load(std::memory_order_acquire)) return true;
+#if defined(SPZR_NEWER_SUPPORT)
+    g_blockIdentityEnabled.store(false, std::memory_order_release);
+    g_blockGetterFn.store(nullptr, std::memory_order_release);
+    g_blockIdentityFailureLogged.store(false, std::memory_order_release);
+#endif
     // 1) known prologue shapes (7 -> 6 -> 5 store pairs), 2) anchor fallback.
     auto updateMatch = sprbedrock::memory::resolveSignatureVariants(
         kClientUpdatePatterns, kClientUpdatePatternCount, "libminecraftpe.so");
@@ -782,6 +1045,10 @@ bool BedrockRuntime::installHook() noexcept {
         const std::uintptr_t rva = updateAddress -
                                    (reinterpret_cast<std::uintptr_t>(
                                         sprbedrock::memory::mappedModuleBase("libminecraftpe.so")));
+        const bool blockIdentityBuild = (rva == kUpdateRva2662);
+        g_blockIdentityEnabled.store(blockIdentityBuild, std::memory_order_release);
+        SPZR_LOGW("BAR identity reader: experimental 1.26.62 path {} (BlockType name layout not binary-verified)",
+                  blockIdentityBuild ? "enabled" : "disabled; using unknown/fallback");
         const bool deadUiCallback =
             (rva == kDeadUiCallbackRva2660 || rva == kDeadUiCallbackRva2662);
         if (deadUiCallback) {
@@ -839,6 +1106,8 @@ void BedrockRuntime::removeHook() noexcept {
     g_getLocalPlayerFn.store(nullptr, std::memory_order_release);
 #if defined(SPZR_NEWER_SUPPORT)
     g_getRegionFn.store(nullptr, std::memory_order_release);
+    g_blockGetterFn.store(nullptr, std::memory_order_release);
+    g_blockIdentityEnabled.store(false, std::memory_order_release);
     g_blockSolidVtableSlot.store(newer2660::kDefaultBlockSolidVtableSlot,
                                  std::memory_order_release);
     g_checkedClientVtable = nullptr;
@@ -994,19 +1263,36 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
     }
 
     const void* priorRegion = region_.exchange(region, std::memory_order_acq_rel);
-    if (region && region != priorRegion) {
-        if (priorRegion != nullptr) {
-            // Dimension transition (Overworld <-> Nether <-> End): release channels
-            // tracked at the old dimension's coordinates before binding the new region.
-            audio::FmodSourceOcclusion::stop();
-            audio::FmodChannelTap::stop();
-            hadOcclusionModeSnapshot_ = false;
-            wasAnyPerSourceActive_ = false;
-            haveLastMeasuredPos_ = false;
+    if (region && region != priorRegion && priorRegion != nullptr) {
+        // Dimension transition (Overworld <-> Nether <-> End): release channels
+        // tracked at the old dimension's coordinates before binding the new region.
+        audio::FmodSourceOcclusion::stop();
+        audio::FmodChannelTap::stop();
+        hadOcclusionModeSnapshot_ = false;
+        wasAnyPerSourceActive_ = false;
+        haveLastMeasuredPos_ = false;
+    }
+    if (region) {
+        // Refresh the optional callback every frame: the exact-build gate is finalized
+        // just after the hook is installed, and may become available after first bind.
+        BedrockBlockWorld::BlockIdentityFn identityFn = nullptr;
+#if defined(SPZR_NEWER_SUPPORT)
+        if (g_blockIdentityEnabled.load(std::memory_order_acquire) &&
+            g_blockGetterFn.load(std::memory_order_acquire) != nullptr) {
+            identityFn = &copyBlockIdentity2662;
         }
+#endif
         world_.bind(region, g_solidFunction.load(std::memory_order_acquire),
-                    std::this_thread::get_id(), 0.75f);
-    } else if (!region && priorRegion) {
+                    std::this_thread::get_id(), 0.75f, identityFn);
+        if (region != priorRegion) {
+            if (identityFn) {
+                SPZR_LOGW("experimental BAR block-ID reader enabled for verified 1.26.62 getBlock path; "
+                          "BlockType name layout remains unverified and may fail closed to fallback");
+            } else {
+                SPZR_LOGW("BAR block identity accessor unavailable; raycast hits remain unknown and use fallback");
+            }
+        }
+    } else if (priorRegion) {
         world_.clear();
         audio::FmodSourceOcclusion::stop();
         audio::FmodChannelTap::stop();
@@ -1111,6 +1397,17 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
     const double kinNowSec =
         (monoNs > 0) ? (static_cast<double>(monoNs) * 1.0e-9) : nowSeconds;
     const auto features = FeatureState::instance().get();
+    // HRTF is an independent direct-audio route, not an EFX send: keep its toggle
+    // synchronized even while the room permission gate is closed or the player is in UI.
+    const bool hrtfAccepted = audio::PushSourceRenderer::setHrtfEnabled(features.hrtf);
+    if (features.hrtf && audio::PushSourceRenderer::running() && !hrtfAccepted) {
+        // Do not leave a menu card claiming an active effect when this OpenAL device
+        // cannot provide HRTF. A later user toggle can retry after audio is initialized.
+        FeatureState::instance().setHrtf(false);
+    }
+    if (features.hrtf && hrtfAccepted && audio::FmodSourceTap::installed()) {
+        audio::FmodChannelTap::forEachActiveChannel(&publishHrtfPoseToChannel);
+    }
     void* fmodSystem = audio::FmodSourceTap::latestSystem();
     const bool inLoadedWorld = havePosition && player != nullptr && region != nullptr;
     const bool inputsValid = havePosition && region != nullptr && world_.available();
@@ -1151,7 +1448,9 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         : spr::OcclusionModeFlags{false, false, false, false};
     const bool wantOcclusion = inputsValid && occModes.anyEnabled();
     const bool wantDoppler = inLoadedWorld && features.doppler;
-    const bool anyPerSourceActive = wantOcclusion || wantDoppler;
+    const bool rtAudioEnabled = inputsValid && features.rtAudio;
+    const bool anyPerSourceActive = wantOcclusion || wantDoppler || rtAudioEnabled;
+    const bool rtAudioChanged = rtAudioEnabled != wasRtAudioActive_;
     const bool trackWorldSources = audio::FmodSourceTap::installed() && inLoadedWorld;
 
     audio::FmodSourceOcclusion::setArmed(trackWorldSources);
@@ -1159,6 +1458,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
     if (!trackWorldSources) {
         hadOcclusionModeSnapshot_ = false;
         wasAnyPerSourceActive_ = false;
+        wasRtAudioActive_ = false;
         if (audio::FmodSourceOcclusion::status().attachedSources > 0) {
             audio::FmodSourceOcclusion::stop();
         }
@@ -1215,21 +1515,49 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         lastOcclusionModes_ = occModes;
         hadOcclusionModeSnapshot_ = true;
 
-        if (wantOcclusion) {
-            // Evaluate immediately on first frame for newly positioned 3D sounds and
-            // on any live Mod Menu toggle change, plus every 3 frames (~20 Hz) for
-            // continuous wall/doorway/moving-entity tracking.
-            if (modesChanged || reenabledPerSource ||
+        if (wantOcclusion || rtAudioEnabled || rtAudioChanged) {
+            // RT Audio (Beta) traces real per-source reflection paths and publishes the
+            // reflected source position to FMOD's normal 3D spatializer. Update at ~20 Hz,
+            // on toggles, and immediately for newly attached positioned channels.
+            if (modesChanged || reenabledPerSource || rtAudioChanged ||
                 audio::FmodSourceOcclusion::hasPendingInitialOcclusion() ||
                 (frame % 3U) == 0U) {
                 const auto config =
                     FeatureState::instance().applyTo(spr::SoundPhysicsConfig{});
-                audio::FmodSourceOcclusion::update(world_, config, occModes);
+                audio::FmodSourceOcclusion::update(
+                    world_, config, occModes, rtAudioEnabled);
             }
         } else if (modesChanged) {
             // All occlusion modes toggled off: restore bit-exact unity direct gain and
             // open filter immediately without detaching live 3D channels.
             audio::FmodSourceOcclusion::clearOcclusionTargets();
+        }
+        wasRtAudioActive_ = rtAudioEnabled;
+
+        // RT Audio direction telemetry is deliberately throttled to one line per five
+        // seconds (plus toggle edges). It distinguishes traced reflections, positions
+        // actually forwarded to FMOD, and the reflected point in the current listener
+        // frame so device logs can verify whether turning changes the heard direction.
+        if (rtAudioChanged || (rtAudioEnabled && (frame % 300U) == 0U)) {
+            const auto rt = audio::FmodSourceOcclusion::status();
+            const auto pose = audio::FmodSourceTap::listenerPose();
+            audio::hrtf::RelativePosition relative{};
+            const bool relativeValid = rt.rtReflectedEvaluations > 0 &&
+                audio::hrtf::toListenerSpace(
+                    pose, rt.rtLastReflectedX, rt.rtLastReflectedY,
+                    rt.rtLastReflectedZ, relative);
+            SPZR_LOGI("SPZR RT Audio rotation: enabled={}, tracked3D={}, "
+                      "reflectedSources={}, activeRedirects={}, raycasts={}, "
+                      "FMOD-set3D-forwards={}, positionWrites={}, listenerOrientation={}, "
+                      "lastOffset={:.2f}m, reflectedWorld=({:.2f},{:.2f},{:.2f}), "
+                      "listenerRelative=({:.2f},{:.2f},{:.2f})",
+                      rtAudioEnabled, rt.rtTrackedSources, rt.rtReflectedEvaluations,
+                      rt.rtRedirectedSources, rt.rtRaycasts, rt.rtSet3DRedirects,
+                      rt.rtPositionWrites, pose.hasOrientation, rt.rtLastOffsetMeters,
+                      rt.rtLastReflectedX, rt.rtLastReflectedY, rt.rtLastReflectedZ,
+                      relativeValid ? relative.x : 0.0f,
+                      relativeValid ? relative.y : 0.0f,
+                      relativeValid ? relative.z : 0.0f);
         }
 
         // Frame-rate 3D Doppler update + finished-channel slot reaping (zero world
@@ -1238,6 +1566,8 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
     }
 
     if (!inputsValid) {
+        audio::FmodSourceOcclusion::clearRtAudioRedirects();
+        wasRtAudioActive_ = false;
         if (hadValidAcousticInputs_ || regionChanged) {
             hadValidAcousticInputs_ = false;
             hadOcclusionModeSnapshot_ = false;

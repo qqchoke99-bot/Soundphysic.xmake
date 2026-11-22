@@ -77,6 +77,7 @@ private:
     spr::OcclusionModeFlags lastOcclusionModes_{};
     bool hadOcclusionModeSnapshot_ = false;
     bool wasAnyPerSourceActive_ = false;
+    bool wasRtAudioActive_ = false;
     bool hadValidAcousticInputs_ = false;
     // Set once a real room has been published, so a later empty measurement can hold the
     // last good room instead of collapsing to silence.

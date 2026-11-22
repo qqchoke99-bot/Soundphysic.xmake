@@ -53,6 +53,8 @@ struct FakeChannelState {
     bool has3D = false;
     FmodVector pos{};
     FmodVector vel{};
+    float minDistance = 1.0f;
+    float maxDistance = 1.0e7f;
     std::uint32_t setPitchCalls = 0;
 };
 
@@ -181,6 +183,13 @@ extern "C" void fakeFmodSetChannel3D(void* ch, float x, float y, float z,
         s->vel = {vx, vy, vz};
     }
 }
+extern "C" void fakeFmodSetChannel3DMinMaxDistance(void* ch, float minDistance,
+                                                   float maxDistance) {
+    if (auto* s = findOrCreateChannel(ch, true)) {
+        s->minDistance = minDistance;
+        s->maxDistance = maxDistance;
+    }
+}
 extern "C" void fakeFmodResetChannels() {
     for (auto& c : g_channels) c = FakeChannelState{};
     g_finishedBelow = 0;
@@ -297,5 +306,14 @@ extern "C" int fakeGet3DAttributes(void* ch, FmodVector* pos, FmodVector* vel) {
     if (!s || !s->has3D) return 30;
     if (pos) *pos = s->pos;
     if (vel) *vel = s->vel;
+    return 0;
+}
+extern "C" int fakeGet3DMinMaxDistance(void* ch, float* minDistance, float* maxDistance)
+    __asm__("_ZN4FMOD14ChannelControl19get3DMinMaxDistanceEPfS1_");
+extern "C" int fakeGet3DMinMaxDistance(void* ch, float* minDistance, float* maxDistance) {
+    if (!ch || !minDistance || !maxDistance) return 30;
+    const auto* s = findOrCreateChannel(ch, false);
+    *minDistance = s ? s->minDistance : 1.0f;
+    *maxDistance = s ? s->maxDistance : 1.0e7f;
     return 0;
 }

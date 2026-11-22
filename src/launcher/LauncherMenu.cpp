@@ -174,6 +174,7 @@ constexpr const char* kOcclusionId = "spzr_ns.occlusion";
 constexpr const char* kOcclusionVolumeId = "spzr_ns.occlusion_volume";
 constexpr const char* kDopplerId = "spzr_ns.doppler";
 constexpr const char* kRtAudioId = "spzr_ns.rt_audio";
+constexpr const char* kHrtfId = "spzr_ns.hrtf";
 #else
 constexpr const char* kReverbId = "spzr.reverb";
 constexpr const char* kEchoId = "spzr.echo";
@@ -181,6 +182,7 @@ constexpr const char* kOcclusionId = "spzr.occlusion";
 constexpr const char* kOcclusionVolumeId = "spzr.occlusion_volume";
 constexpr const char* kDopplerId = "spzr.doppler";
 constexpr const char* kRtAudioId = "spzr.rt_audio";
+constexpr const char* kHrtfId = "spzr.hrtf";
 #endif
 
 void applyReverb(bool on) {
@@ -207,6 +209,10 @@ void applyRtAudio(bool on) {
     sprbedrock::bedrock::FeatureState::instance().setRtAudio(on);
     SPZR_LOGI("feature toggle: {} = {}", kRtAudioId, on);
 }
+void applyHrtf(bool on) {
+    sprbedrock::bedrock::FeatureState::instance().setHrtf(on);
+    SPZR_LOGI("feature toggle: {} = {}", kHrtfId, on);
+}
 
 void applyOcclusionConfig(std::string_view key, bool on) {
     auto& state = sprbedrock::bedrock::FeatureState::instance();
@@ -219,7 +225,7 @@ void applyOcclusionConfig(std::string_view key, bool on) {
     }
 }
 
-constexpr std::array<CardSpec, 6> kCards{{
+constexpr std::array<CardSpec, 7> kCards{{
     {kReverbId, "Reverb", "SPR room reverb feature toggle.", true, false,
      &applyReverb, nullptr},
     {kEchoId, "Echo", "SPR reflected-echo feature toggle.", true, false,
@@ -240,6 +246,10 @@ constexpr std::array<CardSpec, 6> kCards{{
      "early reflections, so reverb starts when the first reflection arrives instead "
      "of instantly. Changes how the mix sounds - off by default.", false,
      false, &applyRtAudio, nullptr},
+    {kHrtfId, "HRTF (Beta)",
+     "Beta: binaural spatial audio for positioned 3D game sounds. Requires OpenAL "
+     "Soft HRTF support; unpositioned sounds retain their original FMOD path.", false,
+     false, &applyHrtf, nullptr},
 }};
 
 #if defined(SPZR_NEWER_SUPPORT)
@@ -373,6 +383,8 @@ bool configValue(std::string_view moduleId, std::string_view key, bool fallback)
     if ((moduleId == kDopplerId || moduleId == "spzr.doppler") && key.empty()) return snap.doppler;
     if ((moduleId == kEchoId || moduleId == "spzr.echo") && key.empty()) return snap.echo;
     if ((moduleId == kReverbId || moduleId == "spzr.reverb") && key.empty()) return snap.reverb;
+    if ((moduleId == kHrtfId || moduleId == "spzr.hrtf" ||
+         moduleId == "spzr_ns.hrtf") && key.empty()) return snap.hrtf;
     return fallback;
 }
 

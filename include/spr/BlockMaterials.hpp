@@ -144,6 +144,75 @@ inline bool lookup(std::string_view name, const Entry (&table)[N], MaterialAcous
 
 } // namespace detail
 
+struct BlockEntry {
+    std::string_view id;
+    MaterialAcoustics value;
+};
+
+// BAR (Block, Absorption, Reflectivity): explicit vanilla block-ID profiles for
+// upstream's block-specific defaults and common blocks with an unambiguous SPR
+// sound-type mapping. Unknown IDs must not be guessed into a material category.
+inline constexpr BlockEntry kBlockAcousticsTable[] = {
+    {"stone", {1.50f, 1.0f, false, false}},
+    {"deepslate", {1.50f, 1.0f, false, false}},
+    {"tuff", {1.50f, 1.0f, false, false}},
+    {"basalt", {1.50f, 1.0f, false, false}},
+    {"calcite", {1.50f, 1.0f, false, false}},
+    {"glass", {0.75f, 0.1f, false, false}},
+    {"glass_pane", {0.75f, 0.1f, false, false}},
+    {"wool", {0.10f, 1.5f, true, false}},
+    {"wood", {0.40f, 1.0f, false, false}},
+    {"oak_planks", {0.40f, 1.0f, false, false}},
+    {"oak_log", {0.40f, 1.0f, false, false}},
+    {"spruce_planks", {0.40f, 1.0f, false, false}},
+    {"birch_planks", {0.40f, 1.0f, false, false}},
+    {"sand", {0.20f, 1.0f, true, false}},
+    {"gravel", {0.30f, 1.0f, true, false}},
+    {"snow", {0.15f, 0.1f, true, false}},
+    {"powder_snow", {0.50f, 0.1f, true, false}},
+    {"honey_block", {0.10f, 0.5f, true, false}},
+    {"moss_block", {0.10f, 0.75f, true, false}},
+    {"moss_carpet", {0.10f, 0.1f, true, false}},
+    {"copper_block", {1.25f, 1.0f, false, false}},
+    {"netherrack", {1.10f, 1.0f, false, false}},
+    {"chain", {1.25f, 0.0f, false, false}},
+    {"ladder", {0.40f, 0.0f, true, false}},
+    {"scaffolding", {0.50f, 0.0f, true, false}},
+    {"vine", {0.50f, 0.0f, true, false}},
+    {"weeping_vines", {0.50f, 0.0f, true, false}},
+    {"twisting_vines", {0.50f, 0.0f, true, false}},
+    {"sweet_berry_bush", {0.50f, 0.0f, true, false}},
+    {"glow_lichen", {0.50f, 0.0f, true, false}},
+    {"pointed_dripstone", {0.50f, 0.0f, true, false}},
+    {"small_dripleaf", {0.50f, 0.0f, true, false}},
+    {"spore_blossom", {0.50f, 0.0f, true, false}},
+    {"lily_pad", {0.50f, 0.0f, true, false}},
+    {"water", {0.75f, 0.25f, false, true}},
+    {"lava", {0.50f, 0.75f, false, true}},
+    {"jukebox", {0.40f, 0.0f, true, false}},
+};
+
+// Exact vanilla block-ID lookup. Accepts `stone` or `minecraft:stone`; custom
+// namespaces and unknown IDs fall back to the ordinary-block defaults.
+inline bool blockAcoustics(std::string_view identifier, MaterialAcoustics* out) noexcept {
+    if (out == nullptr) return false;
+    constexpr std::string_view vanilla = "minecraft:";
+    if (identifier.starts_with(vanilla)) {
+        identifier.remove_prefix(vanilla.size());
+    } else if (identifier.find(':') != std::string_view::npos) {
+        *out = MaterialAcoustics{kDefaultReflectivity, kDefaultAbsorption, false, false};
+        return false;
+    }
+    for (const BlockEntry& entry : kBlockAcousticsTable) {
+        if (detail::nameEquals(entry.id, identifier)) {
+            *out = entry.value;
+            return true;
+        }
+    }
+    *out = MaterialAcoustics{kDefaultReflectivity, kDefaultAbsorption, false, false};
+    return false;
+}
+
 // Looks up a material by sound-type name (upstream's key). The reflectivity table is
 // consulted first because it covers every material the occlusion table does; the
 // occlusion table then overrides the occlusion factor where upstream overrides it.

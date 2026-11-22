@@ -95,6 +95,9 @@ struct SourceSlot {
     std::uint64_t lastSeenBlock = 0;
     spr::AcousticResult acoustics{};
     bool hasAcoustics = false;
+    float hrtfX = 0.0f, hrtfY = 0.0f, hrtfZ = 0.0f;
+    float hrtfMinDistance = 1.0f, hrtfMaxDistance = 1.0e7f;
+    bool hasHrtfPosition = false;
     bool retired = false;
 };
 
@@ -115,9 +118,323 @@ std::atomic<int> g_rate{0};
 
 constexpr std::size_t kMaxFreeBuffers = 64;
 constexpr ALint kMaxQueuedPerSource = 8;
+// Loopback HRTF convolution in the vendored OpenAL Soft profile measured about
+// 9.5 dB below a dry equal-energy reference at one unit. This ~9.54 dB makeup gain
+// restores broadband level; the master bridge's soft limiter remains the peak guard.
+constexpr float kHrtfLoudnessCompensation = 3.0f;
 
 std::vector<short> g_pcm;
 std::vector<ALuint> g_freeBuffers;
+
+struct HrtfSubmission {
+    std::uint32_t channelId = 0;
+    int frames = 0;
+    float gain = 1.0f;
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    float minDistance = 1.0f, maxDistance = 1.0e7f;
+    std::array<float, PushSourceRenderer::kMaxFrames> mono{};
+};
+std::array<HrtfSubmission, PushSourceRenderer::kBatchSlots> g_hrtfPending{};
+std::size_t g_hrtfPendingCount = 0;
+
+// Separate loopback device for binaural direct audio. Keeping it separate from the
+// existing EFX context lets the master bridge apply its wet permission/tail envelope
+// without attenuating or accidentally reverb-processing the HRTF dry return.
+class OpenAlHrtfRenderer final {
+public:
+    using OpenLoopbackFn = ALCdevice* (*)(const ALCchar*);
+    using FormatSupportedFn = ALCboolean (*)(ALCdevice*, ALCsizei, ALCenum, ALCenum);
+    using RenderSamplesFn = void (*)(ALCdevice*, ALCvoid*, ALCsizei);
+
+    bool initialize(int rate) noexcept {
+        if (ready()) return true;
+        if (rate < 8000 || rate > 192000 ||
+            alcIsExtensionPresent(nullptr, "ALC_SOFT_loopback") != ALC_TRUE) return false;
+        auto openLoopback = reinterpret_cast<OpenLoopbackFn>(
+            alcGetProcAddress(nullptr, "alcLoopbackOpenDeviceSOFT"));
+        if (openLoopback == nullptr) return false;
+        device_ = openLoopback(nullptr);
+        if (device_ == nullptr) return false;
+        auto supports = reinterpret_cast<FormatSupportedFn>(
+            alcGetProcAddress(device_, "alcIsRenderFormatSupportedSOFT"));
+        render_ = reinterpret_cast<RenderSamplesFn>(
+            alcGetProcAddress(device_, "alcRenderSamplesSOFT"));
+        if (supports == nullptr || render_ == nullptr ||
+            alcIsExtensionPresent(device_, "ALC_SOFT_HRTF") != ALC_TRUE ||
+            supports(device_, rate, ALC_STEREO_SOFT, ALC_FLOAT_SOFT) != ALC_TRUE) {
+            shutdown();
+            return false;
+        }
+        const ALCint attributes[] = {
+            ALC_FORMAT_CHANNELS_SOFT, ALC_STEREO_SOFT,
+            ALC_FORMAT_TYPE_SOFT, ALC_FLOAT_SOFT,
+            ALC_FREQUENCY, rate,
+            ALC_HRTF_SOFT, ALC_TRUE,
+            0
+        };
+        context_ = alcCreateContext(device_, attributes);
+        if (context_ == nullptr) {
+            shutdown();
+            return false;
+        }
+        ALCcontext* previous = alcGetCurrentContext();
+        if (!alcMakeContextCurrent(context_)) {
+            shutdown();
+            return false;
+        }
+        ALCint status = ALC_HRTF_DISABLED_SOFT;
+        alcGetIntegerv(device_, ALC_HRTF_STATUS_SOFT, 1, &status);
+        const bool hrtfActive = status == ALC_HRTF_ENABLED_SOFT ||
+                                status == ALC_HRTF_HEADPHONES_DETECTED_SOFT;
+        alcMakeContextCurrent(previous);
+        if (!hrtfActive || alcGetError(device_) != ALC_NO_ERROR) {
+            shutdown();
+            return false;
+        }
+        rate_ = rate;
+        pcm_.assign(PushSourceRenderer::kMaxFrames, 0);
+        freeBuffers_.reserve(PushSourceRenderer::kMaxSources * 2);
+        byChannel_.reserve(PushSourceRenderer::kMaxSources);
+        return true;
+    }
+
+    bool ready() const noexcept { return device_ != nullptr && context_ != nullptr && render_ != nullptr; }
+
+    void render(const HrtfSubmission* submissions, std::size_t count, float* output,
+                int frames, bool enabled) noexcept {
+        if (output == nullptr || frames <= 0) return;
+        const std::size_t outputSamples = static_cast<std::size_t>(frames) * 2u;
+        std::fill_n(output, outputSamples, 0.0f);
+        if (!ready()) return;
+        ALCcontext* previous = alcGetCurrentContext();
+        if (!alcMakeContextCurrent(context_)) return;
+        if (!enabled) {
+            for (auto& slot : slots_) {
+                if (slot.source != 0) clearSlot(slot);
+            }
+            alcMakeContextCurrent(previous);
+            return;
+        }
+
+        ++frame_;
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto& input = submissions[i];
+            if (input.channelId == 0 || input.frames <= 0 ||
+                !std::isfinite(input.x) || !std::isfinite(input.y) ||
+                !std::isfinite(input.z)) continue;
+            Slot* slot = findOrCreate(input.channelId);
+            if (slot == nullptr || !createSource(*slot)) continue;
+            unqueue(*slot);
+            ALint queued = 0;
+            alGetSourcei(slot->source, AL_BUFFERS_QUEUED, &queued);
+            const int sampleFrames = std::min(input.frames, PushSourceRenderer::kMaxFrames);
+            if (queued < 4 && sampleFrames > 0) {
+                const float gain = std::isfinite(input.gain)
+                    ? std::clamp(input.gain, 0.0f, 4.0f) : 0.0f;
+                for (int f = 0; f < sampleFrames; ++f) {
+                    const float v = std::isfinite(input.mono[static_cast<std::size_t>(f)])
+                        ? std::clamp(input.mono[static_cast<std::size_t>(f)] * gain, -1.0f, 1.0f)
+                        : 0.0f;
+                    pcm_[static_cast<std::size_t>(f)] = static_cast<short>(v * 32767.0f);
+                }
+                const ALuint buffer = acquire();
+                if (buffer != 0) {
+                    alBufferData(buffer, AL_FORMAT_MONO16, pcm_.data(),
+                                 static_cast<ALsizei>(sampleFrames * sizeof(short)), rate_);
+                    alSourceQueueBuffers(slot->source, 1, &buffer);
+                    if (alGetError() != AL_NO_ERROR) recycle(buffer);
+                }
+            }
+            alSourcef(slot->source, AL_REFERENCE_DISTANCE, input.minDistance);
+            alSourcef(slot->source, AL_MAX_DISTANCE, input.maxDistance);
+            alSource3f(slot->source, AL_POSITION, input.x, input.y, input.z);
+            ALint state = 0;
+            alGetSourcei(slot->source, AL_SOURCE_STATE, &state);
+            if (state != AL_PLAYING) alSourcePlay(slot->source);
+            slot->lastTouched = frame_;
+        }
+
+        render_(device_, output, frames);
+        // AL_GAIN is constrained by AL_MAX_GAIN (default 1.0 on OpenAL Soft), so
+        // loudness makeup must be applied to the float loopback return, not the source.
+        for (std::size_t i = 0; i < outputSamples; ++i) output[i] *= kHrtfLoudnessCompensation;
+        for (auto& slot : slots_) {
+            if (slot.source != 0 && frame_ - slot.lastTouched > 120) clearSlot(slot);
+        }
+        if (alGetError() != AL_NO_ERROR || alcGetError(device_) != ALC_NO_ERROR)
+            std::fill_n(output, outputSamples, 0.0f);
+        alcMakeContextCurrent(previous);
+    }
+
+    void retire(std::uint32_t channelId) noexcept {
+        if (!ready() || channelId == 0) return;
+        ALCcontext* previous = alcGetCurrentContext();
+        if (!alcMakeContextCurrent(context_)) return;
+        const auto it = byChannel_.find(channelId);
+        if (it != byChannel_.end() && it->second < slots_.size()) {
+            clearSlot(slots_[it->second]);
+        }
+        alcMakeContextCurrent(previous);
+    }
+
+    void shutdown() noexcept {
+        const ALCcontext* previous = alcGetCurrentContext();
+        if (context_ && previous != context_) alcMakeContextCurrent(context_);
+        for (auto& slot : slots_) if (slot.source != 0) clearSlot(slot);
+        if (!freeBuffers_.empty())
+            alDeleteBuffers(static_cast<ALsizei>(freeBuffers_.size()), freeBuffers_.data());
+        freeBuffers_.clear();
+        slots_.fill(Slot{});
+        byChannel_.clear();
+        pcm_.clear();
+        if (context_) {
+            if (alcGetCurrentContext() == context_)
+                alcMakeContextCurrent(previous == context_ ? nullptr : const_cast<ALCcontext*>(previous));
+            alcDestroyContext(context_);
+        }
+        context_ = nullptr;
+        if (device_) alcCloseDevice(device_);
+        device_ = nullptr;
+        render_ = nullptr;
+        rate_ = 0;
+        frame_ = 0;
+    }
+
+private:
+    struct Slot {
+        std::uint32_t channelId = 0;
+        ALuint source = 0;
+        std::uint64_t lastTouched = 0;
+    };
+
+    ALuint acquire() noexcept {
+        if (!freeBuffers_.empty()) {
+            const ALuint result = freeBuffers_.back();
+            freeBuffers_.pop_back();
+            return result;
+        }
+        ALuint result = 0;
+        alGenBuffers(1, &result);
+        return result;
+    }
+
+    void recycle(ALuint buffer) noexcept {
+        if (buffer == 0) return;
+        if (freeBuffers_.size() < PushSourceRenderer::kMaxSources * 2) freeBuffers_.push_back(buffer);
+        else alDeleteBuffers(1, &buffer);
+    }
+
+    void unqueue(Slot& slot) noexcept {
+        if (slot.source == 0) return;
+        ALint processed = 0;
+        alGetSourcei(slot.source, AL_BUFFERS_PROCESSED, &processed);
+        while (processed-- > 0) {
+            ALuint buffer = 0;
+            alSourceUnqueueBuffers(slot.source, 1, &buffer);
+            recycle(buffer);
+        }
+    }
+
+    Slot* findOrCreate(std::uint32_t channelId) noexcept {
+        auto it = byChannel_.find(channelId);
+        if (it != byChannel_.end()) {
+            if (it->second < slots_.size() && slots_[it->second].channelId == channelId)
+                return &slots_[it->second];
+            byChannel_.erase(it);
+        }
+        for (std::size_t i = 0; i < slots_.size(); ++i) {
+            if (slots_[i].channelId != 0) continue;
+            slots_[i] = Slot{};
+            slots_[i].channelId = channelId;
+            byChannel_[channelId] = i;
+            return &slots_[i];
+        }
+        return nullptr;
+    }
+
+    bool createSource(Slot& slot) noexcept {
+        if (slot.source != 0) return true;
+        alGenSources(1, &slot.source);
+        if (slot.source == 0) return false;
+        alSourcei(slot.source, AL_SOURCE_RELATIVE, AL_TRUE);
+        // This tap precedes FMOD's spatial panner/attenuation. Keep OpenAL's inverse
+        // distance model, but publish each channel's FMOD min/max range so its
+        // reference distance and far clamp match the original source instead of using
+        // a hard-coded one-unit reference for every sound.
+        alSourcef(slot.source, AL_ROLLOFF_FACTOR, 1.0f);
+        alSourcef(slot.source, AL_REFERENCE_DISTANCE, 1.0f);
+        alSourcef(slot.source, AL_MAX_DISTANCE, 1.0e7f);
+        alSourcef(slot.source, AL_GAIN, 1.0f);
+        return alGetError() == AL_NO_ERROR;
+    }
+
+    void clearSlot(Slot& slot) noexcept {
+        if (slot.channelId != 0) {
+            const auto it = byChannel_.find(slot.channelId);
+            const auto index = static_cast<std::size_t>(&slot - slots_.data());
+            if (it != byChannel_.end() && it->second == index) byChannel_.erase(it);
+        }
+        if (slot.source != 0) {
+            alSourceStop(slot.source);
+            ALint queued = 0;
+            alGetSourcei(slot.source, AL_BUFFERS_QUEUED, &queued);
+            while (queued-- > 0) {
+                ALuint buffer = 0;
+                alSourceUnqueueBuffers(slot.source, 1, &buffer);
+                recycle(buffer);
+            }
+            alDeleteSources(1, &slot.source);
+        }
+        slot = Slot{};
+    }
+
+    ALCdevice* device_ = nullptr;
+    ALCcontext* context_ = nullptr;
+    RenderSamplesFn render_ = nullptr;
+    int rate_ = 0;
+    std::uint64_t frame_ = 0;
+    std::array<Slot, PushSourceRenderer::kMaxSources> slots_{};
+    std::unordered_map<std::uint32_t, std::size_t> byChannel_;
+    std::vector<ALuint> freeBuffers_;
+    std::vector<short> pcm_;
+};
+
+OpenAlHrtfRenderer g_hrtfRenderer;
+std::atomic<bool> g_hrtfRequested{false};
+std::atomic<bool> g_hrtfAvailable{false};
+
+bool appendHrtfSubmission(const PushSourceRenderer::Block& block) noexcept {
+    if (!g_hrtfRequested.load(std::memory_order_acquire) ||
+        g_hrtfPendingCount >= g_hrtfPending.size()) return false;
+    HrtfSubmission& submission = g_hrtfPending[g_hrtfPendingCount];
+    {
+        std::lock_guard<std::mutex> lock(g_mapMutex);
+        const auto it = g_byChannel.find(block.channelId);
+        if (it == g_byChannel.end() || it->second >= g_slots.size()) return false;
+        const SourceSlot& slot = g_slots[it->second];
+        if (!slot.inUse || slot.retired || !slot.hasHrtfPosition) return false;
+        submission.x = slot.hrtfX;
+        submission.y = slot.hrtfY;
+        submission.z = slot.hrtfZ;
+        submission.minDistance = slot.hrtfMinDistance;
+        submission.maxDistance = slot.hrtfMaxDistance;
+    }
+    submission.channelId = block.channelId;
+    submission.frames = std::clamp(block.frames, 0, PushSourceRenderer::kMaxFrames);
+    submission.gain = block.gain;
+    std::copy_n(block.mono.begin(), static_cast<std::size_t>(submission.frames),
+                submission.mono.begin());
+    ++g_hrtfPendingCount;
+    return true;
+}
+
+void renderHrtfPending(float* output, int frames) noexcept {
+    std::array<float, PushSourceRenderer::kMaxFrames * PushSourceRenderer::kChannels> scratch{};
+    float* destination = output != nullptr ? output : scratch.data();
+    g_hrtfRenderer.render(g_hrtfPending.data(), g_hrtfPendingCount, destination,
+                          frames, PushSourceRenderer::hrtfEnabled());
+    g_hrtfPendingCount = 0;
+}
 
 void recycleBuffer(ALuint buf) noexcept {
     if (buf == 0) return;
@@ -275,7 +592,9 @@ void sweepRetiredAndFinished(ALuint reverbSlot, ALuint echoSlot, bool muteAll) n
         }
         if (!active) continue;
         if (doDestroy) {
+            const std::uint32_t retiredChannelId = slot.channelId;
             destroy(slot);
+            g_hrtfRenderer.retire(retiredChannelId);
             std::lock_guard<std::mutex> lock(g_mapMutex);
             slot.inUse = false;
             slot.retired = false;
@@ -333,6 +652,15 @@ bool PushSourceRenderer::start(int sampleRate) noexcept {
     if (alcGetCurrentContext() == nullptr) return false;
 
     g_batch.reset();
+    g_hrtfPendingCount = 0;
+    g_hrtfRequested.store(false, std::memory_order_release);
+    const bool hrtfReady = g_hrtfRenderer.initialize(sampleRate);
+    g_hrtfAvailable.store(hrtfReady, std::memory_order_release);
+    if (hrtfReady) {
+        SPZR_LOGI("OpenAL Soft HRTF loopback initialized (rate={} Hz)", sampleRate);
+    } else {
+        SPZR_LOGI("OpenAL Soft HRTF unavailable; direct channels remain on FMOD dry path");
+    }
     g_submitted.store(0, std::memory_order_relaxed);
     g_rendered.store(0, std::memory_order_relaxed);
     g_dropped.store(0, std::memory_order_relaxed);
@@ -361,6 +689,10 @@ bool PushSourceRenderer::running() noexcept {
 
 void PushSourceRenderer::stop() noexcept {
     if (!g_running.exchange(false, std::memory_order_acq_rel)) return;
+    g_hrtfRequested.store(false, std::memory_order_release);
+    g_hrtfAvailable.store(false, std::memory_order_release);
+    g_hrtfRenderer.shutdown();
+    g_hrtfPendingCount = 0;
     std::vector<SourceSlot> retiring;
     {
         std::lock_guard<std::mutex> lock(g_mapMutex);
@@ -427,6 +759,52 @@ void PushSourceRenderer::publishChannelAcoustics(std::uint32_t channelId,
     slot->hasAcoustics = true;
 }
 
+bool PushSourceRenderer::publishChannelHrtfPosition(std::uint32_t channelId,
+                                                   float x, float y, float z,
+                                                   float minDistance,
+                                                   float maxDistance) noexcept {
+    if (!g_running.load(std::memory_order_acquire) || channelId == 0 ||
+        !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+        !std::isfinite(minDistance) || !std::isfinite(maxDistance) ||
+        minDistance <= 1.0e-4f || maxDistance < minDistance) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_mapMutex);
+    SourceSlot* slot = claimOrFindLocked(channelId);
+    if (slot == nullptr) return false;
+    slot->hrtfX = std::clamp(x, -1.0e7f, 1.0e7f);
+    slot->hrtfY = std::clamp(y, -1.0e7f, 1.0e7f);
+    slot->hrtfZ = std::clamp(z, -1.0e7f, 1.0e7f);
+    slot->hrtfMinDistance = std::clamp(minDistance, 1.0e-3f, 1.0e7f);
+    slot->hrtfMaxDistance = std::clamp(maxDistance, slot->hrtfMinDistance, 1.0e7f);
+    slot->hasHrtfPosition = true;
+    return true;
+}
+
+void PushSourceRenderer::clearChannelHrtfPosition(std::uint32_t channelId) noexcept {
+    if (channelId == 0) return;
+    std::lock_guard<std::mutex> lock(g_mapMutex);
+    const auto it = g_byChannel.find(channelId);
+    if (it == g_byChannel.end() || it->second >= g_slots.size()) return;
+    g_slots[it->second].hasHrtfPosition = false;
+}
+
+bool PushSourceRenderer::setHrtfEnabled(bool enabled) noexcept {
+    const bool canEnable = enabled && g_running.load(std::memory_order_acquire) &&
+        g_hrtfAvailable.load(std::memory_order_acquire);
+    g_hrtfRequested.store(canEnable, std::memory_order_release);
+    return !enabled || canEnable;
+}
+
+bool PushSourceRenderer::hrtfEnabled() noexcept {
+    return g_hrtfRequested.load(std::memory_order_acquire) &&
+           g_hrtfAvailable.load(std::memory_order_acquire);
+}
+
+bool PushSourceRenderer::hrtfAvailable() noexcept {
+    return g_hrtfAvailable.load(std::memory_order_acquire);
+}
+
 void PushSourceRenderer::retire(std::uint32_t channelId) noexcept {
     std::lock_guard<std::mutex> lock(g_mapMutex);
     const auto it = g_byChannel.find(channelId);
@@ -446,8 +824,9 @@ void PushSourceRenderer::pump(float* out, int frames) noexcept {
 
 void PushSourceRenderer::pumpGated(float* out, int frames, bool allowInput,
                                    bool reverbEnabled, bool echoEnabled,
-                                   float reverbScale) noexcept {
+                                   float reverbScale, float* hrtfOut) noexcept {
     if (!g_running.load(std::memory_order_acquire) || out == nullptr || frames <= 0) return;
+    g_hrtfPendingCount = 0;
     const ALuint reverbSlot = OpenAlSoftEfx::sharedReverbSlot();
     const ALuint echoSlot = OpenAlSoftEfx::sharedEchoSlot();
 
@@ -455,11 +834,13 @@ void PushSourceRenderer::pumpGated(float* out, int frames, bool allowInput,
     // mute every per-source send filter so zero new signal reaches the shared EFX
     // slots, and leave any already-running effect tail untouched to decay naturally.
     if (!allowInput || (!reverbEnabled && !echoEnabled)) {
-        while (g_batch.consumer() != nullptr) {
+        while (Block* block = g_batch.consumer()) {
+            appendHrtfSubmission(*block);
             g_suppressed.fetch_add(1, std::memory_order_relaxed);
             g_batch.release();
         }
         sweepRetiredAndFinished(reverbSlot, echoSlot, true);
+        renderHrtfPending(hrtfOut, frames);
         return;
     }
 
@@ -467,6 +848,7 @@ void PushSourceRenderer::pumpGated(float* out, int frames, bool allowInput,
 
     const int maxFrames = std::min(frames, kMaxFrames);
     while (Block* block = g_batch.consumer()) {
+        appendHrtfSubmission(*block);
         SourceSlot* slot = nullptr;
         spr::AcousticResult acoustics{};
         bool have = false;
@@ -548,6 +930,7 @@ void PushSourceRenderer::pumpGated(float* out, int frames, bool allowInput,
         g_rendered.fetch_add(1, std::memory_order_relaxed);
         g_batch.release();
     }
+    renderHrtfPending(hrtfOut, frames);
 }
 
 PushSourceRenderer::Status PushSourceRenderer::status() noexcept {

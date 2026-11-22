@@ -1,5 +1,5 @@
 // Comprehensive core stability, concurrency, NaN-immunity & lifecycle regression test
-// for 0.1.9.8-spp-stage1:
+// for 0.2.0.0:
 //  1. Clean 5-module lineup verification: Reverb, Echo, Occlusion, Occlusion Volume,
 //     and Doppler Effect only (zero Water Drowning or PitchFollower remnants).
 //  2. FmodSourceOcclusion 2-pole IIR lowpass + volume + DSP Doppler NaN/Inf/subnormal
@@ -150,9 +150,12 @@ void testOcclusionAndDopplerNanImmunity(const FmodFns& fmod) {
 
     WallWorld wall;
     spr::SoundPhysicsConfig cfg;
-    cfg.soundOcclusion = true;
+    // Exercise NaN recovery through the lowpass, volume, and Doppler DSP without
+    // adding broadband material transmission's intentionally very low wall gain.
+    cfg.soundOcclusion = false;
     cfg.occlusionLowpass = true;
     cfg.occlusionVolume = 0.35f;
+    cfg.blockAbsorption = 0.1f; // keep the recovery tone audible while exercising the IIR path
     const spr::OcclusionModeFlags allOn{true, true, true, true};
 
     audio::FmodSourceOcclusion::setListenerKinematics({0.0, 64.5, 0.0}, {0.0, 0.0, 0.0}, 1.0);

@@ -19,6 +19,7 @@
 
 #include "audio/DopplerMath.hpp"
 #include "audio/FmodSourceOcclusion.hpp"
+#include "audio/HrtfSpatializer.hpp"
 #include "audio/FmodSourceTap.hpp"
 #include "bedrock/FeatureState.hpp"
 #include "spr/AcousticEvaluator.hpp"
@@ -128,6 +129,18 @@ struct VoxelWorld final : spr::IBlockWorld {
     }
 };
 
+struct VisibleRayWorld final : spr::IBlockWorld {
+    RayHit raycast(Vec3 from, Vec3 to, const BlockPos* ignore) const noexcept override {
+        if (ignore == nullptr) return {};
+        (void)to;
+        return {true, from + Vec3{4.0, 3.0, 2.0}, {0.0, 1.0, 0.0}, {100, 100, 100}};
+    }
+    float occlusion(BlockPos) const noexcept override { return 0.0f; }
+    float reflectivity(BlockPos) const noexcept override { return 0.8f; }
+    bool sturdyFace(BlockPos, Vec3) const noexcept override { return true; }
+    bool water(BlockPos) const noexcept override { return false; }
+};
+
 struct FakeFmodApi {
     void* lib = nullptr;
     void* (*system)() = nullptr;
@@ -200,9 +213,9 @@ DualToneResponse measureChannelResponse(FakeFmodApi& fmod, void* ch,
     // so the measurement must run past the settle point or it captures the ramp itself.
     // Each case here re-targets an already-attached channel from its previous value, so
     // the settle distance differs per mode (a volume-only change is a small gain step, a
-    // full open transition starts at the deepest state). 48 blocks of 512 frames at
-    // 24 kHz = 1.02 s, ~9x the slowest tau, so every case measures steady state.
-    constexpr int kBlocks = 48;
+    // full open transition starts at the deepest state). 120 blocks of 512 frames at
+    // 24 kHz = 2.56 s, over 20x the slowest tau, allowing targets and filter state to settle.
+    constexpr int kBlocks = 120;
 
     std::vector<float> in(kMixBlock * 2u);
     std::vector<float> out(kMixBlock * 2u);
@@ -256,6 +269,51 @@ double ratioDb(double g) {
     return 20.0 * std::log10(std::max(g, 1.0e-9));
 }
 
+void testRtAudioRayRedirect(FakeFmodApi& fmod) {
+    audio::FmodSourceOcclusion::stop();
+    VisibleRayWorld world;
+    SoundPhysicsConfig config{};
+    config.environmentEvaluationRayCount = 12;
+    config.environmentEvaluationRayBounces = 2;
+    config.soundOcclusion = false;
+    config.occlusionLowpass = false;
+    config.redirectNonOccludedSounds = false;
+
+    void* const channel = reinterpret_cast<void*>(0x2f00u);
+    expect(audio::FmodSourceOcclusion::attach(fmod.system(), channel),
+           "attach RT Audio reflection test channel");
+    audio::FmodSourceOcclusion::setListenerKinematics({1.5, 65.62, 0.5}, {}, 10.0);
+    audio::FmodSourceOcclusion::setSourceKinematics(
+        channel, {9.5, 65.0, 0.5}, {}, false, 10.0);
+
+    const OcclusionModeFlags noOcclusion{false, false, false, false};
+    audio::FmodSourceOcclusion::update(world, config, noOcclusion,
+                                       /*rayDirectionEnabled=*/true);
+    float rx = 0.0f, ry = 0.0f, rz = 0.0f;
+    const bool redirected =
+        audio::FmodSourceOcclusion::rtAudioRedirectPosition(channel, rx, ry, rz);
+    expect(redirected && std::isfinite(rx) && std::isfinite(ry) && std::isfinite(rz),
+           "RT Audio traces a real reflected source position with occlusion features off");
+    expect(std::abs(rx - 9.5f) > 0.01f || std::abs(ry - 65.0f) > 0.01f ||
+               std::abs(rz - 0.5f) > 0.01f,
+           "ray-cast reflection changes the world-space position sent to FMOD spatialization");
+    const auto active = audio::FmodSourceOcclusion::status();
+    expect(active.rtTrackedSources == 1 && active.rtRedirectedSources == 1 &&
+               active.rtRaycasts > 0 && active.rtReflectedEvaluations > 0 &&
+               active.rtLastOffsetMeters > 0.01f,
+           "RT Audio diagnostics count a live reflected source and its measured offset");
+    expect(active.rtSet3DRedirects == 1,
+           "RT Audio diagnostics confirm the reflected pose was requested for FMOD forwarding");
+
+    audio::FmodSourceOcclusion::update(world, config, noOcclusion,
+                                       /*rayDirectionEnabled=*/false);
+    expect(!audio::FmodSourceOcclusion::rtAudioRedirectPosition(channel, rx, ry, rz),
+           "turning RT Audio off clears its redirect so original FMOD positioning resumes");
+    expect(audio::FmodSourceOcclusion::status().rtRedirectedSources == 0,
+           "RT Audio diagnostics report zero active redirects after toggle-off");
+    audio::FmodSourceOcclusion::stop();
+}
+
 void testAllEightOcclusionModes(FakeFmodApi& fmod) {
     fmod.resetChannels();
     fmod.setSampleRate(kAndroidRate);
@@ -289,8 +347,8 @@ void testAllEightOcclusionModes(FakeFmodApi& fmod) {
     const auto allOn = measureChannelResponse(
         fmod, ch, oneWall, true, true, true, true, ear, behindWall);
     const double allOnHfDropDb = ratioDb(allOn.highGain / std::max(1.0e-9, allOn.lowGain));
-    expect(allOn.lowGain > 0.22 && allOn.lowGain < 0.36,
-           "ALL ON: 1-wall direct body attenuated to ~0.30 (-10.5 dB)");
+    expect(allOn.lowGain > 0.045 && allOn.lowGain < 0.065,
+           "ALL ON: 1-wall transmission plus Occlusion Volume is ~0.052 (-25.7 dB)");
     expect(allOnHfDropDb <= -18.0,
            "ALL ON: 2-pole wall lowpass muffles 5.2 kHz by >= 18 dB relative to 220 Hz");
 
@@ -298,31 +356,31 @@ void testAllEightOcclusionModes(FakeFmodApi& fmod) {
     const auto noVol = measureChannelResponse(
         fmod, ch, oneWall, true, true, true, false, ear, behindWall);
     const double noVolHfDropDb = ratioDb(noVol.highGain / std::max(1.0e-9, noVol.lowGain));
-    expect(noVol.lowGain > 0.70 && noVol.lowGain < 0.84 && noVol.lowGain > allOn.lowGain * 2.1,
-           "OccVolume=OFF restores body loudness while keeping Sound Occlusion attenuation");
+    expect(noVol.lowGain > 0.12 && noVol.lowGain < 0.15 && noVol.lowGain > allOn.lowGain * 2.1,
+           "OccVolume=OFF removes its extra scale while retaining material transmission loss");
     expect(noVolHfDropDb <= -18.0,
            "OccVolume=OFF preserves full 2-pole lowpass wall muffling");
 
     // 3. Occlusion=ON, SoundOcc=ON, Lowpass=OFF, OccVolume=ON
     const auto noLp = measureChannelResponse(
         fmod, ch, oneWall, true, true, false, true, ear, behindWall);
-    expect(noLp.lowGain > 0.24 && noLp.lowGain < 0.35 &&
+    expect(noLp.lowGain > 0.045 && noLp.lowGain < 0.065 &&
            std::abs(noLp.highGain - noLp.lowGain) < 1.0e-4,
-           "Lowpass=OFF disables frequency filtering while keeping SoundOcc + OccVolume drop");
+           "Lowpass=OFF disables filtering while retaining broadband wall transmission");
 
     // 4. Sound Occlusion ONLY: Occlusion=ON, SoundOcc=ON, Lowpass=OFF, OccVolume=OFF
     const auto soundOccOnly = measureChannelResponse(
         fmod, ch, oneWall, true, true, false, false, ear, behindWall);
-    expect(soundOccOnly.lowGain > 0.72 && soundOccOnly.lowGain < 0.84 &&
+    expect(soundOccOnly.lowGain > 0.12 && soundOccOnly.lowGain < 0.15 &&
            std::abs(soundOccOnly.highGain - soundOccOnly.lowGain) < 1.0e-4,
-           "Sound Occlusion ONLY applies flat physical wall attenuation without lowpass");
+           "Sound Occlusion ONLY applies broadband material transmission without lowpass");
 
     // 5. Occlusion Lowpass ONLY: Occlusion=ON, SoundOcc=OFF, Lowpass=ON, OccVolume=OFF
     const auto lpOnly = measureChannelResponse(
         fmod, ch, oneWall, true, false, true, false, ear, behindWall);
     const double lpOnlyHfDropDb = ratioDb(lpOnly.highGain / std::max(1.0e-9, lpOnly.lowGain));
-    expect(lpOnly.lowGain > 0.94 && lpOnly.lowGain <= 1.001 && lpOnlyHfDropDb <= -18.0,
-           "Occlusion Lowpass ONLY preserves full bass volume while muffling 5.2 kHz >= 18 dB");
+    expect(lpOnly.lowGain > 0.92 && lpOnly.lowGain <= 1.001 && lpOnlyHfDropDb <= -18.0,
+           "Occlusion Lowpass ONLY preserves bass within 0.75 dB while muffling 5.2 kHz >= 18 dB");
 
     // 6a. Occlusion Volume ONLY (Occlusion card OFF, OccVolume card ON)
     const auto volCardOnly = measureChannelResponse(
@@ -418,8 +476,8 @@ void testVoxelGeometryClickFreeAndBurstAdoption(FakeFmodApi& fmod) {
            w1.directGain > w2.directGain &&
            w2.directGain > w3.directGain &&
            w3.directGain > w5.directGain &&
-           w5.directGain > 0.14f,
-           "direct gain decreases monotonically across 0, glass, 1, 2, 3, 5 walls");
+           w5.directGain > 0.0f && w5.directGain < 0.0001f,
+           "direct gain decreases monotonically and strongly suppresses thick walls");
     std::fprintf(stderr,
                  "[wall-depth] w0=(occ=%.2f,g=%.3f,c=%.4f) glass=(%.2f,%.3f,%.4f) "
                  "w1=(%.2f,%.3f,%.4f) w2=(%.2f,%.3f,%.4f) w3=(%.2f,%.3f,%.4f) w5=(%.2f,%.3f,%.4f)\n",
@@ -572,6 +630,56 @@ void testVoxelGeometryClickFreeAndBurstAdoption(FakeFmodApi& fmod) {
     // Multi-sound same-tick burst via FmodSourceTap lock-free pending & kinematics rings:
     // queue 24 channels in ONE tick (12 behind wall, 12 in clear view) — zero dropped!
     audio::FmodSourceTap::resetChannelRingsForTest();
+    audio::FmodListenerPose listenerPose{};
+    listenerPose.x = 1.0f;
+    listenerPose.y = 2.0f;
+    listenerPose.z = 3.0f;
+    listenerPose.vx = 4.0f;
+    listenerPose.vy = 5.0f;
+    listenerPose.vz = 6.0f;
+    listenerPose.forwardZ = 2.0f;
+    listenerPose.upY = 1.0f;
+    listenerPose.upZ = 1.0f; // deliberately non-orthogonal; capture must fix the basis
+    listenerPose.hasOrientation = true;
+    audio::FmodSourceTap::recordListenerPoseForTest(listenerPose);
+    const auto capturedPose = audio::FmodSourceTap::listenerPose();
+    expect(capturedPose.hasOrientation && capturedPose.x == 1.0f &&
+           capturedPose.y == 2.0f && capturedPose.z == 3.0f &&
+           capturedPose.vx == 4.0f && capturedPose.vy == 5.0f && capturedPose.vz == 6.0f,
+           "FMOD listener pose capture retains position and velocity for HRTF routing");
+    const float forwardLength = std::sqrt(capturedPose.forwardX * capturedPose.forwardX +
+                                          capturedPose.forwardY * capturedPose.forwardY +
+                                          capturedPose.forwardZ * capturedPose.forwardZ);
+    const float upLength = std::sqrt(capturedPose.upX * capturedPose.upX +
+                                     capturedPose.upY * capturedPose.upY +
+                                     capturedPose.upZ * capturedPose.upZ);
+    const float basisDot = capturedPose.forwardX * capturedPose.upX +
+                           capturedPose.forwardY * capturedPose.upY +
+                           capturedPose.forwardZ * capturedPose.upZ;
+    expect(std::abs(forwardLength - 1.0f) < 1.0e-6f &&
+           std::abs(upLength - 1.0f) < 1.0e-6f && std::abs(basisDot) < 1.0e-6f,
+           "FMOD listener forward/up vectors are normalized and orthogonal for HRTF");
+    audio::hrtf::RelativePosition hrtfPosition{};
+    expect(audio::hrtf::toListenerSpace(capturedPose, 1.0f, 2.0f, 13.0f, hrtfPosition) &&
+           std::abs(hrtfPosition.x) < 1.0e-6f && std::abs(hrtfPosition.y) < 1.0e-6f &&
+           std::abs(hrtfPosition.z + 10.0f) < 1.0e-6f,
+           "HRTF coordinates map a source in front to OpenAL negative Z");
+    expect(audio::hrtf::toListenerSpace(capturedPose, 11.0f, 2.0f, 3.0f, hrtfPosition) &&
+           std::abs(hrtfPosition.x - 10.0f) < 1.0e-6f &&
+           std::abs(hrtfPosition.y) < 1.0e-6f && std::abs(hrtfPosition.z) < 1.0e-6f,
+           "HRTF coordinates map world-right to listener-right");
+    listenerPose.forwardX = 1.0f;
+    listenerPose.forwardZ = 0.0f;
+    listenerPose.upX = 2.0f;
+    listenerPose.upY = 0.0f;
+    listenerPose.upZ = 0.0f; // parallel vectors cannot define a valid head orientation
+    audio::FmodSourceTap::recordListenerPoseForTest(listenerPose);
+    const auto invalidPose = audio::FmodSourceTap::listenerPose();
+    expect(!invalidPose.hasOrientation,
+           "invalid FMOD listener basis is rejected instead of used for HRTF");
+    expect(!audio::hrtf::toListenerSpace(invalidPose, 0.0f, 0.0f, 1.0f, hrtfPosition),
+           "HRTF routing refuses to guess when listener orientation is invalid");
+
     constexpr int kBurst = 24;
     for (int i = 0; i < kBurst; ++i) {
         void* c = reinterpret_cast<void*>(0x3000u + static_cast<std::uintptr_t>(i));
@@ -609,7 +717,7 @@ void testVoxelGeometryClickFreeAndBurstAdoption(FakeFmodApi& fmod) {
         fmod.processChannel(c, dcIn.data(), dcOut.data(), 128, 2);
         const float y = dcOut.back();
         if (i % 2 == 0) {
-            if (!(y > 0.10f && y < 0.20f)) allBurstCorrect = false;
+            if (!(y > 0.02f && y < 0.04f)) allBurstCorrect = false;
         } else {
             if (std::abs(y - 0.5f) > 1.0e-6f) allBurstCorrect = false;
         }
@@ -863,8 +971,11 @@ void testDopplerEffectComprehensive(FakeFmodApi& fmod) {
 
     // Turn ALL occlusion off while leaving Doppler ON -> bit-exact unity audio + active Doppler!
     audio::FmodSourceOcclusion::clearOcclusionTargets();
-    fmod.processChannel(chCart, inBuf.data(), outBuf.data(), kMixBlock, 2); // ramp to 1
-    fmod.processChannel(chCart, inBuf.data(), outBuf.data(), kMixBlock, 2); // settled unity
+    // Stronger wall transmission needs the configured opening tau to settle before
+    // demanding bit-exact dry passthrough.
+    for (int i = 0; i < 24; ++i) {
+        fmod.processChannel(chCart, inBuf.data(), outBuf.data(), kMixBlock, 2);
+    }
     float dryDiff = 0.0f;
     for (std::size_t i = 0; i < inBuf.size(); ++i) {
         dryDiff = std::max(dryDiff, std::abs(outBuf[i] - inBuf[i]));
@@ -1033,6 +1144,7 @@ int main() {
     expect(fmod.open(), "open fake libfmod.so runtime");
     if (!fmod.lib) return 1;
 
+    testRtAudioRayRedirect(fmod);
     testAllEightOcclusionModes(fmod);
     testVoxelGeometryClickFreeAndBurstAdoption(fmod);
     testDopplerEffectComprehensive(fmod);

@@ -22,7 +22,8 @@ FeatureSnapshot FeatureState::get() const noexcept {
             soundOcclusion_.load(std::memory_order_relaxed),
             occlusionVolume_.load(std::memory_order_relaxed),
             occlusionLowpass_.load(std::memory_order_relaxed),
-            rtAudio_.load(std::memory_order_relaxed)};
+            rtAudio_.load(std::memory_order_relaxed),
+            hrtf_.load(std::memory_order_relaxed)};
 }
 
 spr::SoundPhysicsConfig FeatureState::applyTo(spr::SoundPhysicsConfig config) const noexcept {
@@ -43,5 +44,6 @@ void FeatureState::setOcclusionVolume(bool v) noexcept {
 }
 void FeatureState::setOcclusionLowpass(bool v) noexcept { occlusionLowpass_.store(v, std::memory_order_relaxed); }
 void FeatureState::setRtAudio(bool v) noexcept { rtAudio_.store(v, std::memory_order_relaxed); }
+void FeatureState::setHrtf(bool v) noexcept { hrtf_.store(v, std::memory_order_relaxed); }
 
 } // namespace sprbedrock::bedrock

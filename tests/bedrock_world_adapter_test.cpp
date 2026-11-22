@@ -1,13 +1,23 @@
 #include "bedrock/BedrockBlockWorld.hpp"
 
 #include <cstdio>
+#include <cstring>
 #include <thread>
 
 namespace {
-struct SolidCell { int x, y, z; };
+struct SolidCell { int x, y, z; const char* id; };
 bool solid(void* raw, const std::int32_t* p) {
     const auto* c = static_cast<const SolidCell*>(raw);
-    return c->x == p[0] && c->y == p[1] && c->z == p[2];
+    return c->x == p[0] && c->y == p[1] && c->z == p[2] &&
+           std::strcmp(c->id, "minecraft:water") != 0;
+}
+bool identity(void* raw, const std::int32_t* p, char* out, std::size_t capacity) {
+    const auto* c = static_cast<const SolidCell*>(raw);
+    if (c->x != p[0] || c->y != p[1] || c->z != p[2] || !c->id) return false;
+    const std::size_t length = std::strlen(c->id);
+    if (length + 1 > capacity) return false;
+    std::memcpy(out, c->id, length + 1);
+    return true;
 }
 }
 
@@ -18,23 +28,67 @@ int main() {
         ++checks;
         if (!ok) { ++failures; std::fprintf(stderr, "FAIL: %s\n", label); }
     };
-    SolidCell wall{3, 0, 0};
+    SolidCell wall{3, 0, 0, "minecraft:wool"};
     bedrock::BedrockBlockWorld world;
     world.bind(&wall, &solid, std::this_thread::get_id(), 0.7f);
     check(world.available(), "world is available after binding region and function");
+    check(world.queriesAvailable(), "world queries are available on the owning game thread");
     auto hit = world.raycast({0.5, 0.5, 0.5}, {5.5, 0.5, 0.5}, nullptr);
     check(hit.hit && hit.block.x == 3, "DDA hits live solid block along ray");
     check(hit.normal.x == -1.0, "DDA returns entering face normal");
     check(world.occlusion({3, 0, 0}) == 1.0f, "solid block fully occludes in conservative adapter");
     check(world.reflectivity({3, 0, 0}) == 0.7f, "default reflectivity is clamped and returned");
+    const auto solidProfile = world.acousticsAt({3, 0, 0});
+    const auto airProfile = world.acousticsAt({4, 0, 0});
+    check(solidProfile.absorption == spr::kDefaultAbsorption &&
+              solidProfile.reflectivity == 0.7f && !solidProfile.fluid,
+          "unidentified solid block gets conservative default acoustic profile");
+    check(airProfile.absorption == 0.0f && airProfile.reflectivity == 0.0f,
+          "empty voxel has a zero acoustic profile");
+
+    // Drive BAR through the real DDA hit coordinate using a test-only verified-ID
+    // provider. This exercises the same hit -> acousticsAt -> profile path used live.
+    world.bind(&wall, &solid, std::this_thread::get_id(), 0.7f, &identity);
+    hit = world.raycast({0.5, 0.5, 0.5}, {5.5, 0.5, 0.5}, nullptr);
+    const auto woolProfile = world.acousticsAtRayHit(hit.block, {0.5, 0.5, 0.5},
+                                                      {5.5, 0.5, 0.5});
+    check(hit.hit && hit.block.x == wall.x && woolProfile.reflectivity == 0.1f &&
+              woolProfile.absorption == 1.5f && woolProfile.diffuse,
+          "ray-hit profile lookup resolves block identity and applies wool BAR profile");
+    wall.id = "minecraft:water";
+    const auto waterProfile = world.acousticsAt({3, 0, 0});
+    check(waterProfile.fluid && world.water({3, 0, 0}),
+          "resolved fluid identity reaches the existing underwater probe");
+    wall.id = "minecraft:unknown_test_block";
+    const auto unknownProfile = world.acousticsAtRayHit(
+        {3, 0, 0}, {0.5, 0.5, 0.5}, {5.5, 0.5, 0.5});
+    check(unknownProfile.reflectivity == 0.7f &&
+              unknownProfile.absorption == spr::kDefaultAbsorption,
+          "unmapped ray-hit identity logs its ID and retains conservative fallback");
+    wall.id = "minecraft:wool";
+
     const spr::BlockPos ignored{3, 0, 0};
     check(!world.raycast({0.5, 0.5, 0.5}, {5.5, 0.5, 0.5}, &ignored).hit,
           "ignored collision block does not terminate ray");
 
     bool offThreadHit = true;
-    std::thread worker([&] { offThreadHit = world.raycast({0.5, 0.5, 0.5}, {5.5, 0.5, 0.5}, nullptr).hit; });
+    bool offThreadAvailable = true;
+    float offThreadGain = 1.0f;
+    std::thread worker([&] {
+        offThreadHit = world.raycast({0.5, 0.5, 0.5}, {5.5, 0.5, 0.5}, nullptr).hit;
+        offThreadAvailable = world.queriesAvailable();
+        spr::SoundInput input;
+        input.source = {0.5, 0.5, 0.5};
+        input.listener = {5.5, 0.5, 0.5};
+        const auto result = spr::AcousticEvaluator::evaluateDirectOcclusion(
+            world, spr::SoundPhysicsConfig{}, input, spr::OcclusionModeFlags{});
+        offThreadGain = result.directGain;
+    });
     worker.join();
-    check(!offThreadHit, "world query fails closed away from game thread");
+    check(!offThreadHit, "unavailable raw ray query reports no geometric hit");
+    check(!offThreadAvailable, "world query explicitly reports unavailable away from game thread");
+    check(offThreadGain == 0.0f,
+          "unavailable world query cannot be misread as clear audio by direct evaluator");
     world.clear();
     check(!world.available(), "clearing adapter invalidates region");
     std::printf("Bedrock world adapter: %d checks, %d failures\n", checks, failures);

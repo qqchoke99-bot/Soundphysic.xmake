@@ -682,7 +682,8 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
                 // structural walls surround the listener), cone rays terminating in the
                 // upper cave walls confirm the chamber stays roofed rather than open to sky.
                 const bool enclosedUpperShaft =
-                    (i > 0) && out.zenithHit && out.wallCoverage >= 0.58f &&
+                    (i > 0) && out.zenithHit && out.wallCoverage >= 0.42f &&
+                    out.opposingWallPairs >= 2 &&
                     (hit.point.y - listener.y) >= 0.42 * static_cast<double>(out.zenithDistance);
                 if (i == 0 || downwardFace || overhangingStep || steppedCaveArch ||
                     enclosedUpperShaft) {

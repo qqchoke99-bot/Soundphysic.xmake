@@ -45,7 +45,7 @@ both, and every one of the six signature variants hits exactly once on each bina
 
 ## Install this instead
 
-`SPZR-Newer-Support-0_1_9_9-mc26_60.levipack` (or the `.zip`), from the CI artifacts.
+`SPZR-Newer-Support-0_2_0_0-mc26_60.levipack` (or the `.zip`), from the CI artifacts.
 Enable only that edition; do not enable the old `0.1.9.6` package at the same time.
 
 ## What the log should now say

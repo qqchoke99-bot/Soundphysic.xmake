@@ -1,4 +1,4 @@
-// Regression & end-to-end verification for 0.1.9.8-spp-stage1:
+// Regression & end-to-end verification for 0.2.0.0:
 //  1. Repeated Occlusion OFF/ON toggling (2..10x in a row, both all-off and mixed
 //     modes) on a continuously streaming 3D Jukebox music disc without replaying it.
 //  2. Mid-song live 3D channel re-adoption via FmodChannelTap::forEachActiveChannel +
@@ -255,7 +255,10 @@ void testRepeatedOcclusionTogglesAndLateAdoption(const FmodFns& fmod) {
         audio::FmodSourceOcclusion::update(world, cfg, onModes);
         audio::FmodSourceOcclusion::updateDoppler(1.1 + cycle * 0.2, false);
 
-        for (int b = 0; b < 3; ++b) {
+        // Allow the mixer-thread close envelope to settle to the stronger material
+        // transmission target before measuring the steady-state wall response.
+        constexpr int kOccludedSettleBlocks = 24;
+        for (int b = 0; b < kOccludedSettleBlocks; ++b) {
             fillDiscChord(in.data(), kFrames, kRate, streamCursor);
             streamCursor += kFrames;
             expect(fmod.procChain(discCh, in.data(), out.data(), kFrames, 2) == 0,
@@ -607,13 +610,13 @@ void testStreamingDiscMasterEfxAndStrictMenuNoEfx(const FmodFns& fmod) {
 
 int main() {
 #if defined(SPZR_NEWER_SUPPORT)
-    expect(spzr::version::Version == "0.1.9.9-mc26.60+",
-           "Newer Support version string is 0.1.9.9-mc26.60+");
+    expect(spzr::version::Version == "0.2.0.0-mc26.60+",
+           "Newer Support version string is 0.2.0.0-mc26.60+");
     expect(spzr::version::Name == "SPZR Newer Support",
            "Newer Support name is SPZR Newer Support");
 #else
-    expect(spzr::version::Version == "0.1.9.8-spp-stage1",
-           "version string is 0.1.9.8-spp-stage1");
+    expect(spzr::version::Version == "0.2.0.0",
+           "version string is 0.2.0.0");
 #endif
 
     void* lib = dlopen("libfmod.so", RTLD_NOW | RTLD_GLOBAL);

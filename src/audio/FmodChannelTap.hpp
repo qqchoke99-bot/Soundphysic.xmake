@@ -38,6 +38,9 @@ public:
     // Purely a lookup: it lets a caller that already holds a channel pointer reach the
     // renderer's per-channel slot without threading ids through the playSound hook.
     static std::uint32_t tapIdForChannel(void* channel) noexcept;
+    // Marks a channel as having a current per-source HRTF position in the renderer.
+    // The FMOD mixer callback reads this atomically before replacing the dry path.
+    static void setHrtfRoutable(void* channel, bool routable) noexcept;
 
     // Visits every currently active 3D channel handle (invoked outside the tap lock)
     // so FmodSourceOcclusion can adopt already-streaming sounds such as music discs.
