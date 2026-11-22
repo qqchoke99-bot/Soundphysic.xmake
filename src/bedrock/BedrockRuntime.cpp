@@ -165,6 +165,7 @@ bool copyBlockIdentity2662(void* region, const std::int32_t* position,
                            char* out, std::size_t outCapacity) noexcept {
     if (out && outCapacity) out[0] = '\0';
     if (!g_blockIdentityEnabled.load(std::memory_order_acquire)) return false;
+    void* blockType = nullptr;
     const auto logFailure = [&](const char* stage, const std::uint8_t* raw) noexcept {
         if (g_blockIdentityFailureLogged.exchange(true, std::memory_order_acq_rel)) return;
         if (raw) {
@@ -172,9 +173,28 @@ bool copyBlockIdentity2662(void* region, const std::int32_t* position,
             for (std::size_t i = 0; i < 24; ++i) {
                 std::snprintf(bytes + i * 2, sizeof(bytes) - i * 2, "%02x", raw[i]);
             }
-            SPZR_LOGW("BAR identity reader failed stage={} pos=({},{},{}) string24={} "
+            SPZR_LOGW("BAR identity reader failed stage={} pos=({},{},{}) type={} string24={} "
                       "(safe fallback)", stage, position ? position[0] : 0,
-                      position ? position[1] : 0, position ? position[2] : 0, bytes);
+                      position ? position[1] : 0, position ? position[2] : 0,
+                      blockType, bytes);
+            if (blockType) {
+                constexpr std::size_t offsets[] = {0x08, 0x98, 0xc0, 0xe8, 0x110};
+                constexpr const char* labels[] = {"description", "rawName", "namespace", "fullName", "preFlattening"};
+                for (std::size_t field = 0; field < std::size(offsets); ++field) {
+                    std::uint8_t probe[24]{};
+                    char probeHex[49]{};
+                    const auto address = reinterpret_cast<std::uintptr_t>(blockType) + offsets[field];
+                    const bool readable = address >= reinterpret_cast<std::uintptr_t>(blockType) &&
+                        safeRead(reinterpret_cast<const void*>(address), probe, sizeof(probe), alignof(void*));
+                    if (readable) {
+                        for (std::size_t i = 0; i < sizeof(probe); ++i)
+                            std::snprintf(probeHex + i * 2, sizeof(probeHex) - i * 2, "%02x", probe[i]);
+                    } else {
+                        std::snprintf(probeHex, sizeof(probeHex), "unreadable");
+                    }
+                    SPZR_LOGW("BAR BlockType field probe {}+0x{:x}={}", labels[field], offsets[field], probeHex);
+                }
+            }
         } else {
             SPZR_LOGW("BAR identity reader failed stage={} pos=({},{},{}) (safe fallback)",
                       stage, position ? position[0] : 0, position ? position[1] : 0,
@@ -201,7 +221,6 @@ bool copyBlockIdentity2662(void* region, const std::int32_t* position,
         return fail("getBlock returned implausible Block");
     }
 
-    void* blockType = nullptr;
     if (!safeField(block, kBlockTypePointerOffset2662, blockType))
         return fail("Block::mBlockType read failed");
     if (!spzr::mem::plausibleUserRange(
