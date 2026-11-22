@@ -130,7 +130,8 @@ inline constexpr double kMinChordMetres = 0.05;
 // into `state`. Called every measurement tick, so a listener who stands still converges
 // over a few seconds; a listener who moves gets the walk re-started by the caller.
 inline void accumulateChordPaths(const IBlockWorld& world, Vec3 listener, ChordPathState& state,
-                                 unsigned rays, unsigned bounces) noexcept {
+                                 unsigned rays, unsigned bounces,
+                                 unsigned maxCasts = 0xffffffffu) noexcept {
     using namespace chord_detail;
     if (rays == 0 || bounces == 0) return;
     if (!std::isfinite(listener.x) || !std::isfinite(listener.y) || !std::isfinite(listener.z))
@@ -146,6 +147,7 @@ inline void accumulateChordPaths(const IBlockWorld& world, Vec3 listener, ChordP
         static_cast<int>(std::floor(listener.z)),
     };
 
+    unsigned casts = 0;
     for (unsigned ray = 0; ray < rays; ++ray) {
         Vec3 origin = listener;
         Vec3 dir = detail::sphereDirection(ray, rays);
@@ -153,6 +155,8 @@ inline void accumulateChordPaths(const IBlockWorld& world, Vec3 listener, ChordP
             // First leg reaches 96 m so a large cavern's far wall is reachable; later legs
             // stay shorter because they start at a wall, not at the listener.
             const double range = (bounce == 0) ? 96.0 : 48.0;
+            if (casts >= maxCasts) return;
+            ++casts;
             const RayHit hit = world.raycast(
                 origin, origin + dir * range, bounce == 0 ? &listenerBlock : nullptr);
             if (!hit.hit) break;

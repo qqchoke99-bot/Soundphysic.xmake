@@ -1285,6 +1285,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
 #endif
         world_.bind(region, g_solidFunction.load(std::memory_order_acquire),
                     std::this_thread::get_id(), 0.75f, identityFn);
+        world_.beginQueryFrame();
         if (region != priorRegion) {
             if (identityFn) {
                 SPZR_LOGW("experimental BAR block-ID reader enabled for verified 1.26.62 getBlock path; "

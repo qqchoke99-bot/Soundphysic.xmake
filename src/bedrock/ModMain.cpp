@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only AND MIT
 #include "bedrock/BedrockRuntime.hpp"
 #include "bedrock/FeatureState.hpp"
-#if defined(SPZR_NEWER_SUPPORT)
 #include "launcher/LauncherMenu.hpp"
-#endif
 #include "spzr/DiagLog.hpp"
 #include "spzr/Log.hpp"
 #include "spzr/Version.hpp"
@@ -19,6 +17,7 @@ public:
         // Point the diagnostic file at the mod's own folder before anything logs,
         // so the whole session - including this line - is captured on disk.
         spzr::diag::setDirectory(context.modRootPath().string());
+        spzr::launcher::setRayMasterDirectory(context.modRootPath().string());
         spzr::diag::openSession(spzr::version::Version.data(),
                                 spzr::version::TargetMinecraftVersion.data());
 #if defined(SPZR_NEWER_SUPPORT)

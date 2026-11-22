@@ -6,7 +6,9 @@
 
 namespace {
 struct SolidCell { int x, y, z; const char* id; };
+unsigned solidCalls = 0;
 bool solid(void* raw, const std::int32_t* p) {
+    ++solidCalls;
     const auto* c = static_cast<const SolidCell*>(raw);
     return c->x == p[0] && c->y == p[1] && c->z == p[2] &&
            std::strcmp(c->id, "minecraft:water") != 0;
@@ -36,6 +38,20 @@ int main() {
     auto hit = world.raycast({0.5, 0.5, 0.5}, {5.5, 0.5, 0.5}, nullptr);
     check(hit.hit && hit.block.x == 3, "DDA hits live solid block along ray");
     check(hit.normal.x == -1.0, "DDA returns entering face normal");
+    world.beginQueryFrame();
+    solidCalls = 0;
+    const auto firstCached = world.raycast({0.5, 0.5, 0.5}, {5.5, 0.5, 0.5}, nullptr);
+    const auto firstCalls = solidCalls;
+    const auto secondCached = world.raycast({0.5, 0.5, 0.5}, {5.5, 0.5, 0.5}, nullptr);
+    check(firstCached.hit && secondCached.hit && firstCalls > 0 && solidCalls == firstCalls,
+          "repeated voxel queries reuse per-frame results without changing the hit");
+    wall.x = 4;
+    world.beginQueryFrame();
+    const auto afterEdit = world.raycast({0.5, 0.5, 0.5}, {5.5, 0.5, 0.5}, nullptr);
+    check(afterEdit.hit && afterEdit.block.x == 4, "new frame invalidates cache after a block edit");
+    wall.x = 3;
+    world.beginQueryFrame();
+
     check(world.occlusion({3, 0, 0}) == 1.0f, "solid block fully occludes in conservative adapter");
     check(world.reflectivity({3, 0, 0}) == 0.7f, "default reflectivity is clamped and returned");
     const auto solidProfile = world.acousticsAt({3, 0, 0});

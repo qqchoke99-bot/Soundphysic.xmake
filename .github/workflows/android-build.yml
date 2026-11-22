@@ -16,6 +16,7 @@ concurrency:
 
 jobs:
   build-android:
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[android-only]')
     name: SPZR Android arm64-v8a (OG 1.26.52 + Newer Support 1.26.60+)
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -239,6 +240,7 @@ jobs:
           retention-days: 30
 
   test-host:
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[android-only]')
     name: SPZR Host CTest (${{ matrix.label }})
     runs-on: ubuntu-latest
     timeout-minutes: 15

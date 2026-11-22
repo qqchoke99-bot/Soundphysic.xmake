@@ -4,6 +4,8 @@
 #include "spr/AcousticEvaluator.hpp"
 
 #include <atomic>
+#include <array>
+#include <cstdint>
 #include <thread>
 
 namespace sprbedrock::bedrock {
@@ -27,6 +29,8 @@ public:
     void clear() noexcept;
     bool available() const noexcept;
     bool queriesAvailable() const noexcept override;
+    // Invalidate the game-thread-only cache once per frame, before world queries.
+    void beginQueryFrame() noexcept;
 
     spr::RayHit raycast(spr::Vec3 from, spr::Vec3 to,
                         const spr::BlockPos* ignore) const noexcept override;
@@ -47,6 +51,16 @@ private:
     bool solidAt(spr::BlockPos block) const noexcept;
     bool onGameThread() const noexcept;
 
+    struct SolidCacheEntry {
+        spr::BlockPos position{};
+        void* region = nullptr;
+        SolidFn function = nullptr;
+        std::uint64_t epoch = 0;
+        bool solid = false;
+    };
+    static constexpr std::size_t kSolidCacheSize = 4096;
+    mutable std::array<SolidCacheEntry, kSolidCacheSize> solidCache_{};
+    std::uint64_t cacheEpoch_ = 0; // accessed exclusively by the game thread
     std::atomic<void*> region_{nullptr};
     std::atomic<SolidFn> solidFunction_{nullptr};
     std::atomic<BlockIdentityFn> identityFunction_{nullptr};
