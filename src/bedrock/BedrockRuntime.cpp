@@ -153,12 +153,14 @@ bool safeField(const void* base, std::size_t offset, T& out) noexcept {
 #if defined(SPZR_NEWER_SUPPORT)
 // Experimental 1.26.62 identity reader. The target binary confirms BlockSource
 // getBlock at slot 2 and Block::isSolidBlockingBlock loads Block::mBlockType at
-// +0x68. BlockType +0xe8 is inferred from the matching generated LeviLamina layout,
-// not independently confirmed in this stripped binary. Keep this path behind both
-// the exact 1.26.62 update RVA and exact getBlock function address. Any failed read
-// yields unknown/fallback rather than an inferred block ID.
+// +0x68. The device log showed an SSO string beginning at BlockType+0xd0 (0x1a
+// followed by "minecraft:..."), while the earlier +0xe8 guess read zeroes. Try the
+// observed candidate first, then +0xe8 and speculative split fields; every candidate
+// must parse as a canonical ID. Keep this path behind the exact 1.26.62 update RVA
+// and exact getBlock function address. Failure remains unknown/fallback.
 constexpr std::uintptr_t kBlockGetRva2662 = 0x10371934u;
 constexpr std::size_t kBlockTypePointerOffset2662 = 0x68;
+constexpr std::size_t kBlockTypeObservedNameOffset2662 = 0xd0;
 constexpr std::size_t kBlockTypeNameStringOffset2662 = 0xe8;
 
 bool copyBlockIdentity2662(void* region, const std::int32_t* position,
@@ -178,8 +180,8 @@ bool copyBlockIdentity2662(void* region, const std::int32_t* position,
                       position ? position[1] : 0, position ? position[2] : 0,
                       blockType, bytes);
             if (blockType) {
-                constexpr std::size_t offsets[] = {0x08, 0x98, 0xc0, 0xe8, 0x110};
-                constexpr const char* labels[] = {"description", "rawName", "namespace", "fullName", "preFlattening"};
+                constexpr std::size_t offsets[] = {0x08, 0x98, 0xc0, 0xd0, 0xe8, 0x110};
+                constexpr const char* labels[] = {"description", "rawName", "namespace", "observedName", "fullName", "preFlattening"};
                 for (std::size_t field = 0; field < std::size(offsets); ++field) {
                     std::uint8_t probe[24]{};
                     char probeHex[49]{};
@@ -240,9 +242,9 @@ bool copyBlockIdentity2662(void* region, const std::int32_t* position,
     }
 
     // Read strings as raw libc++ object bytes; never call std::string methods on a
-    // target address. Prefer NameInfo::mFullName.mStr (+0xe8). If it is empty in this
-    // runtime object, build the same canonical identifier from mNamespaceName (+0xc0)
-    // and mRawName.mStr (+0x98), which are separate fields in BlockType::NameInfo.
+    // target address. The live probe exposes an SSO-shaped canonical ID at +0xd0;
+    // attempt that observation first. Keep +0xe8 and split-name candidates as guarded
+    // fallbacks, since their layout interpretation is not established.
     auto readRemoteString = [&](std::size_t fieldOffset, char* dest, std::size_t capacity,
                                 std::uint8_t rawObject[24]) noexcept -> bool {
         if (!dest || capacity < 2) return false;
@@ -292,12 +294,22 @@ bool copyBlockIdentity2662(void* region, const std::int32_t* position,
                validPart(id.substr(0, colon)) && validPart(id.substr(colon + 1));
     };
 
+    std::uint8_t observedNameRaw[24]{};
     std::uint8_t fullNameRaw[24]{};
     std::size_t length = 0;
-    bool resolved = readRemoteString(kBlockTypeNameStringOffset2662, out, outCapacity, fullNameRaw);
+    bool resolved = readRemoteString(kBlockTypeObservedNameOffset2662, out, outCapacity,
+                                     observedNameRaw);
     if (resolved) {
         length = std::strlen(out);
         resolved = validIdentifier(std::string_view(out, length));
+    }
+    if (!resolved) {
+        resolved = readRemoteString(kBlockTypeNameStringOffset2662, out, outCapacity,
+                                    fullNameRaw);
+        if (resolved) {
+            length = std::strlen(out);
+            resolved = validIdentifier(std::string_view(out, length));
+        }
     }
 
     std::uint8_t rawNameRaw[24]{};
@@ -323,7 +335,7 @@ bool copyBlockIdentity2662(void* region, const std::int32_t* position,
             }
         }
     }
-    if (!resolved) return failRaw("full-name and split namespace/name fields unresolved", fullNameRaw);
+    if (!resolved) return failRaw("observed +0xd0/+0xe8 and split fields unresolved", observedNameRaw);
 
     const std::string_view id(out, length);
     if (id.starts_with("minecraft:")) {
