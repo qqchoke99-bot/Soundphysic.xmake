@@ -572,6 +572,44 @@ void testVoxelGeometryClickFreeAndBurstAdoption(FakeFmodApi& fmod) {
     // Multi-sound same-tick burst via FmodSourceTap lock-free pending & kinematics rings:
     // queue 24 channels in ONE tick (12 behind wall, 12 in clear view) — zero dropped!
     audio::FmodSourceTap::resetChannelRingsForTest();
+    audio::FmodListenerPose listenerPose{};
+    listenerPose.x = 1.0f;
+    listenerPose.y = 2.0f;
+    listenerPose.z = 3.0f;
+    listenerPose.vx = 4.0f;
+    listenerPose.vy = 5.0f;
+    listenerPose.vz = 6.0f;
+    listenerPose.forwardZ = 2.0f;
+    listenerPose.upY = 1.0f;
+    listenerPose.upZ = 1.0f; // deliberately non-orthogonal; capture must fix the basis
+    listenerPose.hasOrientation = true;
+    audio::FmodSourceTap::recordListenerPoseForTest(listenerPose);
+    const auto capturedPose = audio::FmodSourceTap::listenerPose();
+    expect(capturedPose.hasOrientation && capturedPose.x == 1.0f &&
+           capturedPose.y == 2.0f && capturedPose.z == 3.0f &&
+           capturedPose.vx == 4.0f && capturedPose.vy == 5.0f && capturedPose.vz == 6.0f,
+           "FMOD listener pose capture retains position and velocity for HRTF routing");
+    const float forwardLength = std::sqrt(capturedPose.forwardX * capturedPose.forwardX +
+                                          capturedPose.forwardY * capturedPose.forwardY +
+                                          capturedPose.forwardZ * capturedPose.forwardZ);
+    const float upLength = std::sqrt(capturedPose.upX * capturedPose.upX +
+                                     capturedPose.upY * capturedPose.upY +
+                                     capturedPose.upZ * capturedPose.upZ);
+    const float basisDot = capturedPose.forwardX * capturedPose.upX +
+                           capturedPose.forwardY * capturedPose.upY +
+                           capturedPose.forwardZ * capturedPose.upZ;
+    expect(std::abs(forwardLength - 1.0f) < 1.0e-6f &&
+           std::abs(upLength - 1.0f) < 1.0e-6f && std::abs(basisDot) < 1.0e-6f,
+           "FMOD listener forward/up vectors are normalized and orthogonal for HRTF");
+    listenerPose.forwardX = 1.0f;
+    listenerPose.forwardZ = 0.0f;
+    listenerPose.upX = 2.0f;
+    listenerPose.upY = 0.0f;
+    listenerPose.upZ = 0.0f; // parallel vectors cannot define a valid head orientation
+    audio::FmodSourceTap::recordListenerPoseForTest(listenerPose);
+    expect(!audio::FmodSourceTap::listenerPose().hasOrientation,
+           "invalid FMOD listener basis is rejected instead of used for HRTF");
+
     constexpr int kBurst = 24;
     for (int i = 0; i < kBurst; ++i) {
         void* c = reinterpret_cast<void*>(0x3000u + static_cast<std::uintptr_t>(i));
