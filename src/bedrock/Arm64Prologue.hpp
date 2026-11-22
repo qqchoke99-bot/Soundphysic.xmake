@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only AND MIT
 #pragma once
 
 // AArch64 function-entry normalizer for signature-scanned prologues.

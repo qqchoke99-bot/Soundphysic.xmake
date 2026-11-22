@@ -1,0 +1,37 @@
+SPZR SOURCE LICENSE NOTICE
+==========================
+
+The files in `src/audio/`, `src/bedrock/`, `src/diag/`, and `src/launcher/`
+that carry `SPDX-License-Identifier: GPL-3.0-only AND MIT` apply both licenses
+to SPZR-original contributions in those files. `AND` is conjunctive: it does
+not give recipients a choice between MIT and GPL-3.0. The full GPL-3.0 text is
+in `../LICENSE`; the MIT terms are below.
+
+Files in `src/spr/` carry `SPDX-License-Identifier: GPL-3.0-only` because they
+include translations or adaptations derived from Sound Physics Remastered.
+Nothing here relicenses that upstream material. SPP-derived material elsewhere
+in the repository retains the separate attribution and MIT terms in
+`../assets/SPP-LICENSE.txt`. Third-party components keep their own licenses;
+see `../assets/NOTICE` and their respective license files.
+
+MIT License
+
+Copyright (c) 2026 SPZR contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

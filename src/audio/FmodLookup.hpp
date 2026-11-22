@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only AND MIT
 #pragma once
 
 // Namespace-safe, read-only `libfmod.so` presence and export resolver for

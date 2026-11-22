@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only AND MIT
 #include "bedrock/BedrockRuntime.hpp"
 #include "bedrock/FeatureState.hpp"
 #if defined(SPZR_NEWER_SUPPORT)
