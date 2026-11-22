@@ -34,7 +34,8 @@ struct SppRoomMeasurement {
 inline SppRoomMeasurement measureSppRoom(
     const IBlockWorld& world, Vec3 listener,
     const RaycastMeasurement& base,
-    const DirectionalRoomAnalysis* directional = nullptr) noexcept {
+    const DirectionalRoomAnalysis* directional = nullptr,
+    unsigned primaryRays = 24) noexcept {
     SppRoomMeasurement out;
     if (!probeIsSane(base.probe)) return out;
     if (!std::isfinite(listener.x) || !std::isfinite(listener.y) || !std::isfinite(listener.z))
@@ -62,10 +63,10 @@ inline SppRoomMeasurement measureSppRoom(
     unsigned portVisible = 0;
 
     // SPP casts from the listener, reflects across hit normals, and tests return
-    // visibility back to the listener. Bounded to 24 Fibonacci-sphere primary paths
+    // visibility back to the listener. Bounded to 32 Fibonacci-sphere primary paths (24 by default)
     // x 3 bounces; first leg reaches 96 m so large and jagged caverns register smooth,
     // position-consistent visible returns.
-    constexpr unsigned kRayCount = 24;
+    const unsigned kRayCount = std::clamp(primaryRays, 1u, 32u);
     constexpr unsigned kMaxBounces = 3;
     for (unsigned ray = 0; ray < kRayCount; ++ray) {
         Vec3 origin = listener;

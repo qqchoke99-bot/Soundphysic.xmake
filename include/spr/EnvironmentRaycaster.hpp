@@ -31,7 +31,7 @@
 namespace sprbedrock::spr {
 
 struct RaycastSettings {
-    // Rays per measurement. 32 Fibonacci-sphere rays (>= 20 across every axis/sphere)
+    // Rays per measurement. 32 Fibonacci-sphere rays by default
     // give dense, jitter-free mean free path and enclosure in irregular voxel caves.
     std::uint32_t rayCount = 32;
     // How far to look. Anything past this is treated as "escaped", i.e. outdoors.
@@ -86,7 +86,7 @@ struct RaycastMeasurement {
 inline RaycastMeasurement measureEnvironment(const IBlockWorld& world, Vec3 listener,
                                              const RaycastSettings& settings) noexcept {
     RaycastMeasurement out;
-    const std::uint32_t count = std::clamp<std::uint32_t>(settings.rayCount, 4u, 128u);
+    const std::uint32_t count = std::clamp<std::uint32_t>(settings.rayCount, 4u, 200u);
     const float maxDistance = std::clamp(settings.maxDistance, 1.0f, 256.0f);
     if (!(maxDistance > 0.0f) || count == 0) return out;
 

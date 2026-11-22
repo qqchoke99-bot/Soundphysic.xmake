@@ -118,6 +118,9 @@ int main() {
     //    wall distance should be close to the room's true half-extent.
     BoxWorld room(4.0, 1.5f, true);
     RaycastSettings settings;
+    expect(settings.rayCount == 32, "default environment probe uses 32 rays");
+    const auto highMeasure = measureEnvironment(room, listener, RaycastSettings{200});
+    expect(highMeasure.raysCast == 200, "high quality environment probe uses 200 rays");
     settings.rayCount = 32;
     settings.maxDistance = 48.0f;
     const auto roomMeasure = measureEnvironment(room, listener, settings);

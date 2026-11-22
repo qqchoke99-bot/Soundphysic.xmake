@@ -1615,7 +1615,9 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         // RT Audio (Beta) also selects Sabine from measured room geometry (real V/S) rather
         // than the assumed cube, so a long corridor is not voiced as a cube of its mean
         // wall distance. Off by default, so the shipped mix is untouched.
-        roomController_.setUseMeasuredRoomGeometry(FeatureState::instance().get().rtAudio);
+        const auto roomFeatures = FeatureState::instance().get();
+        roomController_.setUseMeasuredRoomGeometry(roomFeatures.rtAudio);
+        roomController_.setRayCounts(roomFeatures.effectiveRayCounts());
         const auto snap = roomController_.step(
             world_, position, reinterpret_cast<std::uintptr_t>(region),
             nowSeconds, spr::RoomAcousticController::kDefaultIntervalSeconds);
@@ -1707,19 +1709,19 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                     spr::spaceKindName(dir.spaceKind),
                     snap.inputAuthorized, snap.reverbAuthorized, snap.echoAuthorized,
                     static_cast<unsigned>(dir.wallHits),
-                    static_cast<unsigned>(spr::DirectionalRoomAnalysis::kHorizontalRays),
+                    static_cast<unsigned>(dir.wallHits + dir.wallUnresolved),
                     static_cast<unsigned>(dir.cliffHits),
-                    static_cast<unsigned>(spr::DirectionalRoomAnalysis::kHorizontalRays),
+                    static_cast<unsigned>(dir.wallHits + dir.wallUnresolved),
                     static_cast<unsigned>(dir.opposingWallPairs),
                     dir.minLateralSpan, dir.corridorLength,
                     static_cast<unsigned>(dir.horizonHits),
-                    static_cast<unsigned>(spr::DirectionalRoomAnalysis::kHorizonRays),
+                    static_cast<unsigned>(dir.horizonHits + dir.horizonUnresolved),
                     static_cast<unsigned>(dir.ceilingHits),
-                    static_cast<unsigned>(spr::DirectionalRoomAnalysis::kCeilingRays),
+                    static_cast<unsigned>(dir.ceilingHits + dir.ceilingUnresolved),
                     static_cast<unsigned>(dir.ceilingUnresolved),
                     dir.meanCeilingHeight,
                     static_cast<unsigned>(dir.floorHits),
-                    static_cast<unsigned>(spr::DirectionalRoomAnalysis::kFloorRays),
+                    static_cast<unsigned>(dir.floorHits + dir.floorUnresolved),
                     dir.floorDistance,
                     snap.base.probe.enclosure, snap.base.meanHitDistance,
                     spp.visibleReturns, spp.hits,

@@ -24,7 +24,9 @@ FeatureSnapshot FeatureState::get() const noexcept {
             occlusionVolume_.load(std::memory_order_relaxed),
             occlusionLowpass_.load(std::memory_order_relaxed),
             rtAudio_.load(std::memory_order_relaxed),
-            hrtf_.load(std::memory_order_relaxed)};
+            hrtf_.load(std::memory_order_relaxed),
+            static_cast<spr::RayPreset>(rayPreset_.load(std::memory_order_relaxed)),
+            {basicRays_.load(std::memory_order_relaxed), directionalRays_.load(std::memory_order_relaxed), primaryRays_.load(std::memory_order_relaxed), occlusionRays_.load(std::memory_order_relaxed)}};
 }
 
 spr::SoundPhysicsConfig FeatureState::applyTo(spr::SoundPhysicsConfig config) const noexcept {
@@ -32,6 +34,7 @@ spr::SoundPhysicsConfig FeatureState::applyTo(spr::SoundPhysicsConfig config) co
     config.soundOcclusion = state.occlusion && state.soundOcclusion;
     config.occlusionVolume = state.occlusionVolume ? kOccludedRemainingGain : 1.0f;
     config.occlusionLowpass = state.occlusion && state.occlusionLowpass;
+    config.maxOcclusionRays = state.effectiveRayCounts().occlusion;
     return spr::validated(config);
 }
 
@@ -46,5 +49,16 @@ void FeatureState::setOcclusionVolume(bool v) noexcept {
 void FeatureState::setOcclusionLowpass(bool v) noexcept { occlusionLowpass_.store(v, std::memory_order_relaxed); }
 void FeatureState::setRtAudio(bool v) noexcept { rtAudio_.store(v, std::memory_order_relaxed); }
 void FeatureState::setHrtf(bool v) noexcept { hrtf_.store(v, std::memory_order_relaxed); }
+void FeatureState::setRayPreset(spr::RayPreset preset) noexcept {
+    const auto n = static_cast<unsigned>(preset);
+    rayPreset_.store(n <= 2 ? n : 0, std::memory_order_relaxed);
+}
+void FeatureState::setCustomRayCounts(spr::RayCounts counts) noexcept {
+    counts = spr::clampRayCounts(counts);
+    basicRays_.store(counts.basic, std::memory_order_relaxed);
+    directionalRays_.store(counts.directional, std::memory_order_relaxed);
+    primaryRays_.store(counts.primary, std::memory_order_relaxed);
+    occlusionRays_.store(counts.occlusion, std::memory_order_relaxed);
+}
 
 } // namespace sprbedrock::bedrock
