@@ -22,11 +22,15 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <unistd.h>
 
@@ -57,6 +61,9 @@ using ClientUpdateFn = void* (*)(void* self, bool value);
 #endif
 using VtableGetterFn = void* (*)(void* self);
 using SolidFn = BedrockBlockWorld::SolidFn;
+#if defined(SPZR_NEWER_SUPPORT)
+using BlockGetterFn = const void* (*)(void* region, const std::int32_t* blockPosition);
+#endif
 
 constexpr double kWorldLimit = 30'000'000.0;
 
@@ -116,6 +123,8 @@ std::atomic<VtableGetterFn> g_getLocalPlayerFn{nullptr};
 #if defined(SPZR_NEWER_SUPPORT)
 std::atomic<VtableGetterFn> g_getRegionFn{nullptr};
 std::atomic<std::size_t> g_blockSolidVtableSlot{newer2660::kDefaultBlockSolidVtableSlot};
+std::atomic<BlockGetterFn> g_blockGetterFn{nullptr};
+std::atomic<bool> g_blockIdentityEnabled{false};
 // Cached read-only vtable inspections (game-thread only, reset on unhook).
 void** g_checkedClientVtable = nullptr;
 newer2660::ClientSlotBinding g_clientSlots{};
@@ -139,6 +148,104 @@ template <typename T>
 bool safeField(const void* base, std::size_t offset, T& out) noexcept {
     return spzr::mem::safeReadField<T>(base, offset, out);
 }
+
+#if defined(SPZR_NEWER_SUPPORT)
+// Experimental 1.26.62 identity reader. The target binary confirms BlockSource
+// getBlock at slot 2 and Block::isSolidBlockingBlock loads Block::mBlockType at
+// +0x68. BlockType +0xe8 is inferred from the matching generated LeviLamina layout,
+// not independently confirmed in this stripped binary. Keep this path behind both
+// the exact 1.26.62 update RVA and exact getBlock function address. Any failed read
+// yields unknown/fallback rather than an inferred block ID.
+constexpr std::uintptr_t kBlockGetRva2662 = 0x10371934u;
+constexpr std::size_t kBlockTypePointerOffset2662 = 0x68;
+constexpr std::size_t kBlockTypeNameStringOffset2662 = 0xe8;
+
+bool copyBlockIdentity2662(void* region, const std::int32_t* position,
+                           char* out, std::size_t outCapacity) noexcept {
+    if (out && outCapacity) out[0] = '\0';
+    if (!region || !position || !out || outCapacity < 2 ||
+        !g_blockIdentityEnabled.load(std::memory_order_acquire)) return false;
+
+    const BlockGetterFn getter = g_blockGetterFn.load(std::memory_order_acquire);
+    if (!getter) return false;
+    const void* block = getter(region, position); // Block const& is returned in x0.
+    if (!spzr::mem::plausibleUserRange(
+            block, kBlockTypePointerOffset2662 + sizeof(void*), alignof(void*))) return false;
+
+    void* blockType = nullptr;
+    if (!safeField(block, kBlockTypePointerOffset2662, blockType) ||
+        !spzr::mem::plausibleUserRange(
+            blockType, kBlockTypeNameStringOffset2662 + 24, alignof(void*))) return false;
+
+    struct CachedIdentity { const void* type; char id[128]; };
+    static std::array<CachedIdentity, 96> cache{};
+    static std::size_t replacement = 0;
+    for (const auto& entry : cache) {
+        if (entry.type != blockType || entry.id[0] == '\0') continue;
+        const std::size_t cachedLength = std::strlen(entry.id);
+        if (cachedLength >= outCapacity) return false;
+        std::memcpy(out, entry.id, cachedLength + 1);
+        return true;
+    }
+
+    // Copy the remote libc++ string representation to local bytes first. Never call
+    // std::string::size()/data() on the target address: a bad layout must fail closed.
+    const auto stringAddress = reinterpret_cast<std::uintptr_t>(blockType) +
+                               kBlockTypeNameStringOffset2662;
+    if (stringAddress < reinterpret_cast<std::uintptr_t>(blockType)) return false;
+    std::uint8_t raw[24]{};
+    if (!safeRead(reinterpret_cast<const void*>(stringAddress), raw, sizeof(raw),
+                  alignof(void*))) return false;
+
+    std::size_t length = 0;
+    const char* name = nullptr;
+    std::array<char, 23> shortString{};
+    if ((raw[0] & 1u) == 0u) {
+        // libc++ short-string form: encoded size in byte zero, characters at +1.
+        length = raw[0] >> 1u;
+        if (length == 0 || length > shortString.size()) return false;
+        std::memcpy(shortString.data(), raw + 1, length);
+        name = shortString.data();
+    } else {
+        // libc++ long-string form on little-endian AArch64: size at +8, data at +16.
+        std::uint64_t remoteLength = 0;
+        const char* remoteData = nullptr;
+        std::memcpy(&remoteLength, raw + 8, sizeof(remoteLength));
+        std::memcpy(&remoteData, raw + 16, sizeof(remoteData));
+        if (remoteLength == 0 || remoteLength > 127 || remoteLength >= outCapacity ||
+            !spzr::mem::plausibleUserRange(remoteData, static_cast<std::size_t>(remoteLength))) {
+            return false;
+        }
+        length = static_cast<std::size_t>(remoteLength);
+        if (!safeRead(remoteData, out, length)) return false;
+        name = out;
+    }
+    if (length >= outCapacity || length > 127) return false;
+    if (name != out) std::memcpy(out, name, length);
+    out[length] = '\0';
+
+    const std::string_view id(out, length);
+    const std::size_t colon = id.find(':');
+    if (colon == std::string_view::npos || colon == 0 || colon + 1 >= length ||
+        id.find(':', colon + 1) != std::string_view::npos) {
+        out[0] = '\0';
+        return false;
+    }
+    for (char c : id) {
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' ||
+              c == '-' || c == '.' || c == '/' || c == ':')) {
+            out[0] = '\0';
+            return false;
+        }
+    }
+    if (id.starts_with("minecraft:")) {
+        auto& entry = cache[replacement++ % cache.size()];
+        entry.type = blockType;
+        std::memcpy(entry.id, out, length + 1);
+    }
+    return true;
+}
+#endif
 
 bool validObjectInstance(const void* instance, void**& vtableOut) noexcept {
     vtableOut = nullptr;
@@ -254,7 +361,32 @@ void* queryRegion2660(void* client, void* player) noexcept {
         [](std::uintptr_t addr) noexcept {
             return spzr::mem::plausibleCodePointer(reinterpret_cast<const void*>(addr));
         });
-    return valid ? region : nullptr;
+    if (!valid) {
+        g_blockGetterFn.store(nullptr, std::memory_order_release);
+        return nullptr;
+    }
+
+    if (g_blockIdentityEnabled.load(std::memory_order_acquire)) {
+        void** regionVtable = nullptr;
+        void* rawGetter = nullptr;
+        const std::uintptr_t moduleBase =
+            sprbedrock::memory::mappedModuleBase("libminecraftpe.so");
+        const auto expectedGetter = moduleBase ? moduleBase + kBlockGetRva2662
+                                               : std::uintptr_t{0};
+        if (moduleBase && validObjectInstance(region, regionVtable) &&
+            safeValue(regionVtable + 2u, rawGetter) &&
+            spzr::mem::untagPointer(rawGetter) ==
+                spzr::mem::untagAddress(expectedGetter) &&
+            spzr::mem::plausibleCodePointer(rawGetter)) {
+            g_blockGetterFn.store(reinterpret_cast<BlockGetterFn>(rawGetter),
+                                  std::memory_order_release);
+        } else {
+            g_blockGetterFn.store(nullptr, std::memory_order_release);
+        }
+    } else {
+        g_blockGetterFn.store(nullptr, std::memory_order_release);
+    }
+    return region;
 }
 
 std::size_t resolvePlayerStateVectorOffset2660(const void* player) noexcept {
@@ -496,6 +628,10 @@ void BedrockRuntime::pumpAudioWithoutHook() noexcept {
 
 bool BedrockRuntime::installHook() noexcept {
     if (hookInstalled_.load(std::memory_order_acquire)) return true;
+#if defined(SPZR_NEWER_SUPPORT)
+    g_blockIdentityEnabled.store(false, std::memory_order_release);
+    g_blockGetterFn.store(nullptr, std::memory_order_release);
+#endif
     // 1) known prologue shapes (7 -> 6 -> 5 store pairs), 2) anchor fallback.
     auto updateMatch = sprbedrock::memory::resolveSignatureVariants(
         kClientUpdatePatterns, kClientUpdatePatternCount, "libminecraftpe.so");
@@ -782,6 +918,10 @@ bool BedrockRuntime::installHook() noexcept {
         const std::uintptr_t rva = updateAddress -
                                    (reinterpret_cast<std::uintptr_t>(
                                         sprbedrock::memory::mappedModuleBase("libminecraftpe.so")));
+        const bool blockIdentityBuild = (rva == kUpdateRva2662);
+        g_blockIdentityEnabled.store(blockIdentityBuild, std::memory_order_release);
+        SPZR_LOGW("BAR identity reader: experimental 1.26.62 path {} (BlockType name layout not binary-verified)",
+                  blockIdentityBuild ? "enabled" : "disabled; using unknown/fallback");
         const bool deadUiCallback =
             (rva == kDeadUiCallbackRva2660 || rva == kDeadUiCallbackRva2662);
         if (deadUiCallback) {
@@ -839,6 +979,8 @@ void BedrockRuntime::removeHook() noexcept {
     g_getLocalPlayerFn.store(nullptr, std::memory_order_release);
 #if defined(SPZR_NEWER_SUPPORT)
     g_getRegionFn.store(nullptr, std::memory_order_release);
+    g_blockGetterFn.store(nullptr, std::memory_order_release);
+    g_blockIdentityEnabled.store(false, std::memory_order_release);
     g_blockSolidVtableSlot.store(newer2660::kDefaultBlockSolidVtableSlot,
                                  std::memory_order_release);
     g_checkedClientVtable = nullptr;
@@ -994,19 +1136,36 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
     }
 
     const void* priorRegion = region_.exchange(region, std::memory_order_acq_rel);
-    if (region && region != priorRegion) {
-        if (priorRegion != nullptr) {
-            // Dimension transition (Overworld <-> Nether <-> End): release channels
-            // tracked at the old dimension's coordinates before binding the new region.
-            audio::FmodSourceOcclusion::stop();
-            audio::FmodChannelTap::stop();
-            hadOcclusionModeSnapshot_ = false;
-            wasAnyPerSourceActive_ = false;
-            haveLastMeasuredPos_ = false;
+    if (region && region != priorRegion && priorRegion != nullptr) {
+        // Dimension transition (Overworld <-> Nether <-> End): release channels
+        // tracked at the old dimension's coordinates before binding the new region.
+        audio::FmodSourceOcclusion::stop();
+        audio::FmodChannelTap::stop();
+        hadOcclusionModeSnapshot_ = false;
+        wasAnyPerSourceActive_ = false;
+        haveLastMeasuredPos_ = false;
+    }
+    if (region) {
+        // Refresh the optional callback every frame: the exact-build gate is finalized
+        // just after the hook is installed, and may become available after first bind.
+        BedrockBlockWorld::BlockIdentityFn identityFn = nullptr;
+#if defined(SPZR_NEWER_SUPPORT)
+        if (g_blockIdentityEnabled.load(std::memory_order_acquire) &&
+            g_blockGetterFn.load(std::memory_order_acquire) != nullptr) {
+            identityFn = &copyBlockIdentity2662;
         }
+#endif
         world_.bind(region, g_solidFunction.load(std::memory_order_acquire),
-                    std::this_thread::get_id(), 0.75f);
-    } else if (!region && priorRegion) {
+                    std::this_thread::get_id(), 0.75f, identityFn);
+        if (region != priorRegion) {
+            if (identityFn) {
+                SPZR_LOGW("experimental BAR block-ID reader enabled for verified 1.26.62 getBlock path; "
+                          "BlockType name layout remains unverified and may fail closed to fallback");
+            } else {
+                SPZR_LOGW("BAR block identity accessor unavailable; raycast hits remain unknown and use fallback");
+            }
+        }
+    } else if (priorRegion) {
         world_.clear();
         audio::FmodSourceOcclusion::stop();
         audio::FmodChannelTap::stop();

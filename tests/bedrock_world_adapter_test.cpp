@@ -1,13 +1,23 @@
 #include "bedrock/BedrockBlockWorld.hpp"
 
 #include <cstdio>
+#include <cstring>
 #include <thread>
 
 namespace {
-struct SolidCell { int x, y, z; };
+struct SolidCell { int x, y, z; const char* id; };
 bool solid(void* raw, const std::int32_t* p) {
     const auto* c = static_cast<const SolidCell*>(raw);
-    return c->x == p[0] && c->y == p[1] && c->z == p[2];
+    return c->x == p[0] && c->y == p[1] && c->z == p[2] &&
+           std::strcmp(c->id, "minecraft:water") != 0;
+}
+bool identity(void* raw, const std::int32_t* p, char* out, std::size_t capacity) {
+    const auto* c = static_cast<const SolidCell*>(raw);
+    if (c->x != p[0] || c->y != p[1] || c->z != p[2] || !c->id) return false;
+    const std::size_t length = std::strlen(c->id);
+    if (length + 1 > capacity) return false;
+    std::memcpy(out, c->id, length + 1);
+    return true;
 }
 }
 
@@ -18,7 +28,7 @@ int main() {
         ++checks;
         if (!ok) { ++failures; std::fprintf(stderr, "FAIL: %s\n", label); }
     };
-    SolidCell wall{3, 0, 0};
+    SolidCell wall{3, 0, 0, "minecraft:wool"};
     bedrock::BedrockBlockWorld world;
     world.bind(&wall, &solid, std::this_thread::get_id(), 0.7f);
     check(world.available(), "world is available after binding region and function");
@@ -35,6 +45,26 @@ int main() {
           "unidentified solid block gets conservative default acoustic profile");
     check(airProfile.absorption == 0.0f && airProfile.reflectivity == 0.0f,
           "empty voxel has a zero acoustic profile");
+
+    // Drive BAR through the real DDA hit coordinate using a test-only verified-ID
+    // provider. This exercises the same hit -> acousticsAt -> profile path used live.
+    world.bind(&wall, &solid, std::this_thread::get_id(), 0.7f, &identity);
+    hit = world.raycast({0.5, 0.5, 0.5}, {5.5, 0.5, 0.5}, nullptr);
+    const auto woolProfile = world.acousticsAt(hit.block);
+    check(hit.hit && hit.block.x == wall.x && woolProfile.reflectivity == 0.1f &&
+              woolProfile.absorption == 1.5f && woolProfile.diffuse,
+          "raycast hit resolves block identity and applies wool BAR profile");
+    wall.id = "minecraft:water";
+    const auto waterProfile = world.acousticsAt({3, 0, 0});
+    check(waterProfile.fluid && world.water({3, 0, 0}),
+          "resolved fluid identity reaches the existing underwater probe");
+    wall.id = "minecraft:unknown_test_block";
+    const auto unknownProfile = world.acousticsAt({3, 0, 0});
+    check(unknownProfile.reflectivity == 0.7f &&
+              unknownProfile.absorption == spr::kDefaultAbsorption,
+          "unmapped identity retains configured fallback rather than guessing");
+    wall.id = "minecraft:wool";
+
     const spr::BlockPos ignored{3, 0, 0};
     check(!world.raycast({0.5, 0.5, 0.5}, {5.5, 0.5, 0.5}, &ignored).hit,
           "ignored collision block does not terminate ray");
