@@ -125,6 +125,7 @@ std::atomic<VtableGetterFn> g_getRegionFn{nullptr};
 std::atomic<std::size_t> g_blockSolidVtableSlot{newer2660::kDefaultBlockSolidVtableSlot};
 std::atomic<BlockGetterFn> g_blockGetterFn{nullptr};
 std::atomic<bool> g_blockIdentityEnabled{false};
+std::atomic<bool> g_blockIdentityFailureLogged{false};
 // Cached read-only vtable inspections (game-thread only, reset on unhook).
 void** g_checkedClientVtable = nullptr;
 newer2660::ClientSlotBinding g_clientSlots{};
@@ -163,19 +164,50 @@ constexpr std::size_t kBlockTypeNameStringOffset2662 = 0xe8;
 bool copyBlockIdentity2662(void* region, const std::int32_t* position,
                            char* out, std::size_t outCapacity) noexcept {
     if (out && outCapacity) out[0] = '\0';
-    if (!region || !position || !out || outCapacity < 2 ||
-        !g_blockIdentityEnabled.load(std::memory_order_acquire)) return false;
+    if (!g_blockIdentityEnabled.load(std::memory_order_acquire)) return false;
+    const auto logFailure = [&](const char* stage, const std::uint8_t* raw) noexcept {
+        if (g_blockIdentityFailureLogged.exchange(true, std::memory_order_acq_rel)) return;
+        if (raw) {
+            char bytes[49]{};
+            for (std::size_t i = 0; i < 24; ++i) {
+                std::snprintf(bytes + i * 2, sizeof(bytes) - i * 2, "%02x", raw[i]);
+            }
+            SPZR_LOGW("BAR identity reader failed stage={} pos=({},{},{}) string24={} "
+                      "(safe fallback)", stage, position ? position[0] : 0,
+                      position ? position[1] : 0, position ? position[2] : 0, bytes);
+        } else {
+            SPZR_LOGW("BAR identity reader failed stage={} pos=({},{},{}) (safe fallback)",
+                      stage, position ? position[0] : 0, position ? position[1] : 0,
+                      position ? position[2] : 0);
+        }
+    };
+    const auto fail = [&](const char* stage) noexcept {
+        logFailure(stage, nullptr);
+        if (out && outCapacity) out[0] = '\0';
+        return false;
+    };
+    const auto failRaw = [&](const char* stage, const std::uint8_t* raw) noexcept {
+        logFailure(stage, raw);
+        if (out && outCapacity) out[0] = '\0';
+        return false;
+    };
 
+    if (!region || !position || !out || outCapacity < 2) return fail("invalid arguments");
     const BlockGetterFn getter = g_blockGetterFn.load(std::memory_order_acquire);
-    if (!getter) return false;
+    if (!getter) return fail("getBlock pointer unavailable");
     const void* block = getter(region, position); // Block const& is returned in x0.
     if (!spzr::mem::plausibleUserRange(
-            block, kBlockTypePointerOffset2662 + sizeof(void*), alignof(void*))) return false;
+            block, kBlockTypePointerOffset2662 + sizeof(void*), alignof(void*))) {
+        return fail("getBlock returned implausible Block");
+    }
 
     void* blockType = nullptr;
-    if (!safeField(block, kBlockTypePointerOffset2662, blockType) ||
-        !spzr::mem::plausibleUserRange(
-            blockType, kBlockTypeNameStringOffset2662 + 24, alignof(void*))) return false;
+    if (!safeField(block, kBlockTypePointerOffset2662, blockType))
+        return fail("Block::mBlockType read failed");
+    if (!spzr::mem::plausibleUserRange(
+            blockType, kBlockTypeNameStringOffset2662 + 24, alignof(void*))) {
+        return fail("Block::mBlockType pointer implausible");
+    }
 
     struct CachedIdentity { const void* type; char id[128]; };
     static std::array<CachedIdentity, 96> cache{};
@@ -183,44 +215,45 @@ bool copyBlockIdentity2662(void* region, const std::int32_t* position,
     for (const auto& entry : cache) {
         if (entry.type != blockType || entry.id[0] == '\0') continue;
         const std::size_t cachedLength = std::strlen(entry.id);
-        if (cachedLength >= outCapacity) return false;
+        if (cachedLength >= outCapacity) return fail("cached identifier exceeds buffer");
         std::memcpy(out, entry.id, cachedLength + 1);
         return true;
     }
 
     // Copy the remote libc++ string representation to local bytes first. Never call
     // std::string::size()/data() on the target address: a bad layout must fail closed.
-    const auto stringAddress = reinterpret_cast<std::uintptr_t>(blockType) +
-                               kBlockTypeNameStringOffset2662;
-    if (stringAddress < reinterpret_cast<std::uintptr_t>(blockType)) return false;
+    const auto typeAddress = reinterpret_cast<std::uintptr_t>(blockType);
+    const auto stringAddress = typeAddress + kBlockTypeNameStringOffset2662;
+    if (stringAddress < typeAddress) return fail("name-string address overflow");
     std::uint8_t raw[24]{};
     if (!safeRead(reinterpret_cast<const void*>(stringAddress), raw, sizeof(raw),
-                  alignof(void*))) return false;
+                  alignof(void*))) return fail("name-string object unreadable");
 
     std::size_t length = 0;
     const char* name = nullptr;
     std::array<char, 23> shortString{};
     if ((raw[0] & 1u) == 0u) {
-        // libc++ short-string form: encoded size in byte zero, characters at +1.
+        // Current candidate libc++ short-string form: encoded size at byte zero.
         length = raw[0] >> 1u;
-        if (length == 0 || length > shortString.size()) return false;
+        if (length == 0 || length > shortString.size())
+            return failRaw("short-string size encoding", raw);
         std::memcpy(shortString.data(), raw + 1, length);
         name = shortString.data();
     } else {
-        // libc++ long-string form on little-endian AArch64: size at +8, data at +16.
+        // Current candidate libc++ long-string form: size at +8, data at +16.
         std::uint64_t remoteLength = 0;
         const char* remoteData = nullptr;
         std::memcpy(&remoteLength, raw + 8, sizeof(remoteLength));
         std::memcpy(&remoteData, raw + 16, sizeof(remoteData));
         if (remoteLength == 0 || remoteLength > 127 || remoteLength >= outCapacity ||
             !spzr::mem::plausibleUserRange(remoteData, static_cast<std::size_t>(remoteLength))) {
-            return false;
+            return failRaw("long-string size/pointer encoding", raw);
         }
         length = static_cast<std::size_t>(remoteLength);
-        if (!safeRead(remoteData, out, length)) return false;
+        if (!safeRead(remoteData, out, length)) return failRaw("long-string data unreadable", raw);
         name = out;
     }
-    if (length >= outCapacity || length > 127) return false;
+    if (length >= outCapacity || length > 127) return failRaw("name length invalid", raw);
     if (name != out) std::memcpy(out, name, length);
     out[length] = '\0';
 
@@ -228,14 +261,12 @@ bool copyBlockIdentity2662(void* region, const std::int32_t* position,
     const std::size_t colon = id.find(':');
     if (colon == std::string_view::npos || colon == 0 || colon + 1 >= length ||
         id.find(':', colon + 1) != std::string_view::npos) {
-        out[0] = '\0';
-        return false;
+        return failRaw("identifier format invalid", raw);
     }
     for (char c : id) {
         if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' ||
               c == '-' || c == '.' || c == '/' || c == ':')) {
-            out[0] = '\0';
-            return false;
+            return failRaw("identifier contains invalid characters", raw);
         }
     }
     if (id.starts_with("minecraft:")) {
@@ -631,6 +662,7 @@ bool BedrockRuntime::installHook() noexcept {
 #if defined(SPZR_NEWER_SUPPORT)
     g_blockIdentityEnabled.store(false, std::memory_order_release);
     g_blockGetterFn.store(nullptr, std::memory_order_release);
+    g_blockIdentityFailureLogged.store(false, std::memory_order_release);
 #endif
     // 1) known prologue shapes (7 -> 6 -> 5 store pairs), 2) anchor fallback.
     auto updateMatch = sprbedrock::memory::resolveSignatureVariants(
