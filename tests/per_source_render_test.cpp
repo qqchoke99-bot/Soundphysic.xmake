@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "audio/FmodMasterEfxBridge.hpp"
+#include "audio/FmodChannelTap.hpp"
 #include "audio/PushSourceRenderer.hpp"
 
 namespace {
@@ -31,9 +32,13 @@ int main(int argc, char** argv) {
     }
     using GetSystemFn = void* (*)();
     using ProcessFn = std::int32_t (*)(const float*, float*, unsigned int, int);
+    using ProcessChannelFn = std::int32_t (*)(void*, const float*, float*, unsigned int, int);
     auto getSystem = reinterpret_cast<GetSystemFn>(dlsym(library, "fakeFmodSystem"));
     auto process = reinterpret_cast<ProcessFn>(dlsym(library, "fakeFmodProcess"));
-    if (!getSystem || !process) {
+    auto processMaster = reinterpret_cast<ProcessFn>(dlsym(library, "fakeFmodProcessMaster"));
+    auto processChannel = reinterpret_cast<ProcessChannelFn>(
+        dlsym(library, "fakeFmodProcessChannel"));
+    if (!getSystem || !process || !processMaster || !processChannel) {
         dlclose(library);
         std::fprintf(stderr, "[per-source] fake FMOD entry point missing\n");
         return 1;
@@ -94,6 +99,105 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(after.blocksSubmitted),
                     after.liveSources, leak);
         return (after.blocksSubmitted == 0 && after.liveSources == 0 && leak == 0.0) ? 0 : 1;
+    }
+
+    if (mode == "hrtf") {
+        using Renderer = sprbedrock::audio::PushSourceRenderer;
+        if (!Renderer::hrtfAvailable() || !Renderer::setHrtfEnabled(true)) {
+            std::fprintf(stderr, "[per-source] OpenAL Soft HRTF loopback unavailable\n");
+            return 1;
+        }
+        constexpr std::uintptr_t kHrtfChannelAddress = 0x7001;
+        void* const channel = reinterpret_cast<void*>(kHrtfChannelAddress);
+        const std::uint32_t tapId =
+            sprbedrock::audio::FmodChannelTap::attachFresh(getSystem(), channel);
+        if (tapId == 0 ||
+            !Renderer::publishChannelHrtfPosition(tapId, -2.0f, 0.0f, -3.0f)) {
+            std::fprintf(stderr, "[per-source] HRTF channel/pose setup failed\n");
+            return 1;
+        }
+        sprbedrock::audio::FmodChannelTap::setHrtfRoutable(channel, true);
+        std::array<float, kFrames * 2> source{};
+        for (int f = 0; f < 96; ++f) {
+            source[static_cast<std::size_t>(f) * 2] = 0.45f;
+            source[static_cast<std::size_t>(f) * 2 + 1] = 0.45f;
+        }
+        double returnedEnergy = 0.0;
+        double leftEnergy = 0.0;
+        double rightEnergy = 0.0;
+        bool originalWasMuted = true;
+        for (int block = 0; block < 24; ++block) {
+            std::array<float, kFrames * 2> channelOut{};
+            std::array<float, kFrames * 2> dryIn{};
+            std::array<float, kFrames * 2> dryOut{};
+            processChannel(channel, source.data(), channelOut.data(), kFrames, 2);
+            for (float sample : channelOut) originalWasMuted &= sample == 0.0f;
+            processMaster(dryIn.data(), dryOut.data(), kFrames, 2);
+            for (std::size_t frame = 0; frame < kFrames; ++frame) {
+                const double left = dryOut[frame * 2];
+                const double right = dryOut[frame * 2 + 1];
+                leftEnergy += left * left;
+                rightEnergy += right * right;
+                returnedEnergy += left * left + right * right;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        const bool disabled = Renderer::setHrtfEnabled(false);
+        std::array<float, kFrames * 2> passThrough{};
+        processChannel(channel, source.data(), passThrough.data(), kFrames, 2);
+        bool dryRestored = true;
+        for (std::size_t i = 0; i < source.size(); ++i)
+            dryRestored &= passThrough[i] == source[i];
+        std::array<float, kFrames * 2> dryIn{};
+        std::array<float, kFrames * 2> dryOut{};
+        for (int i = 0; i < 4; ++i) {
+            processMaster(dryIn.data(), dryOut.data(), kFrames, 2);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        sprbedrock::audio::FmodChannelTap::detachChannel(channel);
+
+        // Reusing the renderer after disable/retire must not keep a stale channel-ID
+        // map entry or leak the previous source's left-side pose into the new one.
+        constexpr std::uintptr_t kSecondHrtfChannelAddress = 0x7002;
+        void* const secondChannel = reinterpret_cast<void*>(kSecondHrtfChannelAddress);
+        const std::uint32_t secondTapId =
+            sprbedrock::audio::FmodChannelTap::attachFresh(getSystem(), secondChannel);
+        bool rightWasMuted = true;
+        double secondLeftEnergy = 0.0;
+        double secondRightEnergy = 0.0;
+        double secondEnergy = 0.0;
+        bool secondSetup = secondTapId != 0 && Renderer::setHrtfEnabled(true) &&
+            Renderer::publishChannelHrtfPosition(secondTapId, 2.0f, 0.0f, -3.0f);
+        sprbedrock::audio::FmodChannelTap::setHrtfRoutable(secondChannel, secondSetup);
+        if (secondSetup) {
+            for (int block = 0; block < 20; ++block) {
+                std::array<float, kFrames * 2> channelOut{};
+                processChannel(secondChannel, source.data(), channelOut.data(), kFrames, 2);
+                for (float sample : channelOut) rightWasMuted &= sample == 0.0f;
+                processMaster(dryIn.data(), dryOut.data(), kFrames, 2);
+                for (std::size_t frame = 0; frame < kFrames; ++frame) {
+                    const double left = dryOut[frame * 2];
+                    const double right = dryOut[frame * 2 + 1];
+                    secondLeftEnergy += left * left;
+                    secondRightEnergy += right * right;
+                    secondEnergy += left * left + right * right;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
+        Renderer::setHrtfEnabled(false);
+        sprbedrock::audio::FmodChannelTap::detachChannel(secondChannel);
+        std::printf("[per-source] HRTF: available=%d enabled=%d muted=%d "
+                    "energy=%g left=%g right=%g dryRestored=%d "
+                    "reusedEnergy=%g reusedLeft=%g reusedRight=%g\n",
+                    Renderer::hrtfAvailable() ? 1 : 0, Renderer::hrtfEnabled() ? 1 : 0,
+                    originalWasMuted ? 1 : 0, returnedEnergy, leftEnergy, rightEnergy,
+                    dryRestored ? 1 : 0, secondEnergy, secondLeftEnergy, secondRightEnergy);
+        return disabled && dryRestored && originalWasMuted && returnedEnergy > 1.0e-6 &&
+                       leftEnergy > rightEnergy * 1.05 && secondSetup && rightWasMuted &&
+                       secondEnergy > 1.0e-6 && secondRightEnergy > secondLeftEnergy * 1.05
+                   ? 0
+                   : 1;
     }
 
     if (mode == "cap") {

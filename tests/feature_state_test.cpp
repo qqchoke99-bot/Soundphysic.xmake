@@ -15,6 +15,7 @@ int main() {
     check(value.reverb && value.echo && value.occlusion && value.doppler,
           "all five EFX modules match the UI defaults");
     check(!value.rtAudio, "RT Audio (Beta) defaults to off");
+    check(!value.hrtf, "HRTF (Beta) defaults to off");
     check(value.soundOcclusion && value.occlusionLowpass && value.occlusionVolume,
           "occlusion sub-controls and occlusion volume start enabled");
     auto modes = value.occlusionModes();
@@ -84,6 +85,10 @@ int main() {
     check(state.get().rtAudio, "RT Audio (Beta) toggles on cleanly");
     state.setRtAudio(false);
     check(!state.get().rtAudio, "RT Audio (Beta) toggles off cleanly");
+    state.setHrtf(true);
+    check(state.get().hrtf, "HRTF (Beta) toggles on cleanly");
+    state.setHrtf(false);
+    check(!state.get().hrtf, "HRTF (Beta) toggles off cleanly");
 
     // Enabling it must not disturb any other module.
     const auto before = state.get();
@@ -93,7 +98,8 @@ int main() {
           before.occlusion == after.occlusion && before.doppler == after.doppler &&
           before.soundOcclusion == after.soundOcclusion &&
           before.occlusionVolume == after.occlusionVolume &&
-          before.occlusionLowpass == after.occlusionLowpass,
+          before.occlusionLowpass == after.occlusionLowpass &&
+          before.hrtf == after.hrtf,
           "RT Audio leaves every other feature toggle untouched");
     state.setRtAudio(false);
 

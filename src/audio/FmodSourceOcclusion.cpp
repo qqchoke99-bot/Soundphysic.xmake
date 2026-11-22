@@ -1,4 +1,5 @@
 #include "audio/FmodSourceOcclusion.hpp"
+#include "audio/FmodSourceTap.hpp"
 
 #include <dlfcn.h>
 
@@ -8,6 +9,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <utility>
 #include <mutex>
 
 #include "audio/DopplerMath.hpp"
@@ -142,6 +144,8 @@ struct Slot {
         dopplerWrite = 0;
         dopplerPhase = 0.0f;
         currentDspDoppler = 1.0f;
+        rtRedirected = false;
+        rtX = rtY = rtZ = 0.0f;
     }
 
     std::atomic<bool> active{false};
@@ -165,6 +169,8 @@ struct Slot {
     double lastDopplerTime{0.0};
     bool basePitchCaptured{false};
     bool pitchModified{false};
+    bool rtRedirected{false};
+    float rtX{0.0f}, rtY{0.0f}, rtZ{0.0f};
 
     // Mixer-thread-only DSP state (initialized before addDSP, never touched concurrently).
     float currentGain{1.0f};
@@ -191,6 +197,12 @@ struct Slot {
 
 std::mutex g_mutex;
 std::array<Slot, kMaxSources> g_slots{};
+struct RtRedirectEntry {
+    std::atomic<void*> channel{nullptr};
+    std::atomic<bool> active{false};
+    std::atomic<float> x{0.0f}, y{0.0f}, z{0.0f};
+};
+std::array<RtRedirectEntry, kMaxSources> g_rtRedirects{};
 Slot* g_pendingSlot = nullptr;
 
 std::atomic<bool> g_armed{false};
@@ -698,8 +710,40 @@ spr::Vec3 currentSlotVelocityLocked(Slot& slot, double nowSeconds) noexcept {
     return slot.velTracker.velocity();
 }
 
+void clearRtRedirect(void* channel) noexcept {
+    if (channel == nullptr) return;
+    for (auto& entry : g_rtRedirects) {
+        if (entry.channel.load(std::memory_order_acquire) != channel) continue;
+        entry.active.store(false, std::memory_order_release);
+        entry.channel.store(nullptr, std::memory_order_release);
+    }
+}
+
+void publishRtRedirect(std::size_t index, void* channel, bool active,
+                       spr::Vec3 position) noexcept {
+    if (index >= g_rtRedirects.size()) return;
+    auto& entry = g_rtRedirects[index];
+    if (!active || !doppler::finiteVec(position)) {
+        entry.active.store(false, std::memory_order_release);
+        entry.channel.store(channel, std::memory_order_release);
+        return;
+    }
+    entry.x.store(static_cast<float>(position.x), std::memory_order_relaxed);
+    entry.y.store(static_cast<float>(position.y), std::memory_order_relaxed);
+    entry.z.store(static_cast<float>(position.z), std::memory_order_relaxed);
+    entry.channel.store(channel, std::memory_order_release);
+    entry.active.store(true, std::memory_order_release);
+}
+
 void retireSlotLocked(Slot& slot, bool channelStillValid) noexcept {
     restoreSlotPitchLocked(slot, channelStillValid);
+    if (slot.rtRedirected && channelStillValid && slot.channel != nullptr) {
+        FmodSourceTap::applyRtAudioPosition(
+            slot.channel, slot.sourceX.load(std::memory_order_relaxed),
+            slot.sourceY.load(std::memory_order_relaxed),
+            slot.sourceZ.load(std::memory_order_relaxed));
+    }
+    clearRtRedirect(slot.channel);
     if (g_lockDsp != nullptr && g_system != nullptr) g_lockDsp(g_system);
     slot.active.store(false, std::memory_order_release);
     if (channelStillValid && slot.channel != nullptr && slot.dsp != nullptr &&
@@ -756,7 +800,10 @@ bool attachImpl(void* fmodSystem, void* channel, bool allowLog,
     if (g_system != fmodSystem || g_createDsp == nullptr) {
         if (g_system != nullptr && g_system != fmodSystem) {
             // Prior FMOD::System was replaced: drop stale slots without calling into it.
-            for (Slot& s : g_slots) s.reset();
+            for (Slot& s : g_slots) {
+                clearRtRedirect(s.channel);
+                s.reset();
+            }
         }
         g_system = fmodSystem;
         if (!resolveFmod()) {
@@ -809,6 +856,7 @@ bool attachImpl(void* fmodSystem, void* channel, bool allowLog,
     if (created == 0 && dsp != nullptr) {
         Slot& slot = g_slots[index];
         slot.reset();
+        publishRtRedirect(index, channel, false, {});
         slot.sampleRate.store(g_systemSampleRate, std::memory_order_relaxed);
         slot.channel = channel;
         slot.dsp = dsp;
@@ -816,6 +864,7 @@ bool attachImpl(void* fmodSystem, void* channel, bool allowLog,
         if (added == 0) {
             slot.active.store(true, std::memory_order_release);
         } else {
+            clearRtRedirect(channel);
             slot.reset();
         }
     }
@@ -976,6 +1025,50 @@ void FmodSourceOcclusion::clearOcclusionTargets() noexcept {
     g_lastCutoff.store(1.0f, std::memory_order_relaxed);
 }
 
+bool FmodSourceOcclusion::rtAudioRedirectPosition(void* channel, float& x,
+                                                        float& y,
+                                                        float& z) noexcept {
+    if (channel == nullptr) return false;
+    for (const auto& entry : g_rtRedirects) {
+        if (entry.channel.load(std::memory_order_acquire) != channel ||
+            !entry.active.load(std::memory_order_acquire)) continue;
+        const float px = entry.x.load(std::memory_order_relaxed);
+        const float py = entry.y.load(std::memory_order_relaxed);
+        const float pz = entry.z.load(std::memory_order_relaxed);
+        if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz)) return false;
+        x = px;
+        y = py;
+        z = pz;
+        return true;
+    }
+    return false;
+}
+
+void FmodSourceOcclusion::clearRtAudioRedirects() noexcept {
+    std::array<std::pair<void*, spr::Vec3>, kMaxSources> restore{};
+    std::size_t count = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        for (std::size_t i = 0; i < g_slots.size(); ++i) {
+            Slot& slot = g_slots[i];
+            if (slot.channel == nullptr || !slot.rtRedirected) continue;
+            restore[count++] = {slot.channel,
+                {slot.sourceX.load(std::memory_order_relaxed),
+                 slot.sourceY.load(std::memory_order_relaxed),
+                 slot.sourceZ.load(std::memory_order_relaxed)}};
+            slot.rtRedirected = false;
+            slot.rtX = slot.rtY = slot.rtZ = 0.0f;
+            publishRtRedirect(i, slot.channel, false, {});
+        }
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& item = restore[i];
+        FmodSourceTap::applyRtAudioPosition(item.first,
+            static_cast<float>(item.second.x), static_cast<float>(item.second.y),
+            static_cast<float>(item.second.z));
+    }
+}
+
 void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
                                  const spr::SoundPhysicsConfig& config) noexcept {
     const spr::OcclusionModeFlags modes{
@@ -988,7 +1081,8 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
 
 void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
                                  const spr::SoundPhysicsConfig& config,
-                                 spr::OcclusionModeFlags modes) noexcept {
+                                 spr::OcclusionModeFlags modes,
+                                 bool rayDirectionEnabled) noexcept {
     if (!config.enabled) return;
 
     const spr::Vec3 listener{
@@ -1004,15 +1098,31 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
     };
     std::array<PendingEval, kMaxSources> work{};
     std::size_t workCount = 0;
+    std::array<PendingEval, kMaxSources> restore{};
+    std::size_t restoreCount = 0;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         reapFinishedLocked();
         for (std::size_t i = 0; i < kMaxSources; ++i) {
             Slot& slot = g_slots[i];
             if (slot.channel == nullptr) continue;
-            refreshSlotFromFmod3DLocked(slot, nowSec);
+            if (!rayDirectionEnabled && !slot.rtRedirected)
+                refreshSlotFromFmod3DLocked(slot, nowSec);
+            if (!modes.anyEnabled() && !rayDirectionEnabled) {
+                if (slot.rtRedirected) {
+                    restore[restoreCount++] = PendingEval{
+                        i, slot.channel,
+                        {static_cast<double>(slot.sourceX.load(std::memory_order_relaxed)),
+                         static_cast<double>(slot.sourceY.load(std::memory_order_relaxed)),
+                         static_cast<double>(slot.sourceZ.load(std::memory_order_relaxed))}};
+                    slot.rtRedirected = false;
+                    publishRtRedirect(i, slot.channel, false, {});
+                }
+                slot.targetGain.store(1.0f, std::memory_order_release);
+                slot.targetCutoff.store(1.0f, std::memory_order_release);
+                continue;
+            }
             if (!slot.hasPosition.load(std::memory_order_acquire)) continue;
-            if (!modes.anyEnabled()) continue;
             slot.needsInitialEval.store(false, std::memory_order_release);
             work[workCount++] = PendingEval{
                 i,
@@ -1023,8 +1133,15 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
         }
     }
 
-    if (!modes.anyEnabled()) {
-        clearOcclusionTargets();
+    if (!modes.anyEnabled() && !rayDirectionEnabled) {
+        for (std::size_t i = 0; i < restoreCount; ++i) {
+            const auto& base = restore[i];
+            FmodSourceTap::applyRtAudioPosition(base.channel,
+                static_cast<float>(base.source.x), static_cast<float>(base.source.y),
+                static_cast<float>(base.source.z));
+        }
+        g_lastGain.store(1.0f, std::memory_order_relaxed);
+        g_lastCutoff.store(1.0f, std::memory_order_relaxed);
         return;
     }
     if (!std::isfinite(listener.x) || !std::isfinite(listener.y) ||
@@ -1044,8 +1161,11 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
     struct EvalOutput {
         std::size_t slotIndex{0};
         void* channel{nullptr};
+        spr::Vec3 source{};
+        spr::Vec3 effectiveSource{};
         float gain{1.0f};
         float cutoff{1.0f};
+        bool redirected{false};
     };
     std::array<EvalOutput, kMaxSources> outputs{};
     std::size_t outCount = 0;
@@ -1056,28 +1176,93 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
         input.source = work[w].source;
         input.listenerUnderwater = listenerUnderwater;
         input.sourceMaxDistance = static_cast<float>(config.maxSoundProcessingDistance);
-        const spr::DirectOcclusionResult res =
-            spr::AcousticEvaluator::evaluateDirectOcclusion(world, config, input, modes);
-        if (!res.evaluated) continue;
-
-        outputs[outCount++] = EvalOutput{
-            work[w].slotIndex,
-            work[w].channel,
-            std::clamp(res.directGain, 0.0f, 1.0f),
-            modes.lowpassEnabled() || listenerUnderwater
-                ? std::clamp(res.directCutoff, 0.010f, 1.0f)
-                : 1.0f};
+        if (rayDirectionEnabled) {
+            spr::SoundPhysicsConfig directionConfig = config;
+            // Per-source RT Audio runs at roughly 20 Hz. A modest ray budget keeps the
+            // game thread bounded while still tracing real first/second-bounce paths.
+            directionConfig.environmentEvaluationRayCount = std::min<std::uint32_t>(
+                directionConfig.environmentEvaluationRayCount, 12u);
+            directionConfig.environmentEvaluationRayBounces = std::min<std::uint32_t>(
+                directionConfig.environmentEvaluationRayBounces, 2u);
+            const spr::AcousticResult res =
+                spr::AcousticEvaluator::evaluate(world, directionConfig, input);
+            if (!res.evaluated) continue;
+            float directGain = 1.0f;
+            float directCutoff = 1.0f;
+            if (modes.anyEnabled()) {
+                const spr::DirectOcclusionResult direct =
+                    spr::AcousticEvaluator::evaluateDirectOcclusion(
+                        world, config, input, modes);
+                if (direct.evaluated) {
+                    directGain = std::clamp(direct.directGain, 0.0f, 1.0f);
+                    directCutoff = modes.lowpassEnabled() || listenerUnderwater
+                        ? std::clamp(direct.directCutoff, 0.010f, 1.0f) : 1.0f;
+                }
+            }
+            outputs[outCount++] = EvalOutput{
+                work[w].slotIndex, work[w].channel, work[w].source,
+                res.effectiveSource, directGain, directCutoff, res.redirected};
+        } else {
+            const spr::DirectOcclusionResult res =
+                spr::AcousticEvaluator::evaluateDirectOcclusion(world, config, input, modes);
+            if (!res.evaluated) continue;
+            outputs[outCount++] = EvalOutput{
+                work[w].slotIndex, work[w].channel, work[w].source, work[w].source,
+                std::clamp(res.directGain, 0.0f, 1.0f),
+                modes.lowpassEnabled() || listenerUnderwater
+                    ? std::clamp(res.directCutoff, 0.010f, 1.0f) : 1.0f,
+                false};
+        }
     }
 
     if (outCount == 0) return;
-    std::lock_guard<std::mutex> lock(g_mutex);
-    for (std::size_t k = 0; k < outCount; ++k) {
-        Slot& slot = g_slots[outputs[k].slotIndex];
-        // Verify the slot still owns the same channel before publishing targets.
-        if (slot.channel != outputs[k].channel) continue;
-        slot.targetGain.store(outputs[k].gain, std::memory_order_release);
-        slot.targetCutoff.store(outputs[k].cutoff, std::memory_order_release);
-        g_evaluated.fetch_add(1, std::memory_order_relaxed);
+    std::array<EvalOutput, kMaxSources> applyPositions{};
+    std::size_t applyCount = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        for (std::size_t k = 0; k < outCount; ++k) {
+            Slot& slot = g_slots[outputs[k].slotIndex];
+            // Verify the slot still owns the same channel before publishing targets.
+            if (slot.channel != outputs[k].channel) continue;
+            slot.targetGain.store(outputs[k].gain, std::memory_order_release);
+            slot.targetCutoff.store(outputs[k].cutoff, std::memory_order_release);
+            if (rayDirectionEnabled) {
+                const bool moved = outputs[k].redirected &&
+                    (!slot.rtRedirected ||
+                     std::abs(static_cast<float>(outputs[k].effectiveSource.x) - slot.rtX) > 0.01f ||
+                     std::abs(static_cast<float>(outputs[k].effectiveSource.y) - slot.rtY) > 0.01f ||
+                     std::abs(static_cast<float>(outputs[k].effectiveSource.z) - slot.rtZ) > 0.01f);
+                const bool restorePosition = !outputs[k].redirected && slot.rtRedirected;
+                publishRtRedirect(outputs[k].slotIndex, slot.channel,
+                                  outputs[k].redirected, outputs[k].effectiveSource);
+                slot.rtRedirected = outputs[k].redirected;
+                slot.rtX = outputs[k].redirected
+                    ? static_cast<float>(outputs[k].effectiveSource.x) : 0.0f;
+                slot.rtY = outputs[k].redirected
+                    ? static_cast<float>(outputs[k].effectiveSource.y) : 0.0f;
+                slot.rtZ = outputs[k].redirected
+                    ? static_cast<float>(outputs[k].effectiveSource.z) : 0.0f;
+                if (moved || restorePosition) {
+                    EvalOutput position = outputs[k];
+                    if (!position.redirected) position.effectiveSource = position.source;
+                    applyPositions[applyCount++] = position;
+                }
+            } else if (slot.rtRedirected) {
+                publishRtRedirect(outputs[k].slotIndex, slot.channel, false, {});
+                slot.rtRedirected = false;
+                slot.rtX = slot.rtY = slot.rtZ = 0.0f;
+                EvalOutput position = outputs[k];
+                position.effectiveSource = position.source;
+                applyPositions[applyCount++] = position;
+            }
+            g_evaluated.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    for (std::size_t i = 0; i < applyCount; ++i) {
+        const spr::Vec3 target = applyPositions[i].effectiveSource;
+        FmodSourceTap::applyRtAudioPosition(
+            applyPositions[i].channel, static_cast<float>(target.x),
+            static_cast<float>(target.y), static_cast<float>(target.z));
     }
 }
 
@@ -1106,7 +1291,7 @@ void FmodSourceOcclusion::updateDoppler(double nowSeconds, bool dopplerEnabled) 
     constexpr float kPitchSmoothTauSec = 0.045f;
     for (Slot& slot : g_slots) {
         if (slot.channel == nullptr) continue;
-        refreshSlotFromFmod3DLocked(slot, nowSeconds);
+        if (!slot.rtRedirected) refreshSlotFromFmod3DLocked(slot, nowSeconds);
         if (!slot.hasPosition.load(std::memory_order_acquire)) continue;
 
         const spr::Vec3 sourcePos{

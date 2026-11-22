@@ -64,7 +64,13 @@ public:
     // publishes gain/cutoff targets honoring all active occlusion toggles.
     static void update(const spr::IBlockWorld& world,
                        const spr::SoundPhysicsConfig& config,
-                       spr::OcclusionModeFlags modes) noexcept;
+                       spr::OcclusionModeFlags modes,
+                       bool rayDirectionEnabled = false) noexcept;
+    // Lock-free query used by the FMOD set3DAttributes detour to forward the game's
+    // source pose as the ray-cast reflected position while retaining the original pose.
+    static bool rtAudioRedirectPosition(void* channel, float& x, float& y,
+                                        float& z) noexcept;
+    static void clearRtAudioRedirects() noexcept;
     static void update(const spr::IBlockWorld& world,
                        const spr::SoundPhysicsConfig& config) noexcept;
 

@@ -40,16 +40,10 @@ namespace {
 // Current room acoustic result, published to per-source slots each update.
 static spr::AcousticResult g_publishedRoomAcoustics{};
 
-// Visitor for FmodChannelTap::forEachActiveChannel: hands the current room acoustic
-// result to every live tapped channel's renderer slot.
-void publishRoomToChannel(void* channel) noexcept {
-    const std::uint32_t tapId = audio::FmodChannelTap::tapIdForChannel(channel);
-    if (tapId == 0) return;
-    audio::PushSourceRenderer::publishChannelAcoustics(tapId, g_publishedRoomAcoustics);
-
-    // Keep the future HRTF route supplied with FMOD's current source position and
-    // listener head orientation. The direct FMOD path is not replaced until the
-    // renderer confirms this per-source pose is usable.
+void publishHrtfPose(void* channel, std::uint32_t tapId) noexcept {
+    if (channel == nullptr || tapId == 0) return;
+    // Keep the HRTF source/listener pose fresh independently of the slower 500 ms
+    // room-acoustics measurement cadence.
     audio::FmodChannelKinematics source{};
     const auto listener = audio::FmodSourceTap::listenerPose();
     audio::hrtf::RelativePosition relative{};
@@ -57,7 +51,21 @@ void publishRoomToChannel(void* channel) noexcept {
         audio::hrtf::toListenerSpace(listener, source.x, source.y, source.z, relative) &&
         audio::PushSourceRenderer::publishChannelHrtfPosition(
             tapId, relative.x, relative.y, relative.z);
+    if (!routable) audio::PushSourceRenderer::clearChannelHrtfPosition(tapId);
     audio::FmodChannelTap::setHrtfRoutable(channel, routable);
+}
+
+void publishHrtfPoseToChannel(void* channel) noexcept {
+    publishHrtfPose(channel, audio::FmodChannelTap::tapIdForChannel(channel));
+}
+
+// Visitor for FmodChannelTap::forEachActiveChannel: hands the current room acoustic
+// result to every live tapped channel's renderer slot.
+void publishRoomToChannel(void* channel) noexcept {
+    const std::uint32_t tapId = audio::FmodChannelTap::tapIdForChannel(channel);
+    if (tapId == 0) return;
+    audio::PushSourceRenderer::publishChannelAcoustics(tapId, g_publishedRoomAcoustics);
+    publishHrtfPose(channel, tapId);
 }
 
 #if defined(SPZR_NEWER_SUPPORT)
@@ -626,6 +634,7 @@ bool BedrockRuntime::disable() noexcept {
     listenerVelocity_.reset();
     hadOcclusionModeSnapshot_ = false;
     wasAnyPerSourceActive_ = false;
+    wasRtAudioActive_ = false;
     hadValidAcousticInputs_ = false;
     havePublishedRoom_ = false;
     lastPublishedWet_ = 0.0f;
@@ -1383,6 +1392,17 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
     const double kinNowSec =
         (monoNs > 0) ? (static_cast<double>(monoNs) * 1.0e-9) : nowSeconds;
     const auto features = FeatureState::instance().get();
+    // HRTF is an independent direct-audio route, not an EFX send: keep its toggle
+    // synchronized even while the room permission gate is closed or the player is in UI.
+    const bool hrtfAccepted = audio::PushSourceRenderer::setHrtfEnabled(features.hrtf);
+    if (features.hrtf && audio::PushSourceRenderer::running() && !hrtfAccepted) {
+        // Do not leave a menu card claiming an active effect when this OpenAL device
+        // cannot provide HRTF. A later user toggle can retry after audio is initialized.
+        FeatureState::instance().setHrtf(false);
+    }
+    if (features.hrtf && hrtfAccepted && audio::FmodSourceTap::installed()) {
+        audio::FmodChannelTap::forEachActiveChannel(&publishHrtfPoseToChannel);
+    }
     void* fmodSystem = audio::FmodSourceTap::latestSystem();
     const bool inLoadedWorld = havePosition && player != nullptr && region != nullptr;
     const bool inputsValid = havePosition && region != nullptr && world_.available();
@@ -1423,7 +1443,9 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         : spr::OcclusionModeFlags{false, false, false, false};
     const bool wantOcclusion = inputsValid && occModes.anyEnabled();
     const bool wantDoppler = inLoadedWorld && features.doppler;
-    const bool anyPerSourceActive = wantOcclusion || wantDoppler;
+    const bool rtAudioEnabled = inputsValid && features.rtAudio;
+    const bool anyPerSourceActive = wantOcclusion || wantDoppler || rtAudioEnabled;
+    const bool rtAudioChanged = rtAudioEnabled != wasRtAudioActive_;
     const bool trackWorldSources = audio::FmodSourceTap::installed() && inLoadedWorld;
 
     audio::FmodSourceOcclusion::setArmed(trackWorldSources);
@@ -1431,6 +1453,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
     if (!trackWorldSources) {
         hadOcclusionModeSnapshot_ = false;
         wasAnyPerSourceActive_ = false;
+        wasRtAudioActive_ = false;
         if (audio::FmodSourceOcclusion::status().attachedSources > 0) {
             audio::FmodSourceOcclusion::stop();
         }
@@ -1487,22 +1510,24 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         lastOcclusionModes_ = occModes;
         hadOcclusionModeSnapshot_ = true;
 
-        if (wantOcclusion) {
-            // Evaluate immediately on first frame for newly positioned 3D sounds and
-            // on any live Mod Menu toggle change, plus every 3 frames (~20 Hz) for
-            // continuous wall/doorway/moving-entity tracking.
-            if (modesChanged || reenabledPerSource ||
+        if (wantOcclusion || rtAudioEnabled || rtAudioChanged) {
+            // RT Audio (Beta) traces real per-source reflection paths and publishes the
+            // reflected source position to FMOD's normal 3D spatializer. Update at ~20 Hz,
+            // on toggles, and immediately for newly attached positioned channels.
+            if (modesChanged || reenabledPerSource || rtAudioChanged ||
                 audio::FmodSourceOcclusion::hasPendingInitialOcclusion() ||
                 (frame % 3U) == 0U) {
                 const auto config =
                     FeatureState::instance().applyTo(spr::SoundPhysicsConfig{});
-                audio::FmodSourceOcclusion::update(world_, config, occModes);
+                audio::FmodSourceOcclusion::update(
+                    world_, config, occModes, rtAudioEnabled);
             }
         } else if (modesChanged) {
             // All occlusion modes toggled off: restore bit-exact unity direct gain and
             // open filter immediately without detaching live 3D channels.
             audio::FmodSourceOcclusion::clearOcclusionTargets();
         }
+        wasRtAudioActive_ = rtAudioEnabled;
 
         // Frame-rate 3D Doppler update + finished-channel slot reaping (zero world
         // raycasts; restores original channel base pitch immediately when Doppler is off).
@@ -1510,6 +1535,8 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
     }
 
     if (!inputsValid) {
+        audio::FmodSourceOcclusion::clearRtAudioRedirects();
+        wasRtAudioActive_ = false;
         if (hadValidAcousticInputs_ || regionChanged) {
             hadValidAcousticInputs_ = false;
             hadOcclusionModeSnapshot_ = false;

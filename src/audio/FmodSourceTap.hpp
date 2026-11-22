@@ -13,7 +13,7 @@ struct FmodChannelKinematics {
 };
 
 // Raw FMOD listener pose needed to transform world-space source positions into the
-// listener's head-relative frame for a future HRTF renderer. forward/up are normalized
+// listener's head-relative frame for the OpenAL Soft HRTF renderer. forward/up are normalized
 // and orthogonalized by FmodSourceTap before publication.
 struct FmodListenerPose {
     float x = 0.0f, y = 0.0f, z = 0.0f;
@@ -100,6 +100,9 @@ public:
     // captured in ChannelControl::set3DAttributes for occlusion and Doppler tracking.
     static bool findChannelPosition(void* channel, float& x, float& y, float& z) noexcept;
     static bool findChannelKinematics(void* channel, FmodChannelKinematics& out) noexcept;
+    // Applies an RT Audio reflected position through FMOD's original wrapper, bypassing
+    // the set3DAttributes detour so the game's unreflected source pose remains cached.
+    static bool applyRtAudioPosition(void* channel, float x, float y, float z) noexcept;
     static void drainChannelPositions(
         void (*visitor)(void* channel, float x, float y, float z) noexcept) noexcept;
     static void drainChannelKinematics(

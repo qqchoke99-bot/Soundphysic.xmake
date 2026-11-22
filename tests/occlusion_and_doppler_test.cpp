@@ -129,6 +129,18 @@ struct VoxelWorld final : spr::IBlockWorld {
     }
 };
 
+struct VisibleRayWorld final : spr::IBlockWorld {
+    RayHit raycast(Vec3 from, Vec3 to, const BlockPos* ignore) const noexcept override {
+        if (ignore == nullptr) return {};
+        (void)to;
+        return {true, from + Vec3{4.0, 3.0, 2.0}, {0.0, 1.0, 0.0}, {100, 100, 100}};
+    }
+    float occlusion(BlockPos) const noexcept override { return 0.0f; }
+    float reflectivity(BlockPos) const noexcept override { return 0.8f; }
+    bool sturdyFace(BlockPos, Vec3) const noexcept override { return true; }
+    bool water(BlockPos) const noexcept override { return false; }
+};
+
 struct FakeFmodApi {
     void* lib = nullptr;
     void* (*system)() = nullptr;
@@ -255,6 +267,42 @@ DualToneResponse measureChannelResponse(FakeFmodApi& fmod, void* ch,
 
 double ratioDb(double g) {
     return 20.0 * std::log10(std::max(g, 1.0e-9));
+}
+
+void testRtAudioRayRedirect(FakeFmodApi& fmod) {
+    audio::FmodSourceOcclusion::stop();
+    VisibleRayWorld world;
+    SoundPhysicsConfig config{};
+    config.environmentEvaluationRayCount = 12;
+    config.environmentEvaluationRayBounces = 2;
+    config.soundOcclusion = false;
+    config.occlusionLowpass = false;
+    config.redirectNonOccludedSounds = false;
+
+    void* const channel = reinterpret_cast<void*>(0x2f00u);
+    expect(audio::FmodSourceOcclusion::attach(fmod.system(), channel),
+           "attach RT Audio reflection test channel");
+    audio::FmodSourceOcclusion::setListenerKinematics({1.5, 65.62, 0.5}, {}, 10.0);
+    audio::FmodSourceOcclusion::setSourceKinematics(
+        channel, {9.5, 65.0, 0.5}, {}, false, 10.0);
+
+    const OcclusionModeFlags noOcclusion{false, false, false, false};
+    audio::FmodSourceOcclusion::update(world, config, noOcclusion,
+                                       /*rayDirectionEnabled=*/true);
+    float rx = 0.0f, ry = 0.0f, rz = 0.0f;
+    const bool redirected =
+        audio::FmodSourceOcclusion::rtAudioRedirectPosition(channel, rx, ry, rz);
+    expect(redirected && std::isfinite(rx) && std::isfinite(ry) && std::isfinite(rz),
+           "RT Audio traces a real reflected source position with occlusion features off");
+    expect(std::abs(rx - 9.5f) > 0.01f || std::abs(ry - 65.0f) > 0.01f ||
+               std::abs(rz - 0.5f) > 0.01f,
+           "ray-cast reflection changes the world-space position sent to FMOD spatialization");
+
+    audio::FmodSourceOcclusion::update(world, config, noOcclusion,
+                                       /*rayDirectionEnabled=*/false);
+    expect(!audio::FmodSourceOcclusion::rtAudioRedirectPosition(channel, rx, ry, rz),
+           "turning RT Audio off clears its redirect so original FMOD positioning resumes");
+    audio::FmodSourceOcclusion::stop();
 }
 
 void testAllEightOcclusionModes(FakeFmodApi& fmod) {
@@ -1087,6 +1135,7 @@ int main() {
     expect(fmod.open(), "open fake libfmod.so runtime");
     if (!fmod.lib) return 1;
 
+    testRtAudioRayRedirect(fmod);
     testAllEightOcclusionModes(fmod);
     testVoxelGeometryClickFreeAndBurstAdoption(fmod);
     testDopplerEffectComprehensive(fmod);

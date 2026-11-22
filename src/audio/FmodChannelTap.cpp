@@ -141,6 +141,13 @@ Result readCallback(DspState* state, float* in, float* out, unsigned int frames,
         nframes, static_cast<std::size_t>(sprbedrock::audio::PushSourceRenderer::kMaxFrames)));
     if (PushSourceRenderer::submit(tapId, in, cappedFrames, channels, 1.0f)) {
         g_callbacks.fetch_add(1, std::memory_order_relaxed);
+        // Replace the original channel path only after its block was safely queued,
+        // the source has a fresh listener-relative pose, and the HRTF renderer is
+        // actually active. If any prerequisite fails, FMOD's dry audio stays intact.
+        if (tap->hrtfRoutable.load(std::memory_order_acquire) &&
+            PushSourceRenderer::hrtfEnabled()) {
+            std::fill_n(out, totalSamples, 0.0f);
+        }
     } else {
         g_ringFull.fetch_add(1, std::memory_order_relaxed);
     }

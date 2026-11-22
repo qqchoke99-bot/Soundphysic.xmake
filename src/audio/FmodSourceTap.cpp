@@ -317,8 +317,17 @@ Result set3DAttributesDetour(void* control, const FmodVector* position,
     const auto original =
         reinterpret_cast<Set3DAttributesFn>(waitOriginalPtr(&g_sourceOriginalRaw));
     if (!original) return 0;
-    const Result result = original(control, position, velocity);
+    FmodVector redirected{};
+    const FmodVector* forwardedPosition = position;
+    if (control != nullptr && position != nullptr &&
+        FmodSourceOcclusion::rtAudioRedirectPosition(
+            control, redirected.x, redirected.y, redirected.z)) {
+        forwardedPosition = &redirected;
+    }
+    const Result result = original(control, forwardedPosition, velocity);
     if (!g_installed.load(std::memory_order_acquire)) return result;
+    // Preserve the game's real source coordinates in the kinematics cache even though
+    // the FMOD call above receives RT Audio's ray-cast reflected position.
     if (result == 0 && position) {
         g_sourceX.store(position->x, std::memory_order_relaxed);
         g_sourceY.store(position->y, std::memory_order_relaxed);
@@ -676,6 +685,23 @@ bool FmodSourceTap::findChannelKinematics(void* channel,
         }
     }
     return found;
+}
+
+bool FmodSourceTap::applyRtAudioPosition(void* channel, float x, float y,
+                                          float z) noexcept {
+    if (!g_installed.load(std::memory_order_acquire) || channel == nullptr ||
+        !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return false;
+    const auto original =
+        reinterpret_cast<Set3DAttributesFn>(waitOriginalPtr(&g_sourceOriginalRaw));
+    if (original == nullptr) return false;
+    FmodVector position{x, y, z};
+    FmodVector velocity{};
+    FmodChannelKinematics kin{};
+    if (findChannelKinematics(channel, kin) && kin.hasVelocity &&
+        std::isfinite(kin.vx) && std::isfinite(kin.vy) && std::isfinite(kin.vz)) {
+        velocity = {kin.vx, kin.vy, kin.vz};
+    }
+    return original(channel, &position, &velocity) == 0;
 }
 
 bool FmodSourceTap::findChannelPosition(void* channel, float& x, float& y, float& z) noexcept {
