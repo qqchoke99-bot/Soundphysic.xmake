@@ -203,6 +203,15 @@ struct RtRedirectEntry {
     std::atomic<float> x{0.0f}, y{0.0f}, z{0.0f};
 };
 std::array<RtRedirectEntry, kMaxSources> g_rtRedirects{};
+std::atomic<std::uint32_t> g_rtActiveRedirects{0};
+std::atomic<std::uint64_t> g_rtRaycasts{0};
+std::atomic<std::uint64_t> g_rtReflectedEvaluations{0};
+std::atomic<std::uint64_t> g_rtPositionWrites{0};
+std::atomic<std::uint64_t> g_rtSet3DRedirects{0};
+std::atomic<float> g_rtLastOffsetMeters{0.0f};
+std::atomic<float> g_rtLastSourceX{0.0f}, g_rtLastSourceY{0.0f}, g_rtLastSourceZ{0.0f};
+std::atomic<float> g_rtLastReflectedX{0.0f}, g_rtLastReflectedY{0.0f},
+    g_rtLastReflectedZ{0.0f};
 Slot* g_pendingSlot = nullptr;
 
 std::atomic<bool> g_armed{false};
@@ -714,7 +723,8 @@ void clearRtRedirect(void* channel) noexcept {
     if (channel == nullptr) return;
     for (auto& entry : g_rtRedirects) {
         if (entry.channel.load(std::memory_order_acquire) != channel) continue;
-        entry.active.store(false, std::memory_order_release);
+        const bool wasActive = entry.active.exchange(false, std::memory_order_acq_rel);
+        if (wasActive) g_rtActiveRedirects.fetch_sub(1, std::memory_order_relaxed);
         entry.channel.store(nullptr, std::memory_order_release);
     }
 }
@@ -724,7 +734,8 @@ void publishRtRedirect(std::size_t index, void* channel, bool active,
     if (index >= g_rtRedirects.size()) return;
     auto& entry = g_rtRedirects[index];
     if (!active || !doppler::finiteVec(position)) {
-        entry.active.store(false, std::memory_order_release);
+        const bool wasActive = entry.active.exchange(false, std::memory_order_acq_rel);
+        if (wasActive) g_rtActiveRedirects.fetch_sub(1, std::memory_order_relaxed);
         entry.channel.store(channel, std::memory_order_release);
         return;
     }
@@ -732,7 +743,8 @@ void publishRtRedirect(std::size_t index, void* channel, bool active,
     entry.y.store(static_cast<float>(position.y), std::memory_order_relaxed);
     entry.z.store(static_cast<float>(position.z), std::memory_order_relaxed);
     entry.channel.store(channel, std::memory_order_release);
-    entry.active.store(true, std::memory_order_release);
+    const bool wasActive = entry.active.exchange(true, std::memory_order_acq_rel);
+    if (!wasActive) g_rtActiveRedirects.fetch_add(1, std::memory_order_relaxed);
 }
 
 void retireSlotLocked(Slot& slot, bool channelStillValid) noexcept {
@@ -1039,6 +1051,7 @@ bool FmodSourceOcclusion::rtAudioRedirectPosition(void* channel, float& x,
         x = px;
         y = py;
         z = pz;
+        g_rtSet3DRedirects.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
     return false;
@@ -1186,7 +1199,26 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
                 directionConfig.environmentEvaluationRayBounces, 2u);
             const spr::AcousticResult res =
                 spr::AcousticEvaluator::evaluate(world, directionConfig, input);
+            g_rtRaycasts.fetch_add(res.environmentRayCount, std::memory_order_relaxed);
             if (!res.evaluated) continue;
+            if (res.redirected) {
+                const spr::Vec3 offset = res.effectiveSource - work[w].source;
+                g_rtReflectedEvaluations.fetch_add(1, std::memory_order_relaxed);
+                g_rtLastOffsetMeters.store(
+                    static_cast<float>(offset.length()), std::memory_order_relaxed);
+                g_rtLastSourceX.store(static_cast<float>(work[w].source.x),
+                                      std::memory_order_relaxed);
+                g_rtLastSourceY.store(static_cast<float>(work[w].source.y),
+                                      std::memory_order_relaxed);
+                g_rtLastSourceZ.store(static_cast<float>(work[w].source.z),
+                                      std::memory_order_relaxed);
+                g_rtLastReflectedX.store(static_cast<float>(res.effectiveSource.x),
+                                         std::memory_order_relaxed);
+                g_rtLastReflectedY.store(static_cast<float>(res.effectiveSource.y),
+                                         std::memory_order_relaxed);
+                g_rtLastReflectedZ.store(static_cast<float>(res.effectiveSource.z),
+                                         std::memory_order_relaxed);
+            }
             float directGain = 1.0f;
             float directCutoff = 1.0f;
             if (modes.anyEnabled()) {
@@ -1260,9 +1292,11 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
     }
     for (std::size_t i = 0; i < applyCount; ++i) {
         const spr::Vec3 target = applyPositions[i].effectiveSource;
-        FmodSourceTap::applyRtAudioPosition(
-            applyPositions[i].channel, static_cast<float>(target.x),
-            static_cast<float>(target.y), static_cast<float>(target.z));
+        if (FmodSourceTap::applyRtAudioPosition(
+                applyPositions[i].channel, static_cast<float>(target.x),
+                static_cast<float>(target.y), static_cast<float>(target.z))) {
+            g_rtPositionWrites.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 }
 
@@ -1343,6 +1377,24 @@ FmodSourceOcclusionStatus FmodSourceOcclusion::status() noexcept {
     out.lastCutoff = g_lastCutoff.load(std::memory_order_relaxed);
     out.lastDopplerPitch = g_lastDopplerPitch.load(std::memory_order_relaxed);
     out.pitchControlAvailable = g_pitchAvailable.load(std::memory_order_relaxed);
+    for (const Slot& slot : g_slots) {
+        if (slot.active.load(std::memory_order_acquire) &&
+            slot.hasPosition.load(std::memory_order_acquire))
+            ++out.rtTrackedSources;
+    }
+    out.rtRedirectedSources = g_rtActiveRedirects.load(std::memory_order_relaxed);
+    out.rtRaycasts = g_rtRaycasts.load(std::memory_order_relaxed);
+    out.rtReflectedEvaluations =
+        g_rtReflectedEvaluations.load(std::memory_order_relaxed);
+    out.rtPositionWrites = g_rtPositionWrites.load(std::memory_order_relaxed);
+    out.rtSet3DRedirects = g_rtSet3DRedirects.load(std::memory_order_relaxed);
+    out.rtLastOffsetMeters = g_rtLastOffsetMeters.load(std::memory_order_relaxed);
+    out.rtLastSourceX = g_rtLastSourceX.load(std::memory_order_relaxed);
+    out.rtLastSourceY = g_rtLastSourceY.load(std::memory_order_relaxed);
+    out.rtLastSourceZ = g_rtLastSourceZ.load(std::memory_order_relaxed);
+    out.rtLastReflectedX = g_rtLastReflectedX.load(std::memory_order_relaxed);
+    out.rtLastReflectedY = g_rtLastReflectedY.load(std::memory_order_relaxed);
+    out.rtLastReflectedZ = g_rtLastReflectedZ.load(std::memory_order_relaxed);
     return out;
 }
 

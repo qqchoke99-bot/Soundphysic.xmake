@@ -96,6 +96,8 @@ void dumpState(const char* reason) {
     logPrint("I", line("occlusionVolume", yesNo(features.occlusionVolume).c_str()).c_str());
     logPrint("I", line("occlusionLowpass", yesNo(features.occlusionLowpass).c_str()).c_str());
     logPrint("I", line("doppler", yesNo(features.doppler).c_str()).c_str());
+    logPrint("I", line("rtAudio", yesNo(features.rtAudio).c_str()).c_str());
+    logPrint("I", line("hrtf", yesNo(features.hrtf).c_str()).c_str());
 
     logPrint("I", "[game-thread acoustic driver]");
     logPrint("I", line("hookInstalledAtDump", yesNo(runtime.hookInstalled).c_str()).c_str());
@@ -198,6 +200,33 @@ void dumpState(const char* reason) {
                   static_cast<double>(occlusion.lastCutoff),
                   static_cast<double>(occlusion.lastDopplerPitch));
     logPrint("I", occSummary);
+
+    logPrint("I", "[RT Audio reflected direction]");
+    logPrint("I", line("tracked3DSources", static_cast<long long>(occlusion.rtTrackedSources)).c_str());
+    logPrint("I", line("activeReflectedSources", static_cast<long long>(occlusion.rtRedirectedSources)).c_str());
+    logPrint("I", line("raycasts", static_cast<long long>(occlusion.rtRaycasts)).c_str());
+    logPrint("I", line("reflectedEvaluations", static_cast<long long>(occlusion.rtReflectedEvaluations)).c_str());
+    logPrint("I", line("FMOD position writes", static_cast<long long>(occlusion.rtPositionWrites)).c_str());
+    logPrint("I", line("FMOD set3D redirected calls", static_cast<long long>(occlusion.rtSet3DRedirects)).c_str());
+    char rtSummary[256]{};
+    std::snprintf(rtSummary, sizeof(rtSummary),
+                  "lastOffset=%.2fm source=(%.2f,%.2f,%.2f) reflected=(%.2f,%.2f,%.2f)",
+                  static_cast<double>(occlusion.rtLastOffsetMeters),
+                  static_cast<double>(occlusion.rtLastSourceX),
+                  static_cast<double>(occlusion.rtLastSourceY),
+                  static_cast<double>(occlusion.rtLastSourceZ),
+                  static_cast<double>(occlusion.rtLastReflectedX),
+                  static_cast<double>(occlusion.rtLastReflectedY),
+                  static_cast<double>(occlusion.rtLastReflectedZ));
+    logPrint("I", rtSummary);
+    logPrint("I", line("listenerOrientationAvailable",
+                       yesNo(tap.listenerPose.hasOrientation).c_str()).c_str());
+    char orientation[160]{};
+    std::snprintf(orientation, sizeof(orientation), "listenerForward=(%.3f,%.3f,%.3f)",
+                  static_cast<double>(tap.listenerPose.forwardX),
+                  static_cast<double>(tap.listenerPose.forwardY),
+                  static_cast<double>(tap.listenerPose.forwardZ));
+    logPrint("I", orientation);
 
     logPrint("I", "--------------------");
 }

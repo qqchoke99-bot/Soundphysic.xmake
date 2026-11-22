@@ -297,11 +297,20 @@ void testRtAudioRayRedirect(FakeFmodApi& fmod) {
     expect(std::abs(rx - 9.5f) > 0.01f || std::abs(ry - 65.0f) > 0.01f ||
                std::abs(rz - 0.5f) > 0.01f,
            "ray-cast reflection changes the world-space position sent to FMOD spatialization");
+    const auto active = audio::FmodSourceOcclusion::status();
+    expect(active.rtTrackedSources == 1 && active.rtRedirectedSources == 1 &&
+               active.rtRaycasts > 0 && active.rtReflectedEvaluations > 0 &&
+               active.rtLastOffsetMeters > 0.01f,
+           "RT Audio diagnostics count a live reflected source and its measured offset");
+    expect(active.rtSet3DRedirects == 1,
+           "RT Audio diagnostics confirm the reflected pose was requested for FMOD forwarding");
 
     audio::FmodSourceOcclusion::update(world, config, noOcclusion,
                                        /*rayDirectionEnabled=*/false);
     expect(!audio::FmodSourceOcclusion::rtAudioRedirectPosition(channel, rx, ry, rz),
            "turning RT Audio off clears its redirect so original FMOD positioning resumes");
+    expect(audio::FmodSourceOcclusion::status().rtRedirectedSources == 0,
+           "RT Audio diagnostics report zero active redirects after toggle-off");
     audio::FmodSourceOcclusion::stop();
 }
 

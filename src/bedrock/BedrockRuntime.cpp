@@ -1529,6 +1529,32 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         }
         wasRtAudioActive_ = rtAudioEnabled;
 
+        // RT Audio direction telemetry is deliberately throttled to one line per five
+        // seconds (plus toggle edges). It distinguishes traced reflections, positions
+        // actually forwarded to FMOD, and the reflected point in the current listener
+        // frame so device logs can verify whether turning changes the heard direction.
+        if (rtAudioChanged || (rtAudioEnabled && (frame % 300U) == 0U)) {
+            const auto rt = audio::FmodSourceOcclusion::status();
+            const auto pose = audio::FmodSourceTap::listenerPose();
+            audio::hrtf::RelativePosition relative{};
+            const bool relativeValid = rt.rtReflectedEvaluations > 0 &&
+                audio::hrtf::toListenerSpace(
+                    pose, rt.rtLastReflectedX, rt.rtLastReflectedY,
+                    rt.rtLastReflectedZ, relative);
+            SPZR_LOGI("SPZR RT Audio rotation: enabled={}, tracked3D={}, "
+                      "reflectedSources={}, activeRedirects={}, raycasts={}, "
+                      "FMOD-set3D-forwards={}, positionWrites={}, listenerOrientation={}, "
+                      "lastOffset={:.2f}m, reflectedWorld=({:.2f},{:.2f},{:.2f}), "
+                      "listenerRelative=({:.2f},{:.2f},{:.2f})",
+                      rtAudioEnabled, rt.rtTrackedSources, rt.rtReflectedEvaluations,
+                      rt.rtRedirectedSources, rt.rtRaycasts, rt.rtSet3DRedirects,
+                      rt.rtPositionWrites, pose.hasOrientation, rt.rtLastOffsetMeters,
+                      rt.rtLastReflectedX, rt.rtLastReflectedY, rt.rtLastReflectedZ,
+                      relativeValid ? relative.x : 0.0f,
+                      relativeValid ? relative.y : 0.0f,
+                      relativeValid ? relative.z : 0.0f);
+        }
+
         // Frame-rate 3D Doppler update + finished-channel slot reaping (zero world
         // raycasts; restores original channel base pitch immediately when Doppler is off).
         audio::FmodSourceOcclusion::updateDoppler(kinNowSec, wantDoppler);
