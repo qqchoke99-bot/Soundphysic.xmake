@@ -50,19 +50,21 @@ int main() {
     // provider. This exercises the same hit -> acousticsAt -> profile path used live.
     world.bind(&wall, &solid, std::this_thread::get_id(), 0.7f, &identity);
     hit = world.raycast({0.5, 0.5, 0.5}, {5.5, 0.5, 0.5}, nullptr);
-    const auto woolProfile = world.acousticsAt(hit.block);
+    const auto woolProfile = world.acousticsAtRayHit(hit.block, {0.5, 0.5, 0.5},
+                                                      {5.5, 0.5, 0.5});
     check(hit.hit && hit.block.x == wall.x && woolProfile.reflectivity == 0.1f &&
               woolProfile.absorption == 1.5f && woolProfile.diffuse,
-          "raycast hit resolves block identity and applies wool BAR profile");
+          "ray-hit profile lookup resolves block identity and applies wool BAR profile");
     wall.id = "minecraft:water";
     const auto waterProfile = world.acousticsAt({3, 0, 0});
     check(waterProfile.fluid && world.water({3, 0, 0}),
           "resolved fluid identity reaches the existing underwater probe");
     wall.id = "minecraft:unknown_test_block";
-    const auto unknownProfile = world.acousticsAt({3, 0, 0});
+    const auto unknownProfile = world.acousticsAtRayHit(
+        {3, 0, 0}, {0.5, 0.5, 0.5}, {5.5, 0.5, 0.5});
     check(unknownProfile.reflectivity == 0.7f &&
               unknownProfile.absorption == spr::kDefaultAbsorption,
-          "unmapped identity retains configured fallback rather than guessing");
+          "unmapped ray-hit identity logs its ID and retains conservative fallback");
     wall.id = "minecraft:wool";
 
     const spr::BlockPos ignored{3, 0, 0};

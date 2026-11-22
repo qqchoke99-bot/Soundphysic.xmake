@@ -147,6 +147,16 @@ spr::RayHit BedrockBlockWorld::raycast(spr::Vec3 from, spr::Vec3 to,
 }
 
 spr::MaterialAcoustics BedrockBlockWorld::acousticsAt(spr::BlockPos block) const noexcept {
+    return acousticsAtImpl(block, false, {}, {});
+}
+
+spr::MaterialAcoustics BedrockBlockWorld::acousticsAtRayHit(
+    spr::BlockPos block, spr::Vec3 rayFrom, spr::Vec3 rayTo) const noexcept {
+    return acousticsAtImpl(block, true, rayFrom, rayTo);
+}
+
+spr::MaterialAcoustics BedrockBlockWorld::acousticsAtImpl(
+    spr::BlockPos block, bool rayHit, spr::Vec3 rayFrom, spr::Vec3 rayTo) const noexcept {
     const auto fallback = [this]() noexcept {
         return spr::MaterialAcoustics{
             defaultReflectivity_.load(std::memory_order_relaxed),
@@ -157,20 +167,27 @@ spr::MaterialAcoustics BedrockBlockWorld::acousticsAt(spr::BlockPos block) const
     const auto empty = []() noexcept {
         return spr::MaterialAcoustics{0.0f, 0.0f, false, false};
     };
+    const auto logRay = [&](const char* result, std::string_view id,
+                            const spr::MaterialAcoustics& profile) noexcept {
+        if (!rayHit) return;
+        SPZR_LOGI("BAR ray-hit lookup: result={} block={} pos=({},{},{}) "
+                  "ray=({:.1f},{:.1f},{:.1f})->({:.1f},{:.1f},{:.1f}) "
+                  "reflectivity={:.2f} absorption={:.2f} diffuse={} fluid={}",
+                  result, id.empty() ? "unknown" : id,
+                  block.x, block.y, block.z, rayFrom.x, rayFrom.y, rayFrom.z,
+                  rayTo.x, rayTo.y, rayTo.z, profile.reflectivity,
+                  profile.absorption, profile.diffuse, profile.fluid);
+    };
 
-    // raycast() reports the exact voxel in RayHit::block; resolve its identifier here
-    // so every ray hit feeds the same BAR profile used by direct occlusion/reflections.
-    // Querying known non-solid IDs also lets the existing source/listener probes detect
-    // water. The callback is optional and must be supplied only by a version-verified
-    // engine identity accessor. Never infer a material from solidity or neighbors.
-    static std::atomic<bool> loggedProfileMatch{false};
-    static std::atomic<bool> loggedUnknownFallback{false};
+    // Resolve a BAR profile for each ray collision. This is deliberately logged per
+    // collision (not once per process) so the device trace reveals every ray-hit lookup.
+    // General source/listener block queries use acousticsAt() and remain quiet.
+    std::array<char, 128> identifier{};
     std::string_view resolvedId{};
     const auto identityFn = identityFunction_.load(std::memory_order_acquire);
     void* region = region_.load(std::memory_order_acquire);
     if (identityFn && region && onGameThread() && validBlockPosition(block)) {
         alignas(4) const std::int32_t position[3] = {block.x, block.y, block.z};
-        std::array<char, 128> identifier{};
         if (identityFn(region, position, identifier.data(), identifier.size())) {
             const auto* terminator = static_cast<const char*>(
                 std::memchr(identifier.data(), '\0', identifier.size()));
@@ -179,12 +196,7 @@ spr::MaterialAcoustics BedrockBlockWorld::acousticsAt(spr::BlockPos block) const
                     identifier.data(), static_cast<std::size_t>(terminator - identifier.data()));
                 spr::MaterialAcoustics profile{};
                 if (spr::blockAcoustics(resolvedId, &profile)) {
-                    if (!loggedProfileMatch.exchange(true, std::memory_order_acq_rel)) {
-                        SPZR_LOGI("BAR profile applied: block={} reflectivity={:.2f} "
-                                  "absorption={:.2f} diffuse={} fluid={}",
-                                  resolvedId, profile.reflectivity, profile.absorption,
-                                  profile.diffuse, profile.fluid);
-                    }
+                    logRay("matched", resolvedId, profile);
                     return profile;
                 }
             }
@@ -193,17 +205,15 @@ spr::MaterialAcoustics BedrockBlockWorld::acousticsAt(spr::BlockPos block) const
 
     // Unknown IDs use the runtime-configured conservative fallback for solid voxels,
     // while unknown non-solids (air/unmapped fluids) contribute no false wall profile.
-    if (!solidAt(block)) return empty();
-    if (!loggedUnknownFallback.exchange(true, std::memory_order_acq_rel)) {
-        if (resolvedId.empty()) {
-            SPZR_LOGW("BAR block identity unknown at ({},{},{}); using fallback profile",
-                      block.x, block.y, block.z);
-        } else {
-            SPZR_LOGW("BAR block ID has no table profile: {} at ({},{},{}); using fallback",
-                      resolvedId, block.x, block.y, block.z);
-        }
+    if (!solidAt(block)) {
+        const auto profile = empty();
+        logRay("unknown-nonsolid", resolvedId, profile);
+        return profile;
     }
-    return fallback();
+    const auto profile = fallback();
+    logRay(resolvedId.empty() ? "unknown-fallback" : "unmapped-fallback",
+           resolvedId, profile);
+    return profile;
 }
 
 float BedrockBlockWorld::reflectivity(spr::BlockPos block) const noexcept {

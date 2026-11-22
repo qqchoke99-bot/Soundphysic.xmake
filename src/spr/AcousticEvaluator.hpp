@@ -46,6 +46,14 @@ public:
         value.fluid = water(block);
         return value;
     }
+    // Ray-collision-specific profile lookup. Bedrock overrides this to emit one
+    // diagnostic record for each actual hit; other worlds use their normal lookup.
+    virtual MaterialAcoustics acousticsAtRayHit(BlockPos block, Vec3 rayFrom,
+                                                 Vec3 rayTo) const noexcept {
+        (void)rayFrom;
+        (void)rayTo;
+        return acousticsAt(block);
+    }
     virtual float occlusion(BlockPos block) const noexcept = 0;
     virtual float reflectivity(BlockPos block) const noexcept = 0;
     virtual bool sturdyFace(BlockPos block, Vec3 outwardNormal) const noexcept = 0;

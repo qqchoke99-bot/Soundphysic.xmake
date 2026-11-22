@@ -30,6 +30,8 @@ public:
     spr::RayHit raycast(spr::Vec3 from, spr::Vec3 to,
                         const spr::BlockPos* ignore) const noexcept override;
     spr::MaterialAcoustics acousticsAt(spr::BlockPos block) const noexcept override;
+    spr::MaterialAcoustics acousticsAtRayHit(spr::BlockPos block, spr::Vec3 rayFrom,
+                                             spr::Vec3 rayTo) const noexcept override;
     float occlusion(spr::BlockPos block) const noexcept override;
     float reflectivity(spr::BlockPos block) const noexcept override;
     bool sturdyFace(spr::BlockPos block, spr::Vec3 outwardNormal) const noexcept override;
@@ -39,6 +41,8 @@ public:
     float materialOcclusion(spr::BlockPos block) const noexcept;
 
 private:
+    spr::MaterialAcoustics acousticsAtImpl(spr::BlockPos block, bool rayHit,
+                                           spr::Vec3 rayFrom, spr::Vec3 rayTo) const noexcept;
     bool solidAt(spr::BlockPos block) const noexcept;
     bool onGameThread() const noexcept;
 

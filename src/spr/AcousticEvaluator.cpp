@@ -50,13 +50,15 @@ double runOcclusion(const IBlockWorld& world, const SoundPhysicsConfig& c,
     const Vec3 rayStep = (to - from).normalized() * 1.0e-4;
     for (std::uint32_t i = 0; i < c.maxOcclusionRays; ++i) {
         if ((to - origin).lengthSquared() <= 1.0e-6) break;
-        const RayHit hit = world.raycast(origin, to, &last);
+        const Vec3 segmentFrom = origin;
+        const RayHit hit = world.raycast(segmentFrom, to, &last);
         ++result.occlusionRayCount;
         if (!hit.hit) break;
         ++result.blockHitCount;
+        const MaterialAcoustics profile =
+            world.acousticsAtRayHit(hit.block, segmentFrom, to);
         last = hit.block;
         origin = hit.point + rayStep;
-        const MaterialAcoustics profile = world.acousticsAt(hit.block);
         float material = std::max(0.0f, profile.absorption);
         if (!world.sturdyFace(hit.block, hit.normal)) {
             material *= c.nonFullBlockOcclusionFactor;
@@ -125,7 +127,10 @@ bool sharesAirspace(const IBlockWorld& world, Vec3 from, Vec3 to,
                     Vec3& direction, AcousticResult& result) noexcept {
     const RayHit hit = world.raycast(from, to, nullptr);
     ++result.environmentRayCount;
-    if (hit.hit) return false;
+    if (hit.hit) {
+        (void)world.acousticsAtRayHit(hit.block, from, to);
+        return false;
+    }
     direction = from - to;
     return true;
 }
@@ -234,6 +239,8 @@ AcousticResult AcousticEvaluator::evaluate(const IBlockWorld& world,
         ++out.environmentRayCount;
         if (!hit.hit) continue;
         ++out.blockHitCount;
+        const MaterialAcoustics firstProfile =
+            world.acousticsAtRayHit(hit.block, in.source, rayEnd);
 
         double totalDistance = (hit.point - in.source).length();
         BlockPos lastBlock = hit.block;
@@ -246,10 +253,11 @@ AcousticResult AcousticEvaluator::evaluate(const IBlockWorld& world,
         if (firstReturnVisible) {
             directions.addShared(shared, totalDistance, maxSharedLength);
             addEchoReturn(hit.point, totalDistance,
-                          std::max(0.0, static_cast<double>(world.acousticsAt(hit.block).reflectivity)));
+                          std::max(0.0, static_cast<double>(firstProfile.reflectivity)));
         }
         double pathReflectivity = std::clamp(
-            static_cast<double>(world.acousticsAt(hit.block).reflectivity), 0.0, 1.0);
+            static_cast<double>(firstProfile.reflectivity), 0.0, 1.0);
+        MaterialAcoustics lastProfile = firstProfile;
         // Whether the last bounce of this path has a clear line back to the listener. The
         // reverb send is only deposited for bounces that actually return to the listener;
         // see the gate below for why this matters.
@@ -261,17 +269,20 @@ AcousticResult AcousticEvaluator::evaluate(const IBlockWorld& world,
             const Vec3 nextEnd = nextStart + nextDirection * kRayDistance;
             const RayHit next = world.raycast(nextStart, nextEnd, &lastBlock);
             ++out.environmentRayCount;
-            const float reflectivity = std::max(0.0f, world.acousticsAt(lastBlock).reflectivity);
+            const float reflectivity = std::max(0.0f, lastProfile.reflectivity);
             const float energyToPlayer = 0.25f * (reflectivity * 0.75f + 0.25f);
 
             if (!next.hit) {
                 totalDistance += (lastHit - in.listener).length();
             } else {
                 ++out.blockHitCount;
+                const MaterialAcoustics nextProfile =
+                    world.acousticsAtRayHit(next.block, nextStart, nextEnd);
                 totalDistance += (next.point - lastHit).length();
                 bounceReflectivity[j] += reflectivity;
                 pathReflectivity *= std::clamp(
-                    static_cast<double>(world.acousticsAt(next.block).reflectivity), 0.0, 1.0);
+                    static_cast<double>(nextProfile.reflectivity), 0.0, 1.0);
+                lastProfile = nextProfile;
                 lastHit = next.point;
                 lastNormal = next.normal;
                 lastDirection = nextDirection;
@@ -462,9 +473,12 @@ DirectOcclusionResult AcousticEvaluator::evaluateDirectOcclusion(
             const Vec3 rayStep = (to - from).normalized() * 1.0e-4;
             for (std::uint32_t i = 0; i < c.maxOcclusionRays; ++i) {
                 if ((to - origin).lengthSquared() <= 1.0e-6) break;
-                const RayHit hit = world.raycast(origin, to, &last);
+                const Vec3 segmentFrom = origin;
+                const RayHit hit = world.raycast(segmentFrom, to, &last);
                 ++out.rayCount;
                 if (!hit.hit) break;
+                const MaterialAcoustics profile =
+                    world.acousticsAtRayHit(hit.block, segmentFrom, to);
                 last = hit.block;
                 origin = hit.point + rayStep;
                 const bool isListenerCell =
@@ -472,7 +486,6 @@ DirectOcclusionResult AcousticEvaluator::evaluateDirectOcclusion(
                     hit.block.z == listenerCell.z &&
                     (to - hit.point).lengthSquared() <= 1.25;
                 if (isListenerCell) continue;
-                const MaterialAcoustics profile = world.acousticsAt(hit.block);
                 float material = std::max(0.0f, profile.absorption);
                 if (!world.sturdyFace(hit.block, hit.normal)) {
                     material *= c.nonFullBlockOcclusionFactor;
