@@ -1,6 +1,7 @@
 #pragma once
 
 #include "spr/RayMasterSettings.hpp"
+#include "spr/RoomRayBudget.hpp"
 
 // Single authoritative room-acoustics controller for SPZR.
 //
@@ -193,31 +194,44 @@ private:
     RoomAcousticSnapshot evaluateImmediate(const IBlockWorld& world, Vec3 listener,
                                            float dt, double movedDistance) noexcept {
         RoomAcousticSnapshot out;
+        RoomRayBudget budget(world);
+        // Reserve 50 calls for optional chord walks. In dense geometry each directional
+        // ray may need a second check and each primary path up to six calls. These
+        // conservative allocations share the available 450 calls rather than letting an
+        // early stage consume every ray. User values remain configured maxima.
+        const unsigned basic = std::min(rayCounts_.basic, 120u);
+        const unsigned directional = std::min(rayCounts_.directional, 100u);
+        const unsigned primary = std::min(rayCounts_.primary,
+            std::max(8u, (450u - basic - 2u * directional - 18u) / 12u));
 
-        // 1. Spherical environment probe: 32 normally, 200 with Ray Master.
+        // 1. Spherical environment probe, capped to reserve rays for other stages.
         RaycastSettings raySettings{};
-        raySettings.rayCount = rayCounts_.basic;
-        out.base = measureEnvironment(world, listener, raySettings);
+        raySettings.rayCount = basic;
+        out.base = measureEnvironment(budget, listener, raySettings);
+        if (budget.exhausted()) return withdraw();
         if (!probeIsSane(out.base.probe)) {
             return withdraw();
         }
 
-        // 2. Directional probe: 90 normally, 200 with Ray Master.
+        // 2. Directional probe, including any retry casts.
         DirectionalRoomSettings directionalSettings{};
-        directionalSettings.rayCount = rayCounts_.directional;
-        out.directional = measureDirectionalRoom(world, listener, directionalSettings);
+        directionalSettings.rayCount = directional;
+        out.directional = measureDirectionalRoom(budget, listener, directionalSettings);
+        if (budget.exhausted()) return withdraw();
         if (!out.directional.valid) {
             return withdraw();
         }
         out.base.probe.listenerUnderwater = out.directional.listenerUnderwater;
 
-        // 3. SPP multi-bounce visibility: 24 normally, 32 with Ray Master.
-        out.spp = measureSppRoom(world, listener, out.base, &out.directional,
-                                 rayCounts_.primary);
+        // 3. SPP multi-bounce visibility with a shared primary-ray allocation.
+        out.spp = measureSppRoom(budget, listener, out.base, &out.directional, primary);
+        if (budget.exhausted()) return withdraw();
 
-        // 4. SPR 4-band + echo evaluator: 24 or 32 primary rays x 2 bounces.
+        // 4. SPR 4-band + echo evaluator with the same primary-ray allocation.
         SoundPhysicsConfig evalConfig = config_;
-        evalConfig.environmentEvaluationRayCount = rayCounts_.primary;
+        evalConfig.environmentEvaluationRayCount = primary;
+        // This is a room probe, not the independent per-source occlusion path.
+        evalConfig.maxOcclusionRays = 1;
         evalConfig.environmentEvaluationRayBounces = 2;
         evalConfig.evaluateAmbientSounds = true;
         const Vec3 probeSource = listener + out.directional.clearProbeOffset;
@@ -226,12 +240,9 @@ private:
         input.listener = listener;
         input.ambient = true;
         input.sourceMaxDistance = 64.0f;
-        AcousticResult eval = AcousticEvaluator::evaluate(world, evalConfig, input);
+        AcousticResult eval = AcousticEvaluator::evaluate(budget, evalConfig, input);
+        if (budget.exhausted()) return withdraw();
         sanitizeResult(eval, listener);
-
-        out.totalRaysCast = out.base.raysCast + out.directional.raysCast +
-                            out.spp.rays + out.spp.visibilityRays +
-                            eval.environmentRayCount;
 
         const auto& dir = out.directional;
         const auto& spp = out.spp;
@@ -249,6 +260,7 @@ private:
         const bool geometryEmpty =
             dir.totalHits == 0 && out.base.raysHit == 0 && spp.hits == 0;
         if (geometryEmpty && emptyWorldStreak_ < kEmptyWorldStreakLimit) {
+            out.totalRaysCast = budget.casts();
             ++emptyWorldStreak_;
             out.valid = false;
             return out;
@@ -274,13 +286,16 @@ private:
             }
             const bool fast = moved || chordFastTicksLeft_ > 0;
             if (chordFastTicksLeft_ > 0) --chordFastTicksLeft_;
-            accumulateChordPaths(world, listener, chordPaths_,
+            accumulateChordPaths(budget, listener, chordPaths_,
                                  fast ? kChordFastRayCount : kChordIdleRayCount,
-                                 fast ? kChordFastBounces : kChordIdleBounces);
+                                 fast ? kChordFastBounces : kChordIdleBounces,
+                                 budget.remaining());
         } else {
             chordPaths_.reset();
             chordAnchorValid_ = false;
         }
+
+        out.totalRaysCast = budget.casts();
 
         // Cross-validate irregular underground cave enclosures against the spherical 3D
         // spherical probe and SPP visibility. Requires verified structural walls

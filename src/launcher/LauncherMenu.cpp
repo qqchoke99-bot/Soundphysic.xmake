@@ -8,6 +8,8 @@
 
 #include <cstdint>
 #include <charconv>
+#include <cstdio>
+#include <mutex>
 
 #include <array>
 #include <cstring>
@@ -34,6 +36,29 @@ RegisterFn g_register = nullptr;
 UnregisterFn g_unregister = nullptr;
 SetSchemaFn g_setSchema = nullptr;
 bool g_raySchemaActive = false;
+std::mutex g_raySettingsMutex;
+std::string g_raySettingsPath;
+
+void saveRayMasterSettings() noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(g_raySettingsMutex);
+        if (g_raySettingsPath.empty()) return;
+        const auto snapshot = sprbedrock::bedrock::FeatureState::instance().get();
+        const auto& c = snapshot.customRayCounts;
+        const auto temporary = g_raySettingsPath + ".tmp";
+        auto* file = std::fopen(temporary.c_str(), "w");
+        if (!file) { SPZR_LOGW("Ray Master settings could not be opened for writing"); return; }
+        const int written = std::fprintf(file, "SPZR_RAY_MASTER 1 %u %u %u %u %u\n",
+            static_cast<unsigned>(snapshot.rayPreset), c.basic, c.directional, c.primary, c.occlusion);
+        const int closed = std::fclose(file);
+        if (written < 0 || closed != 0 || std::rename(temporary.c_str(), g_raySettingsPath.c_str()) != 0) {
+            std::remove(temporary.c_str());
+            SPZR_LOGW("Ray Master settings could not be saved");
+        }
+    } catch (...) {
+        SPZR_LOGW("Ray Master settings could not be saved");
+    }
+}
 bool g_resolved = false;
 bool g_resolvedOk = false;
 std::uint64_t g_nextRetryNs = 0;
@@ -227,7 +252,7 @@ std::string rayMasterSchema() {
     const auto snapshot = sprbedrock::bedrock::FeatureState::instance().get();
     const auto& counts = snapshot.customRayCounts;
     const unsigned preset = static_cast<unsigned>(snapshot.rayPreset);
-    std::string result = R"json({"version":2,"default_category":"quality","categories":[{"id":"quality","title":"Preset"},{"id":"room","title":"Reverb & Echo"},{"id":"occlusion","title":"Occlusion"}],"nodes":[{"id":"preset","key":"preset","title":"Ray Master preset","description":"Default: 32 basic, 90 directional, 24 primary, 20 occlusion. High: 200 basic, 200 directional, 32 primary, 32 occlusion. Custom uses your values.","category":"quality","type":"choice","style":"dropdown","default_value":"0","current_value":")json";
+    std::string result = R"json({"version":2,"default_category":"quality","categories":[{"id":"quality","title":"Preset"},{"id":"room","title":"Reverb & Echo"},{"id":"occlusion","title":"Occlusion"}],"nodes":[{"id":"preset","key":"preset","title":"Ray Master preset","description":"Ray counts are requested maxima. Room checks and bounces share a hard limit of 500 casts per measurement, so actual starting counts may be lower. Occlusion is separate.","category":"quality","type":"choice","style":"dropdown","default_value":"0","current_value":")json";
     result += std::to_string(preset);
     result += R"json(","options":[{"value":"0","label":"Default"},{"value":"1","label":"Custom"},{"value":"2","label":"High"}]})json";
     if (snapshot.rayPreset == sprbedrock::spr::RayPreset::Custom) {
@@ -270,9 +295,9 @@ void refreshRayMasterSchema() noexcept {
 }
 
 void applyRayMaster(bool on) {
-    // Disabling the card safely restores Default; it never disables reverb.
-    if (!on) sprbedrock::bedrock::FeatureState::instance().setRayPreset(
-        sprbedrock::spr::RayPreset::Default);
+    // This card configures quality; toggling it must not erase saved choices or
+    // disable reverb. Its last chosen preset remains active.
+    (void)on;
     if (g_raySchemaActive) refreshRayMasterSchema();
 }
 
@@ -282,7 +307,10 @@ void applyRayMasterConfig(std::string_view key, std::string_view text) {
     if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) return;
     auto& state = sprbedrock::bedrock::FeatureState::instance();
     if (key == "preset") {
-        if (value <= 2) state.setRayPreset(static_cast<sprbedrock::spr::RayPreset>(value));
+        if (value <= 2) {
+            state.setRayPreset(static_cast<sprbedrock::spr::RayPreset>(value));
+            saveRayMasterSettings();
+        }
         return;
     }
     auto counts = state.get().customRayCounts;
@@ -292,6 +320,7 @@ void applyRayMasterConfig(std::string_view key, std::string_view text) {
     else if (key == "occlusion") counts.occlusion = value;
     else return;
     state.setCustomRayCounts(counts);
+    saveRayMasterSettings();
 }
 void applyHrtf(bool on) {
     sprbedrock::bedrock::FeatureState::instance().setHrtf(on);
@@ -327,7 +356,7 @@ constexpr std::array<CardSpec, 8> kCards{{
      false, &applyDoppler, nullptr},
     {kRayMasterId, "Ray Master",
      "Preset: 0 Default, 1 Custom, 2 High. Occlusion limit: 20 Default, 32 High. "
-     "Custom sliders only affect Custom. High may reduce performance.",
+     "Custom sliders only affect Custom. Room casts share a 500-ray limit; starting counts may be reduced.",
      true, false, &applyRayMaster, nullptr},
     {kRtAudioId, "RT Audio (Beta)",
      "Beta: traces reflections from each sound source and plays them as discrete "
@@ -380,11 +409,17 @@ abi::ModuleInfo buildCard(const CardSpec& spec) {
             e.maxValue = max;
             info.configs.push_back(std::move(e));
         };
-        addSlider("preset", "Preset: 0 Default / 1 Custom / 2 High", "0", "0", "2");
-        addSlider("basic", "Custom: Basic rays", "32", "8", "200");
-        addSlider("directional", "Custom: Directional rays", "90", "90", "200");
-        addSlider("primary", "Custom: Primary rays per stage", "24", "8", "32");
-        addSlider("occlusion", "Custom: Occlusion ray limit", "20", "1", "32");
+        const auto saved = sprbedrock::bedrock::FeatureState::instance().get();
+        const auto preset = std::to_string(static_cast<unsigned>(saved.rayPreset));
+        const auto basic = std::to_string(saved.customRayCounts.basic);
+        const auto directional = std::to_string(saved.customRayCounts.directional);
+        const auto primary = std::to_string(saved.customRayCounts.primary);
+        const auto occlusion = std::to_string(saved.customRayCounts.occlusion);
+        addSlider("preset", "Preset: 0 Default / 1 Custom / 2 High", preset.c_str(), "0", "2");
+        addSlider("basic", "Custom: Basic rays", basic.c_str(), "8", "200");
+        addSlider("directional", "Custom: Directional rays", directional.c_str(), "90", "200");
+        addSlider("primary", "Custom: Primary rays per stage", primary.c_str(), "8", "32");
+        addSlider("occlusion", "Custom: Occlusion ray limit", occlusion.c_str(), "1", "32");
         info.onConfigChanged = [](std::string_view, std::string_view key, std::string_view value) {
             applyRayMasterConfig(key, value);
             if (g_raySchemaActive) refreshRayMasterSchema();
@@ -409,6 +444,34 @@ abi::ModuleInfo buildCard(const CardSpec& spec) {
 }
 
 } // namespace
+
+void setRayMasterDirectory(std::string_view directory) noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(g_raySettingsMutex);
+        g_raySettingsPath = std::string(directory);
+        if (g_raySettingsPath.empty()) return;
+        if (g_raySettingsPath.back() != '/') g_raySettingsPath += '/';
+        g_raySettingsPath += "ray-master.settings";
+        auto* file = std::fopen(g_raySettingsPath.c_str(), "r");
+        if (!file) return;
+        unsigned version = 0, preset = 0;
+        sprbedrock::spr::RayCounts counts{};
+        const int fields = std::fscanf(file, "SPZR_RAY_MASTER %u %u %u %u %u %u",
+            &version, &preset, &counts.basic, &counts.directional, &counts.primary, &counts.occlusion);
+        std::fclose(file);
+        if (fields != 6 || version != 1 || preset > 2) {
+            SPZR_LOGW("Ray Master settings invalid; using defaults");
+            return;
+        }
+        auto& state = sprbedrock::bedrock::FeatureState::instance();
+        state.setCustomRayCounts(counts);
+        state.setRayPreset(static_cast<sprbedrock::spr::RayPreset>(preset));
+        SPZR_LOGI("Ray Master settings restored: preset={} basic={} directional={} primary={} occlusion={}",
+                  preset, counts.basic, counts.directional, counts.primary, counts.occlusion);
+    } catch (...) {
+        SPZR_LOGW("Ray Master settings could not be restored");
+    }
+}
 
 bool registerLauncherMenu() noexcept {
     // Once every card is in, stop talking to the launcher entirely.

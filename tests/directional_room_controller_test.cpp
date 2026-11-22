@@ -162,13 +162,21 @@ int main() {
           "Ray Master off uses the original room probe counts");
     qualityController.setRayCounts({200, 200, 32});
     qualityController.reset();
+    openField.resetCounters();
     const auto high = qualityController.evaluateNow(openField, {0.5, 2.62, 0.5}, 0.5f);
-    check(high.base.raysCast == 200 && high.directional.raysCast >= 200,
-          "Ray Master on uses the high quality room probe counts");
+    check(high.base.raysCast == 120 && high.directional.raysCast >= 100 &&
+              high.totalRaysCast <= 500 && openField.raycastCalls <= 500,
+          "high quality respects the shared room budget");
+    qualityController.setUseMeasuredRoomGeometry(true);
+    qualityController.reset();
+    openField.resetCounters();
+    qualityController.evaluateNow(openField, {0.5, 2.62, 0.5}, 0.5f);
+    check(openField.raycastCalls <= 500, "optional chord paths share the 500-ray budget");
+    qualityController.setUseMeasuredRoomGeometry(false);
     qualityController.setRayCounts({80, 137, 16});
     qualityController.reset();
     const auto custom = qualityController.evaluateNow(openField, {0.5, 2.62, 0.5}, 0.5f);
-    check(custom.base.raysCast == 80 && custom.directional.raysCast >= 137 &&
+    check(custom.base.raysCast == 80 && custom.directional.raysCast >= 100 && custom.totalRaysCast <= 500 &&
               qualityController.rayCounts().primary == 16,
           "custom ray counts reach the room controller");
     qualityController.setRayCounts({32, 90, 24});
@@ -737,7 +745,7 @@ int main() {
         // Hard upper bounds per 500ms tick (2 Hz) with >=20 rays in every direction:
         // bounded segments, bounded voxel steps, and well under 2 ms game-thread cost
         // (measured ~25..160 us = < 0.03% of one 500 ms evaluation interval).
-        check(avgRays >= 200 && avgRays <= 460 && avgVoxels <= 36000 && avgUs < 2000.0,
+        check(avgRays >= 200 && avgRays <= 500 && avgVoxels <= 36000 && avgUs < 2000.0,
               "game-thread high-density ray/voxel/time budget stays strictly bounded");
     }
 

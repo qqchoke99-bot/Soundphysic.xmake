@@ -73,13 +73,30 @@ bool BedrockBlockWorld::onGameThread() const noexcept {
     return owner != std::thread::id{} && std::this_thread::get_id() == owner;
 }
 
+void BedrockBlockWorld::beginQueryFrame() noexcept {
+    if (!onGameThread()) return;
+    if (++cacheEpoch_ == 0) {
+        for (auto& entry : solidCache_) entry.epoch = 0;
+        cacheEpoch_ = 1;
+    }
+}
+
 bool BedrockBlockWorld::solidAt(spr::BlockPos block) const noexcept {
     const auto fn = solidFunction_.load(std::memory_order_acquire);
     void* region = region_.load(std::memory_order_acquire);
     if (!fn || !region || !onGameThread()) return false;
     if (!validBlockPosition(block)) return false;
+    // Direct-mapped bounded cache; collisions are misses, never false hits.
+    const auto hash = (static_cast<std::uint32_t>(block.x) * 73856093u) ^
+                      (static_cast<std::uint32_t>(block.y) * 19349663u) ^
+                      (static_cast<std::uint32_t>(block.z) * 83492791u);
+    auto& entry = solidCache_[hash % kSolidCacheSize];
+    if (cacheEpoch_ != 0 && entry.epoch == cacheEpoch_ && entry.region == region &&
+        entry.function == fn && same(entry.position, block)) return entry.solid;
     alignas(4) const std::int32_t position[3] = {block.x, block.y, block.z};
-    return fn(region, position);
+    const bool solid = fn(region, position);
+    if (cacheEpoch_ != 0) entry = {block, region, fn, cacheEpoch_, solid};
+    return solid;
 }
 
 spr::RayHit BedrockBlockWorld::raycast(spr::Vec3 from, spr::Vec3 to,
