@@ -252,7 +252,7 @@ std::string rayMasterSchema() {
     const auto snapshot = sprbedrock::bedrock::FeatureState::instance().get();
     const auto& counts = snapshot.customRayCounts;
     const unsigned preset = static_cast<unsigned>(snapshot.rayPreset);
-    std::string result = R"json({"version":2,"default_category":"quality","categories":[{"id":"quality","title":"Preset"},{"id":"room","title":"Reverb & Echo"},{"id":"occlusion","title":"Occlusion"}],"nodes":[{"id":"preset","key":"preset","title":"Ray Master preset","description":"Ray counts are requested maxima. Room checks and bounces share a hard limit of 500 casts per measurement, so actual starting counts may be lower. Occlusion is separate.","category":"quality","type":"choice","style":"dropdown","default_value":"0","current_value":")json";
+    std::string result = R"json({"version":2,"default_category":"quality","categories":[{"id":"quality","title":"Preset"},{"id":"room","title":"Reverb & Echo"},{"id":"occlusion","title":"Occlusion"}],"nodes":[{"id":"preset","key":"preset","title":"Ray Master preset","description":"Ray counts are requested maxima. Basic uses at most 100 starting rays and directional at most 150; both may adapt lower. Room casts share a 400-cast limit. Occlusion is separate.","category":"quality","type":"choice","style":"dropdown","default_value":"0","current_value":")json";
     result += std::to_string(preset);
     result += R"json(","options":[{"value":"0","label":"Default"},{"value":"1","label":"Custom"},{"value":"2","label":"High"}]})json";
     if (snapshot.rayPreset == sprbedrock::spr::RayPreset::Custom) {
@@ -270,8 +270,8 @@ std::string rayMasterSchema() {
             result += R"json(","max_value":")json"; result += std::to_string(max);
             result += R"json(","step":"1"})json";
         };
-        slider("basic", "Basic environment rays", "room", counts.basic, 32, 8, 200);
-        slider("directional", "Directional rays", "room", counts.directional, 90, 90, 200);
+        slider("basic", "Basic environment rays", "room", counts.basic, 32, 8, 100);
+        slider("directional", "Directional rays", "room", counts.directional, 90, 90, 150);
         slider("primary", "Primary rays per stage", "room", counts.primary, 24, 8, 32);
         slider("occlusion", "Occlusion ray limit", "occlusion", counts.occlusion, 20, 1, 32);
     }
@@ -356,7 +356,7 @@ constexpr std::array<CardSpec, 8> kCards{{
      false, &applyDoppler, nullptr},
     {kRayMasterId, "Ray Master",
      "Preset: 0 Default, 1 Custom, 2 High. Occlusion limit: 20 Default, 32 High. "
-     "Custom sliders only affect Custom. Room casts share a 500-ray limit; starting counts may be reduced.",
+     "Custom sliders only affect Custom. Basic uses at most 100 and directional at most 150 starting rays; room casts share a 400-cast limit.",
      true, false, &applyRayMaster, nullptr},
     {kRtAudioId, "RT Audio (Beta)",
      "Beta: traces reflections from each sound source and plays them as discrete "
@@ -416,8 +416,8 @@ abi::ModuleInfo buildCard(const CardSpec& spec) {
         const auto primary = std::to_string(saved.customRayCounts.primary);
         const auto occlusion = std::to_string(saved.customRayCounts.occlusion);
         addSlider("preset", "Preset: 0 Default / 1 Custom / 2 High", preset.c_str(), "0", "2");
-        addSlider("basic", "Custom: Basic rays", basic.c_str(), "8", "200");
-        addSlider("directional", "Custom: Directional rays", directional.c_str(), "90", "200");
+        addSlider("basic", "Custom: Basic rays", basic.c_str(), "8", "100");
+        addSlider("directional", "Custom: Directional rays", directional.c_str(), "90", "150");
         addSlider("primary", "Custom: Primary rays per stage", primary.c_str(), "8", "32");
         addSlider("occlusion", "Custom: Occlusion ray limit", occlusion.c_str(), "1", "32");
         info.onConfigChanged = [](std::string_view, std::string_view key, std::string_view value) {
@@ -466,8 +466,9 @@ void setRayMasterDirectory(std::string_view directory) noexcept {
         auto& state = sprbedrock::bedrock::FeatureState::instance();
         state.setCustomRayCounts(counts);
         state.setRayPreset(static_cast<sprbedrock::spr::RayPreset>(preset));
+        const auto restored = state.get().customRayCounts;
         SPZR_LOGI("Ray Master settings restored: preset={} basic={} directional={} primary={} occlusion={}",
-                  preset, counts.basic, counts.directional, counts.primary, counts.occlusion);
+                  preset, restored.basic, restored.directional, restored.primary, restored.occlusion);
     } catch (...) {
         SPZR_LOGW("Ray Master settings could not be restored");
     }

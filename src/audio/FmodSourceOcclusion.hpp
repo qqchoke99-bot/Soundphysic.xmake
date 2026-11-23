@@ -69,6 +69,8 @@ public:
     // Resets direct occlusion gain/cutoff to unity on all attached slots without
     // detaching channels (used when occlusion is turned off while Doppler stays on).
     static void clearOcclusionTargets() noexcept;
+    // Retrieve the latest per-channel occlusion for the pre-occlusion wet tap.
+    static bool channelOcclusion(void* channel, float& gain, float& cutoff) noexcept;
 
     // Game thread: evaluates direct world obstruction for attached 3D sources and
     // publishes gain/cutoff targets honoring all active occlusion toggles.

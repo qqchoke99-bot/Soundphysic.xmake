@@ -21,7 +21,7 @@ int main() {
     state.setRayPreset(sprbedrock::spr::RayPreset::Custom);
     check(state.get().effectiveRayCounts().basic == 80 && state.get().effectiveRayCounts().directional == 120 && state.get().effectiveRayCounts().primary == 16 && state.applyTo({}).maxOcclusionRays == 11, "Custom uses the chosen counts");
     state.setRayPreset(sprbedrock::spr::RayPreset::High);
-    check(state.get().effectiveRayCounts().basic == 200 && state.get().effectiveRayCounts().directional == 200 && state.get().effectiveRayCounts().primary == 32 && state.applyTo({}).maxOcclusionRays == 32 && state.get().reverb, "High uses fixed maximum counts");
+    check(state.get().effectiveRayCounts().basic == 100 && state.get().effectiveRayCounts().directional == 150 && state.get().effectiveRayCounts().primary == 32 && state.applyTo({}).maxOcclusionRays == 32 && state.get().reverb, "High uses fixed maximum counts");
     state.setRayPreset(sprbedrock::spr::RayPreset::Default);
     check(state.get().effectiveRayCounts().basic == 32 && state.get().effectiveRayCounts().directional == 90 && state.get().effectiveRayCounts().primary == 24 && state.applyTo({}).maxOcclusionRays == 20 && state.get().reverb, "Default restores the original counts");
     check(value.soundOcclusion && value.occlusionLowpass && value.occlusionVolume,

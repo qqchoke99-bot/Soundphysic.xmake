@@ -1038,6 +1038,16 @@ void FmodSourceOcclusion::clearOcclusionTargets() noexcept {
     g_lastCutoff.store(1.0f, std::memory_order_relaxed);
 }
 
+bool FmodSourceOcclusion::channelOcclusion(void* channel, float& gain, float& cutoff) noexcept {
+    if (channel == nullptr) return false;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const std::size_t index = slotFor(channel);
+    if (index == kMaxSources) return false;
+    gain = g_slots[index].targetGain.load(std::memory_order_acquire);
+    cutoff = g_slots[index].targetCutoff.load(std::memory_order_acquire);
+    return true;
+}
+
 bool FmodSourceOcclusion::rtAudioRedirectPosition(void* channel, float& x,
                                                         float& y,
                                                         float& z) noexcept {
