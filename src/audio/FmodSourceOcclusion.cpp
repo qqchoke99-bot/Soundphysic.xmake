@@ -14,6 +14,7 @@
 #include <mutex>
 
 #include "audio/DopplerMath.hpp"
+#include "spr/CornerSoundPath.hpp"
 #include "audio/FmodDspAbi.hpp"
 #include "audio/FmodLookup.hpp"
 #include "spzr/Log.hpp"
@@ -147,6 +148,9 @@ struct Slot {
         currentDspDoppler = 1.0f;
         rtRedirected = false;
         rtX = rtY = rtZ = 0.0f;
+        cornerValid = false;
+        cornerSmoothing = false;
+        cornerTime = 0.0;
     }
 
     std::atomic<bool> active{false};
@@ -172,6 +176,11 @@ struct Slot {
     bool pitchModified{false};
     bool rtRedirected{false};
     float rtX{0.0f}, rtY{0.0f}, rtZ{0.0f};
+    bool cornerValid{false};
+    bool cornerSmoothing{false};
+    spr::Vec3 cornerBend{}, cornerSource{}, cornerListener{};
+    float cornerTransmission{0.0f};
+    double cornerTime{0.0};
 
     // Mixer-thread-only DSP state (initialized before addDSP, never touched concurrently).
     float currentGain{1.0f};
@@ -1119,6 +1128,10 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
         std::size_t slotIndex{0};
         void* channel{nullptr};
         spr::Vec3 source{};
+        bool cornerValid{false};
+        spr::Vec3 cornerBend{}, cornerSource{}, cornerListener{};
+        float cornerTransmission{0.0f};
+        double cornerTime{0.0};
     };
     std::array<PendingEval, kMaxSources> work{};
     std::size_t workCount = 0;
@@ -1153,7 +1166,9 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
                 slot.channel,
                 {static_cast<double>(slot.sourceX.load(std::memory_order_relaxed)),
                  static_cast<double>(slot.sourceY.load(std::memory_order_relaxed)),
-                 static_cast<double>(slot.sourceZ.load(std::memory_order_relaxed))}};
+                 static_cast<double>(slot.sourceZ.load(std::memory_order_relaxed))},
+                slot.cornerValid, slot.cornerBend, slot.cornerSource, slot.cornerListener,
+                slot.cornerTransmission, slot.cornerTime};
         }
     }
 
@@ -1190,11 +1205,20 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
         float gain{1.0f};
         float cutoff{1.0f};
         bool redirected{false};
+        bool cornerChecked{false};
+        spr::CornerSoundPath corner{};
     };
     std::array<EvalOutput, kMaxSources> outputs{};
     std::size_t outCount = 0;
 
-    for (std::size_t w = 0; w < workCount; ++w) {
+    // Bound added corner rays across ALL sources per update, not per source.
+    // Rotate the starting source so busy scenes share the budget fairly.
+    std::uint32_t cornerBudget = 48;
+    static std::size_t cornerStart = 0;
+    const std::size_t start = workCount ? cornerStart % workCount : 0;
+    if (workCount) cornerStart = (start + 1) % workCount;
+    for (std::size_t n = 0; n < workCount; ++n) {
+        const std::size_t w = (start + n) % workCount;
         spr::SoundInput input;
         input.listener = listener;
         input.source = work[w].source;
@@ -1202,6 +1226,7 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
         input.sourceMaxDistance = static_cast<float>(config.maxSoundProcessingDistance);
         if (rayDirectionEnabled) {
             spr::SoundPhysicsConfig directionConfig = config;
+            directionConfig.materialWeightedDirections = true;
             // Per-source RT Audio runs at roughly 20 Hz. A modest ray budget keeps the
             // game thread bounded while still tracing real first/second-bounce paths.
             directionConfig.environmentEvaluationRayCount = std::min<std::uint32_t>(
@@ -1232,19 +1257,49 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
             }
             float directGain = 1.0f;
             float directCutoff = 1.0f;
+            double directOcclusion = 0.0;
             if (modes.anyEnabled()) {
                 const spr::DirectOcclusionResult direct =
                     spr::AcousticEvaluator::evaluateDirectOcclusion(
                         world, config, input, modes);
                 if (direct.evaluated) {
+                    directOcclusion = direct.occlusion;
                     directGain = std::clamp(direct.directGain, 0.0f, 1.0f);
                     directCutoff = modes.lowpassEnabled() || listenerUnderwater
                         ? std::clamp(direct.directCutoff, 0.010f, 1.0f) : 1.0f;
                 }
             }
+            spr::CornerSoundPath corner{};
+            bool checked = false;
+            // With occlusion enabled, only search when the source is blocked.
+            // With it disabled, the path search performs its own centerline test;
+            // it may steer the source, but must not change the direct gain/filter.
+            if (!modes.anyEnabled() || directOcclusion > 1.0e-6) {
+                const unsigned allowance = std::min({cornerBudget, 17u, config.maxOcclusionRays});
+                if (allowance >= 3) {
+                    corner = spr::findCornerSoundPath(world, input.source, input.listener, allowance);
+                    cornerBudget -= corner.casts;
+                    g_rtRaycasts.fetch_add(corner.casts, std::memory_order_relaxed);
+                    checked = true;
+                } else if (work[w].cornerValid && std::isfinite(nowSec) &&
+                           nowSec >= work[w].cornerTime && nowSec - work[w].cornerTime <= 0.15 &&
+                           (input.source - work[w].cornerSource).lengthSquared() < 0.09 &&
+                           (input.listener - work[w].cornerListener).lengthSquared() < 0.09) {
+                    corner.found = true;
+                    corner.bend = work[w].cornerBend;
+                    corner.transmission = work[w].cornerTransmission;
+                }
+            }
+            if (corner.found) {
+                // A found opening is quieter and duller than clear line-of-sight.
+                if (modes.soundOcclusionEnabled() || modes.volumeEnabled())
+                    directGain = std::max(directGain, corner.transmission);
+                if (modes.lowpassEnabled()) directCutoff = std::max(directCutoff, 0.16f);
+            }
             outputs[outCount++] = EvalOutput{
                 work[w].slotIndex, work[w].channel, work[w].source,
-                res.effectiveSource, directGain, directCutoff, res.redirected};
+                corner.found ? corner.bend : res.effectiveSource, directGain, directCutoff,
+                corner.found || res.redirected, checked, corner};
         } else {
             const spr::DirectOcclusionResult res =
                 spr::AcousticEvaluator::evaluateDirectOcclusion(world, config, input, modes);
@@ -1269,7 +1324,30 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
             if (slot.channel != outputs[k].channel) continue;
             slot.targetGain.store(outputs[k].gain, std::memory_order_release);
             slot.targetCutoff.store(outputs[k].cutoff, std::memory_order_release);
+            if (outputs[k].cornerChecked) {
+                slot.cornerValid = outputs[k].corner.found;
+                slot.cornerBend = outputs[k].corner.bend;
+                slot.cornerTransmission = outputs[k].corner.transmission;
+                slot.cornerSource = outputs[k].source;
+                slot.cornerListener = listener;
+                slot.cornerTime = nowSec;
+            } else if (!rayDirectionEnabled) {
+                slot.cornerValid = false;
+            }
             if (rayDirectionEnabled) {
+                if (outputs[k].corner.found || slot.cornerSmoothing) {
+                    // Smooth transitions toward and away from a bend. Never smooth
+                    // across a teleport: the true path then has to be reacquired.
+                    const spr::Vec3 desired = outputs[k].redirected
+                        ? outputs[k].effectiveSource : outputs[k].source;
+                    const spr::Vec3 previous = slot.rtRedirected
+                        ? spr::Vec3{slot.rtX, slot.rtY, slot.rtZ} : outputs[k].source;
+                    const spr::Vec3 delta = desired - previous;
+                    const bool close = delta.lengthSquared() < 0.0025;
+                    outputs[k].effectiveSource = close ? desired : previous + delta * 0.30;
+                    if (!close) outputs[k].redirected = true;
+                    slot.cornerSmoothing = outputs[k].corner.found || !close;
+                }
                 const bool moved = outputs[k].redirected &&
                     (!slot.rtRedirected ||
                      std::abs(static_cast<float>(outputs[k].effectiveSource.x) - slot.rtX) > 0.01f ||
@@ -1291,6 +1369,7 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
                     applyPositions[applyCount++] = position;
                 }
             } else if (slot.rtRedirected) {
+                slot.cornerSmoothing = false;
                 publishRtRedirect(outputs[k].slotIndex, slot.channel, false, {});
                 slot.rtRedirected = false;
                 slot.rtX = slot.rtY = slot.rtZ = 0.0f;

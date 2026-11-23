@@ -56,6 +56,9 @@ spzr_add_test(feature_state_test)
 spzr_add_test(adaptive_ray_budget_test)
 spzr_add_test(wet_occlusion_test)
 spzr_add_test(room_ray_budget_test)
+spzr_add_test(corner_sound_path_test)
+spzr_add_test(reflection_material_test)
+spzr_add_test(rt_reflection_direction_test)
 spzr_add_test(ray_master_persistence_test)
 spzr_add_test(bedrock_world_adapter_test)
 spzr_add_test(launcher_symbol_test)
@@ -145,7 +148,7 @@ foreach(al_test fmod_openal_efx_bridge_test fmod_source_occlusion_test
     # out of it, so the fake runtime is shipped as a shared library next to them.
     set_target_properties(${al_test} PROPERTIES BUILD_RPATH "$<TARGET_FILE_DIR:fake_fmod>")
     if(al_test STREQUAL "per_source_render_test")
-        foreach(mode silent wet cap hrtf hrtf_level)
+        foreach(mode silent wet cap hrtf hrtf_level hrtf_wet hrtf_nowet)
             add_test(NAME ${al_test}_${mode} COMMAND ${al_test} ${mode})
             set_tests_properties(${al_test}_${mode} PROPERTIES ENVIRONMENT
                 "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fake_fmod>:${CMAKE_BINARY_DIR}/vendor/openal-soft-full")

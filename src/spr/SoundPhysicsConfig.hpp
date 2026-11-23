@@ -39,6 +39,8 @@ struct SoundPhysicsConfig {
     float maxOcclusion = 64.0f;
     bool strictOcclusion = false;
     bool soundDirectionEvaluation = true;
+    // RT Audio can weight apparent reflection direction by each bounce's surface.
+    bool materialWeightedDirections = false;
     bool redirectNonOccludedSounds = true;
     bool updateMovingSounds = false;
     std::uint32_t soundUpdateIntervalTicks = 5;
