@@ -657,7 +657,12 @@ void workerLoop() noexcept {
         if (allowed) {
             for (std::size_t i = 0; i < count; ++i) {
                 const float d = std::isfinite(in->samples[i]) ? in->samples[i] : 0.0f;
-                drySq += static_cast<double>(d) * d;
+                // HRTF-routed channels are removed from FMOD's master input and
+                // returned separately. Include that direct return in the reference
+                // so the wet limiter doesn't mistake HRTF-only playback for silence.
+                const float h = std::isfinite(hrtfRendered[i]) ? hrtfRendered[i] : 0.0f;
+                const double direct = static_cast<double>(d) + static_cast<double>(h);
+                drySq += direct * direct;
             }
         }
         for (std::size_t i = 0; i < count; ++i) {

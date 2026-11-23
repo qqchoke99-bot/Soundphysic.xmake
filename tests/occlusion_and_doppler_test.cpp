@@ -314,6 +314,45 @@ void testRtAudioRayRedirect(FakeFmodApi& fmod) {
     audio::FmodSourceOcclusion::stop();
 }
 
+void testCornerSoundRouting(FakeFmodApi& fmod) {
+    audio::FmodSourceOcclusion::stop();
+    fmod.resetChannels();
+    const Vec3 source{1.5, 65.5, -0.5}, listener{8.5, 65.5, -0.5};
+    bool sealed = false;
+    VoxelWorld world([&](BlockPos p) {
+        return p.x == 4 && (sealed || p.z <= -1) ? 1.0f : 0.0f;
+    });
+    void* const channel = reinterpret_cast<void*>(0x2f01u);
+    expect(audio::FmodSourceOcclusion::attach(fmod.system(), channel), "attach corner channel");
+    audio::FmodSourceOcclusion::setListenerKinematics(listener, {}, 20.0);
+    audio::FmodSourceOcclusion::setSourceKinematics(channel, source, {}, false, 20.0);
+    SoundPhysicsConfig cfg{};
+    const OcclusionModeFlags modes{true, true, true, false};
+    audio::FmodSourceOcclusion::update(world, cfg, modes, false);
+    float straightGain = 1.0f, cutoff = 1.0f;
+    expect(audio::FmodSourceOcclusion::channelOcclusion(channel, straightGain, cutoff),
+           "get baseline wall occlusion");
+    audio::FmodSourceOcclusion::update(world, cfg, modes, true);
+    float cornerGain = 1.0f;
+    expect(audio::FmodSourceOcclusion::channelOcclusion(channel, cornerGain, cutoff) &&
+               cornerGain > straightGain && cornerGain < 0.31f && cutoff < 1.0f,
+           "clear corner path adds bounded muffled transmission");
+    float x = 0, y = 0, z = 0;
+    expect(audio::FmodSourceOcclusion::rtAudioRedirectPosition(channel, x, y, z) &&
+               z > source.z && z < 1.0f,
+           "corner direction transitions gradually toward the opening");
+    sealed = true;
+    audio::FmodSourceOcclusion::setListenerKinematics(listener, {}, 20.05);
+    audio::FmodSourceOcclusion::update(world, cfg, modes, true);
+    float sealedGain = 1.0f;
+    audio::FmodSourceOcclusion::channelOcclusion(channel, sealedGain, cutoff);
+    expect(sealedGain < cornerGain, "sealing the opening removes corner transmission");
+    audio::FmodSourceOcclusion::update(world, cfg, modes, false);
+    expect(!audio::FmodSourceOcclusion::rtAudioRedirectPosition(channel, x, y, z),
+           "turning RT Audio off restores the original position");
+    audio::FmodSourceOcclusion::stop();
+}
+
 void testAllEightOcclusionModes(FakeFmodApi& fmod) {
     fmod.resetChannels();
     fmod.setSampleRate(kAndroidRate);
@@ -1145,6 +1184,7 @@ int main() {
     if (!fmod.lib) return 1;
 
     testRtAudioRayRedirect(fmod);
+    testCornerSoundRouting(fmod);
     testAllEightOcclusionModes(fmod);
     testVoxelGeometryClickFreeAndBurstAdoption(fmod);
     testDopplerEffectComprehensive(fmod);

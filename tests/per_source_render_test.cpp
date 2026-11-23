@@ -102,6 +102,34 @@ int main(int argc, char** argv) {
         return (after.blocksSubmitted == 0 && after.liveSources == 0 && leak == 0.0) ? 0 : 1;
     }
 
+    if (mode == "hrtf_wet" || mode == "hrtf_nowet") {
+        using Renderer = sprbedrock::audio::PushSourceRenderer;
+        const bool wet = mode == "hrtf_wet";
+        if (!Renderer::hrtfAvailable() || !Renderer::setHrtfEnabled(true)) return 1;
+        void* channel = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x7070));
+        const auto tapId = sprbedrock::audio::FmodChannelTap::attachFresh(getSystem(), channel);
+        if (!tapId || !Renderer::publishChannelHrtfPosition(tapId, 0.0f, 0.0f, -2.0f)) return 1;
+        sprbedrock::audio::FmodChannelTap::setHrtfRoutable(channel, true);
+        if (wet) Renderer::publishChannelAcoustics(tapId, grantRoomPermission());
+        std::array<float, kFrames * 2> source{}, channelOut{}, masterIn{}, output{};
+        double tailEnergy = 0.0;
+        for (int block = 0; block < 120; ++block) {
+            source.fill(0.0f);
+            if (block == 0) for (int i = 0; i < 64; ++i) source[i] = 0.45f;
+            processChannel(channel, source.data(), channelOut.data(), kFrames, 2);
+            processMaster(masterIn.data(), output.data(), kFrames, 2);
+            if (block >= 35) for (float v : output) tailEnergy += static_cast<double>(v) * v;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        auto stats = Renderer::status();
+        std::printf("[hrtf-wet] enabled=%d late-energy=%g rendered=%llu\n", wet, tailEnergy,
+                    static_cast<unsigned long long>(stats.blocksRendered));
+        Renderer::setHrtfEnabled(false);
+        sprbedrock::audio::FmodChannelTap::detachChannel(channel);
+        return wet ? (tailEnergy > 1.0e-6 && stats.blocksRendered > 0 ? 0 : 1)
+                   : (tailEnergy < 1.0e-6 ? 0 : 1);
+    }
+
     if (mode == "hrtf" || mode == "hrtf_level") {
         using Renderer = sprbedrock::audio::PushSourceRenderer;
         if (!Renderer::hrtfAvailable() || !Renderer::setHrtfEnabled(true)) {

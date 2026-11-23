@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "spr/AcousticEvaluator.hpp"
+#include "spr/ReflectionMaterial.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -143,11 +144,13 @@ struct DirectionAccumulator {
     std::uint32_t shared = 0;
 
     void addDirect(Vec3 d) noexcept { direct = d; hasDirect = true; }
-    void addShared(Vec3 direction, double pathLength, double maximumLength) noexcept {
+    void addShared(Vec3 direction, double pathLength, double maximumLength,
+                   double materialWeight = 1.0) noexcept {
         const double length = pathLength + direction.length();
-        if (length <= 0.0 || length > maximumLength) return;
+        if (length <= 0.0 || length > maximumLength || !std::isfinite(materialWeight) ||
+            materialWeight <= 1.0e-6) return;
         ++shared;
-        weighted = weighted + direction.normalized() * (1.0 / (length * length));
+        weighted = weighted + direction.normalized() * (materialWeight / (length * length));
     }
     bool position(Vec3 source, Vec3 listener, Vec3& out) const noexcept {
         if (shared == 0) return false;
@@ -249,10 +252,12 @@ AcousticResult AcousticEvaluator::evaluate(const IBlockWorld& world,
         Vec3 lastNormal = hit.normal;
         Vec3 lastDirection = direction;
         Vec3 shared{};
+        double directionRetention = c.materialWeightedDirections
+            ? directionalReflectionRetention(firstProfile) : 1.0;
         const bool firstReturnVisible = sharesAirspace(
             world, hit.point + hit.normal * 0.001, in.listener, shared, out);
         if (firstReturnVisible) {
-            directions.addShared(shared, totalDistance, maxSharedLength);
+            directions.addShared(shared, totalDistance, maxSharedLength, directionRetention);
             addEchoReturn(hit.point, totalDistance,
                           std::max(0.0, static_cast<double>(firstProfile.reflectivity)));
         }
@@ -284,6 +289,8 @@ AcousticResult AcousticEvaluator::evaluate(const IBlockWorld& world,
                 pathReflectivity *= std::clamp(
                     static_cast<double>(nextProfile.reflectivity), 0.0, 1.0);
                 lastProfile = nextProfile;
+                if (c.materialWeightedDirections)
+                    directionRetention *= directionalReflectionRetention(nextProfile);
                 lastHit = next.point;
                 lastNormal = next.normal;
                 lastDirection = nextDirection;
@@ -292,7 +299,7 @@ AcousticResult AcousticEvaluator::evaluate(const IBlockWorld& world,
                     world, next.point + next.normal * 0.001, in.listener, shared, out);
                 lastReturnVisible = returnVisible;
                 if (returnVisible) {
-                    directions.addShared(shared, totalDistance, maxSharedLength);
+                    directions.addShared(shared, totalDistance, maxSharedLength, directionRetention);
                     addEchoReturn(next.point, totalDistance, pathReflectivity);
                 }
             }
