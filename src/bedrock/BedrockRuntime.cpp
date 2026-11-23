@@ -14,6 +14,7 @@
 #include "bedrock/SignatureResolver.hpp"
 #include "spr/EnvironmentRaycaster.hpp"
 #include "spr/SppRoomMeasurement.hpp"
+#include "spr/WetOcclusion.hpp"
 #include "bedrock/GamePosition.hpp"
 #include "spzr/DiagLog.hpp"
 #include "spzr/Log.hpp"
@@ -70,7 +71,10 @@ void publishHrtfPoseToChannel(void* channel) noexcept {
 void publishRoomToChannel(void* channel) noexcept {
     const std::uint32_t tapId = audio::FmodChannelTap::tapIdForChannel(channel);
     if (tapId == 0) return;
-    audio::PushSourceRenderer::publishChannelAcoustics(tapId, g_publishedRoomAcoustics);
+    float gain = 1.0f, cutoff = 1.0f;
+    audio::FmodSourceOcclusion::channelOcclusion(channel, gain, cutoff);
+    audio::PushSourceRenderer::publishChannelAcoustics(
+        tapId, spr::occludeWetSends(g_publishedRoomAcoustics, gain, cutoff));
     publishHrtfPose(channel, tapId);
 }
 
@@ -1528,11 +1532,15 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                     FeatureState::instance().applyTo(spr::SoundPhysicsConfig{});
                 audio::FmodSourceOcclusion::update(
                     world_, config, occModes, rtAudioEnabled);
+                if (havePublishedRoom_)
+                    audio::FmodChannelTap::forEachActiveChannel(&publishRoomToChannel);
             }
         } else if (modesChanged) {
             // All occlusion modes toggled off: restore bit-exact unity direct gain and
             // open filter immediately without detaching live 3D channels.
             audio::FmodSourceOcclusion::clearOcclusionTargets();
+            if (havePublishedRoom_)
+                audio::FmodChannelTap::forEachActiveChannel(&publishRoomToChannel);
         }
         wasRtAudioActive_ = rtAudioEnabled;
 
@@ -1661,13 +1669,8 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
             // (perSourceRendered=0, suppressed=13410 in the 12:08 device log) and the
             // whole path sat dead while the shared master bus did all the work.
             //
-            // SPZR already evaluates the room continuously; this publishes that result to
-            // each live channel so the path can run. It is deliberately the ROOM result,
-            // not a per-source one: it keeps SPZR's own behaviour and carries no new
-            // architecture. Consequence, stated plainly: every source shares one acoustic
-            // result, so this does not yet give each sound its own tone. Per-source
-            // evaluation would need the occlusion pass to publish instead, and that is a
-            // larger change than this.
+            // The room shape is shared, but each pre-occlusion source tap receives
+            // its own current wall gain/cutoff when publishRoomToChannel runs.
             g_publishedRoomAcoustics = snap.acoustics;
             havePublishedRoom_ = true;
             lastPublishedWet_ = snap.environmentWet;
@@ -1706,7 +1709,8 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                     "shape(t60={:.2f}s,dens={:.3f},hf={:.2f}) "
                     "chord(mfp={:.1f}m) "
                     "send=({:.3f},{:.3f},{:.3f},{:.3f}) cut={:.3f} "
-                    "echo(g={:.3f},d={:.3f}s,fb={:.2f}) wet={:.3f} rays={}",
+                    "echo(g={:.3f},d={:.3f}s,fb={:.2f}) wet={:.3f} rays={} "
+                    "rayAdaptive(level={},basic={},directional={},primary={})",
                     spr::spaceKindName(dir.spaceKind),
                     snap.inputAuthorized, snap.reverbAuthorized, snap.echoAuthorized,
                     static_cast<unsigned>(dir.wallHits),
@@ -1734,7 +1738,8 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                     roomController_.lastSendCutoff(),
                     snap.acoustics.echoSendGain, snap.acoustics.echoDelay,
                     snap.acoustics.echoFeedback, snap.environmentWet,
-                    snap.totalRaysCast);
+                    snap.totalRaysCast, snap.adaptiveRayLevel, snap.base.raysCast,
+                    snap.directionalPrimaryRays, snap.reflectionPrimaryRays);
             }
         }
 

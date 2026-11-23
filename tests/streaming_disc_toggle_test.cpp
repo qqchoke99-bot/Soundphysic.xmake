@@ -16,6 +16,7 @@
 #include "audio/FmodChannelTap.hpp"
 #include "audio/FmodMasterEfxBridge.hpp"
 #include "audio/FmodSourceOcclusion.hpp"
+#include "spr/WetOcclusion.hpp"
 #include "audio/FmodSourceTap.hpp"
 #include "bedrock/FeatureState.hpp"
 #include "spr/RoomAcousticController.hpp"
@@ -224,6 +225,10 @@ void testRepeatedOcclusionTogglesAndLateAdoption(const FmodFns& fmod) {
         const auto offModes = fs.get().occlusionModes();
         expect(!offModes.anyEnabled(), "all occlusion modes off during OFF half-cycle");
         audio::FmodSourceOcclusion::clearOcclusionTargets();
+        float wetGain = 0.0f, wetCutoff = 0.0f;
+        expect(audio::FmodSourceOcclusion::channelOcclusion(discCh, wetGain, wetCutoff) &&
+                   wetGain == 1.0f && wetCutoff == 1.0f,
+               "disc wet path restores unity after occlusion disabled");
         audio::FmodSourceOcclusion::updateDoppler(1.0 + cycle * 0.2, false);
 
         // Occlusion is now slewed on the mixer thread (75-115 ms) instead of snapped to
@@ -253,6 +258,15 @@ void testRepeatedOcclusionTogglesAndLateAdoption(const FmodFns& fmod) {
         const auto onModes = fs.get().occlusionModes();
         const auto cfg = fs.applyTo(spr::SoundPhysicsConfig{});
         audio::FmodSourceOcclusion::update(world, cfg, onModes);
+        expect(audio::FmodSourceOcclusion::channelOcclusion(discCh, wetGain, wetCutoff) &&
+                   wetGain < 0.5f && wetCutoff < 1.0f,
+               "disc wall evaluation is available to wet path");
+        spr::AcousticResult room{};
+        room.sendGain.fill(0.8f);
+        room.echoSendGain = 0.5f;
+        const auto wet = spr::occludeWetSends(room, wetGain, wetCutoff);
+        expect(wet.sendGain[0] < 0.4f && wet.echoSendGain < 0.25f,
+               "disc wall attenuates pre-occlusion reverb and echo sends");
         audio::FmodSourceOcclusion::updateDoppler(1.1 + cycle * 0.2, false);
 
         // Allow the mixer-thread close envelope to settle to the stronger material

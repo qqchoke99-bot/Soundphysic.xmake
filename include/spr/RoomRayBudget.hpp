@@ -10,7 +10,7 @@ namespace sprbedrock::spr {
 // affected measurement if exhausted() is true.
 class RoomRayBudget final : public IBlockWorld {
 public:
-    static constexpr std::uint32_t kLimit = 500;
+    static constexpr std::uint32_t kLimit = 400;
     explicit RoomRayBudget(const IBlockWorld& world) noexcept : world_(world) {}
     bool queriesAvailable() const noexcept override { return world_.queriesAvailable(); }
     RayHit raycast(Vec3 from, Vec3 to, const BlockPos* ignore) const noexcept override {

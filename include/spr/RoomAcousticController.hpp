@@ -1,6 +1,7 @@
 #pragma once
 
 #include "spr/RayMasterSettings.hpp"
+#include "spr/AdaptiveRayBudget.hpp"
 #include "spr/RoomRayBudget.hpp"
 
 // Single authoritative room-acoustics controller for SPZR.
@@ -48,6 +49,9 @@ struct RoomAcousticSnapshot {
     DirectionalRoomAnalysis directional{};
     SppRoomMeasurement spp{};
     std::uint32_t totalRaysCast = 0;
+    unsigned adaptiveRayLevel = 0;
+    unsigned directionalPrimaryRays = 0;
+    unsigned reflectionPrimaryRays = 0;
 };
 
 class RoomAcousticController final {
@@ -89,6 +93,7 @@ public:
     void reset() noexcept {
         hasState_ = false;
         hasTiming_ = false;
+        emptyWorldStreak_ = 0;
         lastUpdateSeconds_ = 0.0;
         lastRegionToken_ = 0;
         lastListener_ = {};
@@ -109,6 +114,7 @@ public:
         chordAnchorValid_ = false;
         chordFastTicksLeft_ = 0;
         lastChordDecay_ = 0.0f;
+        adaptiveRayBudget_.reset();
         snapshot_ = RoomAcousticSnapshot{};
     }
 
@@ -195,20 +201,38 @@ private:
                                            float dt, double movedDistance) noexcept {
         RoomAcousticSnapshot out;
         RoomRayBudget budget(world);
+        const auto withdrawExhausted = [&]() noexcept {
+            // Keep cost history across withdrawal so repeated exhausted attempts
+            // can reduce the next measurement rather than restarting at full cost.
+            auto history = adaptiveRayBudget_;
+            auto result = withdraw();
+            adaptiveRayBudget_ = history;
+            adaptiveRayBudget_.observe(budget.casts());
+            return result;
+        };
         // Reserve 50 calls for optional chord walks. In dense geometry each directional
         // ray may need a second check and each primary path up to six calls. These
-        // conservative allocations share the available 450 calls rather than letting an
-        // early stage consume every ray. User values remain configured maxima.
-        const unsigned basic = std::min(rayCounts_.basic, 120u);
-        const unsigned directional = std::min(rayCounts_.directional, 100u);
-        const unsigned primary = std::min(rayCounts_.primary,
-            std::max(8u, (450u - basic - 2u * directional - 18u) / 12u));
+        // heuristic allocates primaries against 350 calls when possible. At high
+        // starting counts the worst case can exceed that estimate; the hard guard
+        // discards an exhausted measurement and repeated exhaustion reduces sampling.
+        // User values remain configured maxima.
+        const auto adaptive = adaptiveRayBudget_.apply(rayCounts_);
+        const unsigned basic = adaptive.basic;
+        const unsigned directional = adaptive.directional;
+        const unsigned reserved = basic + 2u * directional + 18u;
+        const unsigned stageBudget = RoomRayBudget::kLimit - 50u;
+        const unsigned available = reserved < stageBudget ? stageBudget - reserved : 0u;
+        const unsigned primary = std::min(adaptive.primary, std::max(8u, available / 12u));
+
+        out.adaptiveRayLevel = adaptiveRayBudget_.level();
+        out.directionalPrimaryRays = directional;
+        out.reflectionPrimaryRays = primary;
 
         // 1. Spherical environment probe, capped to reserve rays for other stages.
         RaycastSettings raySettings{};
         raySettings.rayCount = basic;
         out.base = measureEnvironment(budget, listener, raySettings);
-        if (budget.exhausted()) return withdraw();
+        if (budget.exhausted()) return withdrawExhausted();
         if (!probeIsSane(out.base.probe)) {
             return withdraw();
         }
@@ -217,7 +241,7 @@ private:
         DirectionalRoomSettings directionalSettings{};
         directionalSettings.rayCount = directional;
         out.directional = measureDirectionalRoom(budget, listener, directionalSettings);
-        if (budget.exhausted()) return withdraw();
+        if (budget.exhausted()) return withdrawExhausted();
         if (!out.directional.valid) {
             return withdraw();
         }
@@ -225,7 +249,7 @@ private:
 
         // 3. SPP multi-bounce visibility with a shared primary-ray allocation.
         out.spp = measureSppRoom(budget, listener, out.base, &out.directional, primary);
-        if (budget.exhausted()) return withdraw();
+        if (budget.exhausted()) return withdrawExhausted();
 
         // 4. SPR 4-band + echo evaluator with the same primary-ray allocation.
         SoundPhysicsConfig evalConfig = config_;
@@ -241,7 +265,7 @@ private:
         input.ambient = true;
         input.sourceMaxDistance = 64.0f;
         AcousticResult eval = AcousticEvaluator::evaluate(budget, evalConfig, input);
-        if (budget.exhausted()) return withdraw();
+        if (budget.exhausted()) return withdrawExhausted();
         sanitizeResult(eval, listener);
 
         const auto& dir = out.directional;
@@ -261,6 +285,7 @@ private:
             dir.totalHits == 0 && out.base.raysHit == 0 && spp.hits == 0;
         if (geometryEmpty && emptyWorldStreak_ < kEmptyWorldStreakLimit) {
             out.totalRaysCast = budget.casts();
+            adaptiveRayBudget_.observe(out.totalRaysCast);
             ++emptyWorldStreak_;
             out.valid = false;
             return out;
@@ -289,13 +314,14 @@ private:
             accumulateChordPaths(budget, listener, chordPaths_,
                                  fast ? kChordFastRayCount : kChordIdleRayCount,
                                  fast ? kChordFastBounces : kChordIdleBounces,
-                                 budget.remaining());
+                                 std::min(budget.remaining(), fast ? 24u : 8u));
         } else {
             chordPaths_.reset();
             chordAnchorValid_ = false;
         }
 
         out.totalRaysCast = budget.casts();
+        adaptiveRayBudget_.observe(out.totalRaysCast);
 
         // Cross-validate irregular underground cave enclosures against the spherical 3D
         // spherical probe and SPP visibility. Requires verified structural walls
@@ -407,9 +433,16 @@ private:
                 }
             } else {
                 float num = 0.0f, den = 0.0f;
-                if (baseDecay > 0.02f) { num += 0.30f * baseDecay; den += 0.30f; }
-                if (dirDecay > 0.02f)  { num += 0.50f * dirDecay;  den += 0.50f; }
-                if (sppDecay > 0.02f)  { num += 0.20f * sppDecay;  den += 0.20f; }
+                // Long narrow tunnels are dominated by axial returns; the local
+                // spherical and sparse bounce estimates mostly see nearby walls.
+                // Give the measured directional span more weight only for tunnels.
+                const bool tunnel = effectiveKind == AcousticSpaceKind::Tunnel;
+                const float baseWeight = tunnel ? 0.20f : 0.30f;
+                const float dirWeight = tunnel ? 0.65f : 0.50f;
+                const float sppWeight = tunnel ? 0.15f : 0.20f;
+                if (baseDecay > 0.02f) { num += baseWeight * baseDecay; den += baseWeight; }
+                if (dirDecay > 0.02f)  { num += dirWeight * dirDecay;  den += dirWeight; }
+                if (sppDecay > 0.02f)  { num += sppWeight * sppDecay;  den += sppWeight; }
                 targetDecay = den > 0.0f ? (num / den) : std::max(dirDecay, baseDecay);
             }
 
@@ -867,6 +900,7 @@ private:
 
     SoundPhysicsConfig config_{};
     RayCounts rayCounts_{};
+    AdaptiveRayBudget adaptiveRayBudget_{};
     bool useMeasuredRoomGeometry_ = false;
     // RT Audio (Beta): diffuse chord walk that measures 4V/S, so a small pocket inside a
     // big cave is not read as a small room.

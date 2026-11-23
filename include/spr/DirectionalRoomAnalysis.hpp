@@ -337,7 +337,10 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
 
     const std::size_t count = std::clamp(settings.rayCount, 90u, 200u);
     // Keep opposing wall/horizon pairs, and split remaining samples between domes.
-    const std::size_t horizontalRays = 24 + 2 * (((count - 90) * 16 + 55) / 110);
+    // Use multiples of four so both world axes are always sampled exactly.
+    // An even but non-fourfold ring can miss the axis of a narrow straight
+    // north/south tunnel, classifying it as a small room at higher quality.
+    const std::size_t horizontalRays = 24 + 4 * (((count - 90) * 8 + 55) / 110);
     const std::size_t horizontalAxes = horizontalRays / 2;
     const std::size_t horizonRays = horizontalRays;
     const std::size_t horizonAxes = horizonRays / 2;

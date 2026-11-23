@@ -119,6 +119,24 @@ int main() {
     expect(onAxis.directCutoff < 1.0f,
            "sound squeezing through a small opening must be slightly dulled even on axis");
 
+    // The live FMOD source path uses evaluateDirectOcclusion. Verify it against
+    // the same sealed two-block wall, independently of the room evaluator.
+    sprbedrock::spr::SoundInput liveInput;
+    liveInput.source = Vec3{3.5, 2.5, 2.5};
+    liveInput.listener = Vec3{11.5, 2.5, 2.5};
+    liveInput.sourceMaxDistance = 64.0f;
+    const sprbedrock::spr::OcclusionModeFlags liveModes{true, true, true, true};
+    const auto liveSealed = sprbedrock::spr::AcousticEvaluator::evaluateDirectOcclusion(
+        sealed, sprbedrock::spr::SoundPhysicsConfig{}, liveInput, liveModes);
+    expect(liveSealed.evaluated && liveSealed.occlusion >= 2.0 &&
+               liveSealed.directGain < 0.03f && liveSealed.directCutoff < 0.1f,
+           "live direct path strongly attenuates through a sealed two-block wall");
+    liveInput.listener = Vec3{5.5, 2.5, 2.5};
+    const auto liveClear = sprbedrock::spr::AcousticEvaluator::evaluateDirectOcclusion(
+        sealed, sprbedrock::spr::SoundPhysicsConfig{}, liveInput, liveModes);
+    expect(liveClear.evaluated && liveClear.occlusion == 0.0 && liveClear.directGain == 1.0f,
+           "live direct path remains clear within the same room");
+
     // --- Off axis is progressively worse, and eventually blocked. --------------------
     const auto off2 = measure(holed, Vec3{11.5, 2.5, 4.5});
     const auto off4 = measure(holed, Vec3{11.5, 2.5, 6.5});

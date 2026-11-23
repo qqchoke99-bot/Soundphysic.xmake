@@ -164,19 +164,20 @@ int main() {
     qualityController.reset();
     openField.resetCounters();
     const auto high = qualityController.evaluateNow(openField, {0.5, 2.62, 0.5}, 0.5f);
-    check(high.base.raysCast == 120 && high.directional.raysCast >= 100 &&
-              high.totalRaysCast <= 500 && openField.raycastCalls <= 500,
+    check(high.base.raysCast == 100 && high.directionalPrimaryRays == 150 &&
+              high.directional.raysCast >= 150 &&
+              high.totalRaysCast <= 400 && openField.raycastCalls <= 400,
           "high quality respects the shared room budget");
     qualityController.setUseMeasuredRoomGeometry(true);
     qualityController.reset();
     openField.resetCounters();
     qualityController.evaluateNow(openField, {0.5, 2.62, 0.5}, 0.5f);
-    check(openField.raycastCalls <= 500, "optional chord paths share the 500-ray budget");
+    check(openField.raycastCalls <= 400, "optional chord paths share the 400-ray budget");
     qualityController.setUseMeasuredRoomGeometry(false);
     qualityController.setRayCounts({80, 137, 16});
     qualityController.reset();
     const auto custom = qualityController.evaluateNow(openField, {0.5, 2.62, 0.5}, 0.5f);
-    check(custom.base.raysCast == 80 && custom.directional.raysCast >= 100 && custom.totalRaysCast <= 500 &&
+    check(custom.base.raysCast == 80 && custom.directionalPrimaryRays == 137 && custom.directional.raysCast >= 137 && custom.totalRaysCast <= 400 &&
               qualityController.rayCounts().primary == 16,
           "custom ray counts reach the room controller");
     qualityController.setRayCounts({32, 90, 24});
@@ -328,6 +329,7 @@ int main() {
     };
     const auto longStoneBore = evalFresh(boreWorld(kStone, 80), {0.5, 2.62, 0.5});
     const auto shortStoneBore = evalFresh(boreWorld(kStone, 4), {0.5, 2.62, 0.5});
+    const auto mediumStoneBore = evalFresh(boreWorld(kStone, 20), {0.5, 2.62, 0.5});
     const auto longDirtBore = evalFresh(boreWorld(kGrass, 80), {0.5, 2.62, 0.5});
     std::fprintf(stderr,
                  "[room-ctrl] bore 1x2 stone 160m: t60=%.2fs density=%.3f | stone 8m: t60=%.2fs "
@@ -342,6 +344,31 @@ int main() {
           "long bore sustains an audible reverb tail (>= 0.70 s)");
     check(longStoneBore.decaySeconds > 1.6f * shortStoneBore.decaySeconds,
           "bore tail grows with axial length instead of saturating at a 24 m stub");
+    check(mediumStoneBore.decaySeconds > shortStoneBore.decaySeconds &&
+              longStoneBore.decaySeconds > mediumStoneBore.decaySeconds,
+          "stone bore tail grows consistently from short to medium to long");
+    RoomAcousticController highBoreController;
+    highBoreController.setRayCounts(rayCountsForPreset(RayPreset::High, {}));
+    const auto highBore = highBoreController.evaluateNow(boreWorld(kStone, 80), {0.5, 2.62, 0.5});
+    check(highBore.valid && highBore.directional.spaceKind == AcousticSpaceKind::Tunnel &&
+              highBore.decaySeconds >= 0.70f && highBore.totalRaysCast <= 400,
+          "high preset keeps a long tunnel tail within the room ray ceiling");
+    // Every selectable directional count must retain cardinal axes. The old
+    // even-only ring missed north/south when its sector count was not divisible by four.
+    const auto zBore = boreWorld(kStone, 80);
+    const SyntheticWorld xBore([](BlockPos p) {
+        if (std::abs(p.x) > 80 || p.y <= 0 || p.y >= 3 || p.z != 0) return kStone;
+        return 0.0f;
+    });
+    for (unsigned count = 90; count <= 150; ++count) {
+        DirectionalRoomSettings settings{};
+        settings.rayCount = count;
+        const auto z = measureDirectionalRoom(zBore, {0.5, 2.62, 0.5}, settings);
+        const auto x = measureDirectionalRoom(xBore, {0.5, 2.62, 0.5}, settings);
+        check(z.valid && x.valid && z.spaceKind == AcousticSpaceKind::Tunnel &&
+                  x.spaceKind == AcousticSpaceKind::Tunnel,
+              "all directional settings recognize tunnels on both block axes");
+    }
     check(longStoneBore.decaySeconds > longDirtBore.decaySeconds,
           "hard-rock bore rings longer than a dirt bore (perimeter loss)");
 
@@ -745,7 +772,7 @@ int main() {
         // Hard upper bounds per 500ms tick (2 Hz) with >=20 rays in every direction:
         // bounded segments, bounded voxel steps, and well under 2 ms game-thread cost
         // (measured ~25..160 us = < 0.03% of one 500 ms evaluation interval).
-        check(avgRays >= 200 && avgRays <= 500 && avgVoxels <= 36000 && avgUs < 2000.0,
+        check(avgRays >= 122 && avgRays <= 400 && avgVoxels <= 36000 && avgUs < 2000.0,
               "game-thread high-density ray/voxel/time budget stays strictly bounded");
     }
 

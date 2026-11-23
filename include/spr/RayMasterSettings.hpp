@@ -15,15 +15,15 @@ struct RayCounts {
 };
 
 inline RayCounts clampRayCounts(RayCounts counts) noexcept {
-    counts.basic = std::clamp(counts.basic, 8u, 200u);
-    counts.directional = std::clamp(counts.directional, 90u, 200u);
+    counts.basic = std::clamp(counts.basic, 8u, 100u);
+    counts.directional = std::clamp(counts.directional, 90u, 150u);
     counts.primary = std::clamp(counts.primary, 8u, 32u);
     counts.occlusion = std::clamp(counts.occlusion, 1u, 32u);
     return counts;
 }
 
 inline RayCounts rayCountsForPreset(RayPreset preset, RayCounts custom) noexcept {
-    if (preset == RayPreset::High) return {200, 200, 32, 32};
+    if (preset == RayPreset::High) return {100, 150, 32, 32};
     if (preset == RayPreset::Custom) return clampRayCounts(custom);
     return {};
 }
