@@ -6,12 +6,10 @@
 
 // Single authoritative room-acoustics controller for SPZR.
 //
-// Additively combines three measurements against any IBlockWorld:
+// Combines the original and directional measurements against any IBlockWorld:
 //   1. Original SPR spherical probe + 4-band AcousticEvaluator (preserved intact).
 //   2. Additive DirectionalRoomAnalysis (separate horizontal walls/corridor, upper-
 //      horizon rim, vertical ceiling coverage/height, and downward floor distance).
-//   3. Additive SPP Stage 1 multi-bounce visibility + enhanced Sabine T60 adapter
-//      (Copyright (c) 2025 RedLifeDev, MIT; see assets/SPP-LICENSE.txt).
 //
 // Produces one validated, finite acoustic output that owns master environmentWet,
 // EFX room shape (decay/density/gainHF), 4-band reverb sends, and echo parameters.
@@ -247,11 +245,8 @@ private:
         }
         out.base.probe.listenerUnderwater = out.directional.listenerUnderwater;
 
-        // 3. SPP multi-bounce visibility with a shared primary-ray allocation.
-        out.spp = measureSppRoom(budget, listener, out.base, &out.directional, primary);
-        if (budget.exhausted()) return withdrawExhausted();
-
-        // 4. SPR 4-band + echo evaluator with the same primary-ray allocation.
+        // SPR 4-band + echo evaluator. SPP room measurements are not used in
+        // the active room path; retain the independent per-source occlusion path.
         SoundPhysicsConfig evalConfig = config_;
         evalConfig.environmentEvaluationRayCount = primary;
         // This is a room probe, not the independent per-source occlusion path.
@@ -269,7 +264,6 @@ private:
         sanitizeResult(eval, listener);
 
         const auto& dir = out.directional;
-        const auto& spp = out.spp;
         const float surfaceHardness = std::clamp(1.0f - dir.meanAbsorption, 0.08f, 0.98f);
 
         // A measurement that casts rays and hits nothing is either genuinely open sky or
@@ -282,7 +276,7 @@ private:
         // as "world not ready" and hold whatever was already published; once a real room
         // has been seen, an empty measurement is a real room exit and is published.
         const bool geometryEmpty =
-            dir.totalHits == 0 && out.base.raysHit == 0 && spp.hits == 0;
+            dir.totalHits == 0 && out.base.raysHit == 0;
         if (geometryEmpty && emptyWorldStreak_ < kEmptyWorldStreakLimit) {
             out.totalRaysCast = budget.casts();
             adaptiveRayBudget_.observe(out.totalRaysCast);
@@ -324,7 +318,7 @@ private:
         adaptiveRayBudget_.observe(out.totalRaysCast);
 
         // Cross-validate irregular underground cave enclosures against the spherical 3D
-        // spherical probe and SPP visibility. Requires verified structural walls
+        // spherical probe. Requires verified structural walls
         // AND structural upper rims (so forests/foliage stay strictly 0) plus sealed 3D
         // enclosure with confirmed overhead rock (so open-sky canyons are untouched),
         // preventing momentary ceiling-angle dips on jagged cave ledges or stacked caves.
@@ -357,14 +351,7 @@ private:
                                       : AcousticSpaceKind::EnclosedRoom;
         }
 
-        // SPP early/late return visibility modulates perceived clarity smoothly
-        // around unity without replacing the base SPR band distribution.
-        const float sppVis =
-            std::clamp(0.65f * spp.earlyVisibility + 0.35f * spp.lateVisibility, 0.0f, 1.0f);
-        const float sppGainMod = (spp.hits > 0) ? (0.85f + 0.22f * sppVis) : 1.0f;
-
-        // Blend room decay (T60) across original SPR Sabine, directional aperture-Sabine,
-        // and SPP enhanced Sabine.
+        // Use only the original spherical and directional room estimates.
         float targetDecay = 0.0f;
         float targetDensity = 0.0f;
         float targetGainHF = 1.0f;
@@ -375,7 +362,6 @@ private:
         if (revAuth > 0.0f) {
             const float baseDecay = sabineDecaySeconds(out.base.probe);
             const float dirDecay = dir.sabineDecaySeconds;
-            float sppDecay = spp.valid ? spp.decaySeconds : 0.0f;
             // RT Audio (Beta): Sabine from the measured mean free path, V/S = mfp/4, so the
             // geometry guesswork drops out and the only inputs left are the measured path
             // length and the measured absorption. This is what stops a pit in a cave floor
@@ -388,7 +374,14 @@ private:
             float chordDecay = 0.0f;
             if (useMeasuredRoomGeometry_) {
                 const float measuredMfp = chordPaths_.meanFreePath();
-                const float alpha = std::clamp(dir.effectiveAbsorption, 0.02f, 0.98f);
+                // The directional tunnel estimator already reduces effectiveAlpha to
+                // add heuristic axial growth. A measured chord is a diffuse estimate;
+                // applying that reduction again exaggerates RT Audio tunnel decay.
+                // Use the unboosted material and aperture loss for this calculation.
+                const float alpha = effectiveKind == AcousticSpaceKind::Tunnel
+                    ? std::clamp(dir.meanAbsorption * (1.0f - dir.openApertureFraction) +
+                                     dir.openApertureFraction, 0.02f, 0.98f)
+                    : std::clamp(dir.effectiveAbsorption, 0.02f, 0.98f);
                 if (measuredMfp > 0.5f) {
                     // T60 = 0.161 * (V/S) / alpha, with V/S = mfp / 4.
                     const float candidate = 0.161f * (measuredMfp * 0.25f) / alpha;
@@ -396,7 +389,6 @@ private:
                         chordDecay = std::clamp(candidate, 0.0f, kMaxReverbDecaySeconds);
                         chordDecayAvailable = true;
                         lastChordDecay_ = chordDecay;
-                        sppDecay = chordDecay;
                     }
                 }
                 // No walk yet (first tick after enabling): hold the last chord decay rather
@@ -405,23 +397,10 @@ private:
                 if (!chordDecayAvailable && lastChordDecay_ > 0.02f) {
                     chordDecay = lastChordDecay_;
                     chordDecayAvailable = true;
-                    sppDecay = chordDecay;
                 }
             }
 
-            if (effectiveKind == AcousticSpaceKind::LargeCavern &&
-                out.base.probe.enclosure < 0.55f) {
-                // Large cavern beyond 48 m: long-range directional Sabine (96 m walls +
-                // 128 m roof) captures the full 3D cavity span (up to 30.0 s); align SPP's
-                // single-sided ray radius (2*r = full span) so both estimators agree.
-                if (sppDecay > 0.02f && dirDecay > 0.02f) {
-                    const float spanSpp =
-                        std::clamp(2.0f * sppDecay, 0.0f, kMaxReverbDecaySeconds);
-                    targetDecay = 0.72f * dirDecay + 0.28f * std::max(spanSpp, dirDecay);
-                } else {
-                    targetDecay = std::max(dirDecay, sppDecay);
-                }
-            } else if (chordDecayAvailable) {
+            if (chordDecayAvailable) {
                 targetDecay = chordDecay;
                 // An open-sided Shelter/ Canyon has no enclosing surfaces to sustain a tail,
                 // and EFX is modal density - the decay is an artifact there, not a
@@ -439,10 +418,8 @@ private:
                 const bool tunnel = effectiveKind == AcousticSpaceKind::Tunnel;
                 const float baseWeight = tunnel ? 0.20f : 0.30f;
                 const float dirWeight = tunnel ? 0.65f : 0.50f;
-                const float sppWeight = tunnel ? 0.15f : 0.20f;
                 if (baseDecay > 0.02f) { num += baseWeight * baseDecay; den += baseWeight; }
                 if (dirDecay > 0.02f)  { num += dirWeight * dirDecay;  den += dirWeight; }
-                if (sppDecay > 0.02f)  { num += sppWeight * sppDecay;  den += sppWeight; }
                 targetDecay = den > 0.0f ? (num / den) : std::max(dirDecay, baseDecay);
             }
 
@@ -467,9 +444,6 @@ private:
             if (baseSize > 0.5f && effectiveKind != AcousticSpaceKind::LargeCavern) {
                 sizeMetres = 0.40f * baseSize + 0.60f * sizeMetres;
             }
-            if (spp.valid && spp.meanVisibleDistance > 0.5f) {
-                sizeMetres = 0.75f * sizeMetres + 0.25f * spp.meanVisibleDistance;
-            }
             if (effectiveKind == AcousticSpaceKind::Tunnel && dir.minLateralSpan > 0.0f) {
                 // A tunnel's acoustic size is NOT its cross-section. Modal density sets the
                 // echo spacing of the tail, and what you actually hear in a bore is a
@@ -487,8 +461,12 @@ private:
                 // a room of the same length - a 1x2 straight tube is a flatter, more
                 // specular space than a 121 m hall - while letting it open up with depth.
                 const float crossSection = std::clamp(dir.minLateralSpan * 1.6f, 2.5f, 18.0f);
+                const float acousticLength = dir.corridorLengthFullyResolved
+                    ? dir.corridorLength
+                    : std::max(dir.confirmedCorridorSpan,
+                               std::max(12.0f, dir.minLateralSpan * 4.0f));
                 const float axialBody =
-                    std::clamp(0.45f * dir.corridorLength, crossSection, 55.0f);
+                    std::clamp(0.45f * acousticLength, crossSection, 55.0f);
                 sizeMetres = std::max(crossSection, axialBody);
             }
             targetDensity = densityForSize(sizeMetres);
@@ -510,11 +488,11 @@ private:
                 ? 0.15f
                 : std::clamp(1.0f - dir.meanAbsorption * 0.55f - distHfLoss, 0.22f, 0.96f);
 
-            // Start from original SPR 4-band gains, modulated by directional & SPP geometry.
+            // Start from original SPR 4-band gains, modulated by directional geometry.
             const float reverbScale = std::clamp(config_.reverbGain, 0.0f, 2.0f);
             for (std::size_t b = 0; b < 4; ++b) {
                 const float g = std::clamp(
-                    eval.sendGain[b] * revAuth * sppGainMod, 0.0f, 1.0f);
+                    eval.sendGain[b] * revAuth, 0.0f, 1.0f);
                 targetSend[b] = g;
                 targetCutoff[b] = std::clamp(
                     0.55f * eval.sendCutoff[b] + 0.45f * targetGainHF, 0.15f, 1.0f);
@@ -545,7 +523,7 @@ private:
             //   * narrow tunnels keep crisp early/mid stone reflections,
             //   * shelters contribute only soft early bands 0 & 1 (zero booming band 3).
             const float baseEnergy =
-                std::clamp(revAuth * (0.48f + 0.52f * surfaceHardness) * sppGainMod * reverbScale,
+                std::clamp(revAuth * (0.48f + 0.52f * surfaceHardness) * reverbScale,
                            0.0f, 1.0f);
 
             switch (effectiveKind) {

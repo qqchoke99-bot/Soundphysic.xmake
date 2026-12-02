@@ -28,6 +28,8 @@ struct SppRoomMeasurement {
     float portDistanceMeters = 0.0f;
     float portVisibility = 0.0f;
     float meanVisibleDistance = 0.0f;
+    float meanEarlyArrivalMeters = 0.0f; // full listener-to-hit-to-listener path, visible early returns
+    float meanLateArrivalMeters = 0.0f;  // same path length for visible late returns
     float decaySeconds = 0.0f;
 };
 
@@ -37,9 +39,17 @@ inline SppRoomMeasurement measureSppRoom(
     const DirectionalRoomAnalysis* directional = nullptr,
     unsigned primaryRays = 24) noexcept {
     SppRoomMeasurement out;
-    if (!probeIsSane(base.probe)) return out;
-    if (!std::isfinite(listener.x) || !std::isfinite(listener.y) || !std::isfinite(listener.z))
-        return out;
+    if (!world.queriesAvailable() || !probeIsSane(base.probe)) return out;
+    // Bedrock's adapter rejects coordinates beyond this bound. Check before the
+    // floating-point-to-integer conversion as well, which would otherwise be unsafe.
+    constexpr double coordinateLimit = 3.0e7;
+    if (!std::isfinite(listener.x) || !std::isfinite(listener.y) || !std::isfinite(listener.z) ||
+        std::abs(listener.x) > coordinateLimit || std::abs(listener.y) > coordinateLimit ||
+        std::abs(listener.z) > coordinateLimit) return out;
+    const bool directionalUsable = directional != nullptr && directional->valid &&
+        std::isfinite(directional->ceilingCoverage) &&
+        std::isfinite(directional->effectiveAbsorption) &&
+        std::isfinite(directional->effectiveEnclosure);
 
     const BlockPos listenerBlock{
         static_cast<int>(std::floor(listener.x)),
@@ -47,18 +57,21 @@ inline SppRoomMeasurement measureSppRoom(
         static_cast<int>(std::floor(listener.z)),
     };
 
-    if (directional != nullptr && directional->valid) {
-        out.roofCoverage = directional->ceilingCoverage;
-        out.roofDetected = directional->ceilingCoverage >= 0.44f;
+    if (directionalUsable) {
+        out.roofCoverage = std::clamp(directional->ceilingCoverage, 0.0f, 1.0f);
+        out.roofDetected = out.roofCoverage >= 0.44f;
     } else {
         out.roofCoverage = std::clamp(1.0f - base.probe.openSky, 0.0f, 1.0f);
         out.roofDetected = out.roofCoverage >= 0.44f;
     }
 
     double distanceSum = 0.0;
+    double earlyArrivalDistanceSum = 0.0;
+    double lateArrivalDistanceSum = 0.0;
     unsigned early = 0, earlyVisible = 0;
     unsigned late = 0, lateVisible = 0;
     unsigned upwardHits = 0, lateralHits = 0;
+    unsigned upwardSamples = 0, lateralSamples = 0;
     double portDistanceSum = 0.0;
     unsigned portVisible = 0;
 
@@ -72,6 +85,8 @@ inline SppRoomMeasurement measureSppRoom(
         Vec3 origin = listener;
         Vec3 dir = detail::sphereDirection(ray, kRayCount);
         const Vec3 initialDir = dir;
+        if (initialDir.y >= 0.35) ++upwardSamples;
+        else if (initialDir.y > -0.45) ++lateralSamples;
         double travelled = 0.0;
         for (unsigned bounce = 0; bounce < kMaxBounces; ++bounce) {
             ++out.rays;
@@ -81,7 +96,7 @@ inline SppRoomMeasurement measureSppRoom(
             if (!hit.hit) break;
             const double segment = (hit.point - origin).length();
             const double nlen = hit.normal.length();
-            if (!std::isfinite(segment) || segment < 0.05 || !(nlen > 0.001)) break;
+            if (!std::isfinite(segment) || segment < 0.05 || !std::isfinite(nlen) || !(nlen > 0.001)) break;
             ++out.hits;
             if (bounce == 0) {
                 if (initialDir.y >= 0.35) ++upwardHits;
@@ -93,13 +108,20 @@ inline SppRoomMeasurement measureSppRoom(
             const bool visible = !world.raycast(start, listener, &hit.block).hit;
             ++out.visibilityRays;
             // Arrival time in seconds including return leg (50 ms early/late split).
-            const double arrival = (travelled + (start - listener).length()) / 343.0;
+            const double arrivalDistance = travelled + (start - listener).length();
+            const double arrival = arrivalDistance / 343.0;
             if (arrival < 0.05) {
                 ++early;
-                if (visible) ++earlyVisible;
+                if (visible) {
+                    ++earlyVisible;
+                    earlyArrivalDistanceSum += arrivalDistance;
+                }
             } else {
                 ++late;
-                if (visible) ++lateVisible;
+                if (visible) {
+                    ++lateVisible;
+                    lateArrivalDistanceSum += arrivalDistance;
+                }
             }
             // Ignore bare-ground first-bounce returns when nothing overhead or lateral
             // reflects, so a flat floor alone does not fabricate a cube room.
@@ -122,16 +144,31 @@ inline SppRoomMeasurement measureSppRoom(
         }
     }
 
-    if (directional == nullptr && upwardHits >= 3) {
-        out.roofCoverage = std::max(out.roofCoverage,
-                                    std::clamp(static_cast<float>(upwardHits) / 8.0f, 0.0f, 1.0f));
+    // Normalize by actual directions sampled, rather than the eight upward
+    // rays in the 24-ray default. Adaptive quality otherwise makes the same
+    // roof appear more open just because fewer primaries were cast.
+    const float upwardCoverage = upwardSamples > 0
+        ? static_cast<float>(upwardHits) / static_cast<float>(upwardSamples) : 0.0f;
+    const float lateralCoverage = lateralSamples > 0
+        ? static_cast<float>(lateralHits) / static_cast<float>(lateralSamples) : 0.0f;
+    if (!directionalUsable &&
+        upwardSamples >= 2 && upwardCoverage >= 0.375f) {
+        out.roofCoverage = std::max(out.roofCoverage, upwardCoverage);
         out.roofDetected = out.roofCoverage >= 0.44f;
     }
 
     out.earlyVisibility = early > 0
         ? static_cast<float>(earlyVisible) / static_cast<float>(early) : 0.0f;
+    if (earlyVisible > 0) {
+        out.meanEarlyArrivalMeters = static_cast<float>(
+            earlyArrivalDistanceSum / static_cast<double>(earlyVisible));
+    }
     out.lateVisibility = late > 0
         ? static_cast<float>(lateVisible) / static_cast<float>(late) : 0.0f;
+    if (lateVisible > 0) {
+        out.meanLateArrivalMeters = static_cast<float>(
+            lateArrivalDistanceSum / static_cast<double>(lateVisible));
+    }
     // Port returns are scored against every late return, so `portVisibility` reads as
     // "how much of the far-field sound arrives through a connected space" and stays 0
     // in a small sealed room where nothing reflects from beyond 17 m.
@@ -177,13 +214,15 @@ inline SppRoomMeasurement measureSppRoom(
     // acoustic energy physically instead of toggling on a binary switch.
     double alpha = std::clamp(static_cast<double>(base.probe.meanAbsorption), 0.02, 0.90);
     double coupling = static_cast<double>(base.probe.enclosure * base.probe.enclosure);
-    if (directional != nullptr && directional->valid) {
+    if (directionalUsable) {
         alpha = std::clamp(static_cast<double>(directional->effectiveAbsorption), 0.02, 0.98);
         coupling = std::clamp(static_cast<double>(directional->effectiveEnclosure), 0.0, 1.0);
-    } else if (upwardHits >= 2 && lateralHits >= 3) {
-        // Large cavern beyond base 48 m probe: measured 96 m SPP returns confirm walls + roof.
+    } else if (upwardSamples >= 2 && lateralSamples >= 2 &&
+               upwardCoverage >= 0.25f && lateralCoverage >= 0.30f) {
+        // Scale equivalent 24-ray evidence by coverage, not raw sample counts.
+        // Weak evidence from an open roof or sparse walls must not become a cave.
         const double sppEnclosure =
-            std::clamp(static_cast<double>(upwardHits + lateralHits) / 9.0, 0.0, 1.0);
+            std::clamp((8.0 * upwardCoverage + 10.0 * lateralCoverage) / 9.0, 0.0, 1.0);
         coupling = std::max(coupling, sppEnclosure * sppEnclosure);
         if (base.probe.meanReflectivity > 0.0f) {
             alpha = std::clamp(static_cast<double>(base.probe.meanAbsorption), 0.02, 0.90);

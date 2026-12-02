@@ -46,6 +46,10 @@ spzr_add_test(environment_probe_test)
 spzr_add_test(send_smoothing_test)
 spzr_add_test(environment_raycast_test)
 spzr_add_test(spp_stage1_test)
+spzr_add_test(spp_reflection_measurement_test)
+spzr_add_test(spp_separate_reverb_test)
+spzr_add_test(permeation_probe_test)
+target_sources(permeation_probe_test PRIVATE ../src/bedrock/BedrockBlockWorld.cpp)
 spzr_add_test(directional_room_controller_test)
 spzr_add_test(empty_world_hold_test)
 spzr_add_test(acoustic_permission_test)
@@ -122,6 +126,7 @@ foreach(al_test fmod_openal_efx_bridge_test fmod_source_occlusion_test
                 reverb_30s_and_echo_tail_test
                 reverb_pitch_tracking_test
                 rt_audio_reflection_test
+                rt_reflection_slot_render_test
                 aperture_occlusion_test
                 chord_room_geometry_test
                 decay_hf_limit_test

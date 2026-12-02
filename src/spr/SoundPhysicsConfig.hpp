@@ -38,6 +38,9 @@ struct SoundPhysicsConfig {
     std::uint32_t maxOcclusionRays = 20;
     float maxOcclusion = 64.0f;
     bool strictOcclusion = false;
+    // Experimental, internal opt-in only. Not exposed in the launcher or enabled
+    // by RT Audio; requires validation before using it in a shipping preset.
+    bool experimentalPermeation = false;
     bool soundDirectionEvaluation = true;
     // RT Audio can weight apparent reflection direction by each bounce's surface.
     bool materialWeightedDirections = false;

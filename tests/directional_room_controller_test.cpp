@@ -301,6 +301,14 @@ int main() {
               stripSnap.directional.minLateralSpan <= 1.2f &&
               stripSnap.directional.corridorLength > 150.0f,
           "strip mine measures tight width, low ceiling, and long corridor reach");
+    check(!stripSnap.directional.corridorLengthFullyResolved &&
+              stripSnap.directional.confirmedCorridorSpan < stripSnap.directional.corridorLength,
+          "unresolved tunnel ends are distinguished from confirmed reflecting walls");
+    RoomAcousticController stripRt;
+    stripRt.setUseMeasuredRoomGeometry(true);
+    const auto stripRtSnap = stripRt.evaluateNow(stripMine, {0.5, 2.62, 0.5}, 0.5f);
+    check(stripRtSnap.valid && allFinite(stripRtSnap) && stripRtSnap.totalRaysCast <= 400,
+          "RT tunnel correction remains finite within the shared room ray budget");
     // Probe offset must point along open Z axis, NEVER into solid +-X wall!
     check(std::abs(stripSnap.directional.clearProbeOffset.x) < 0.1 &&
               std::abs(stripSnap.directional.clearProbeOffset.z) > 0.5,
@@ -713,10 +721,10 @@ int main() {
             const auto s = caveWalker.step(stackedJaggedCave, {cx, -16.38, cz}, 0x777u, ct);
             ct += 0.5;
             ++caveSteps;
-            check(s.base.raysCast >= 20 && s.spp.rays >= 20 &&
+            check(s.base.raysCast >= 20 && s.spp.rays == 0 &&
                       s.acoustics.environmentRayCount >= 20 &&
                       s.directional.raysCast >= 80,
-                  "every raycasting subsystem fires >= 20 rays per tick");
+                  "original room probes run without SPP room measurements");
             const float mb = maxBand(s.acoustics);
             if (!s.reverbAuthorized || s.environmentWet < 0.45f || mb < 0.35f ||
                 s.directional.ceilingCoverage < 0.55f) {

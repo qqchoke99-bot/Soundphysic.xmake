@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "spr/AcousticEvaluator.hpp"
 #include "spr/ReflectionMaterial.hpp"
+#include "spr/PermeationProbe.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -522,6 +523,20 @@ DirectOcclusionResult AcousticEvaluator::evaluateDirectOcclusion(
             occlusion = best <= 1.0e-6
                 ? std::min(primary, static_cast<double>(c.maxOcclusion)) * kApertureFraction
                 : std::min(best, static_cast<double>(c.maxOcclusion));
+        }
+    }
+
+    // Staged conservative integration: a complete thickness estimate may only
+    // increase obstruction on an already-blocked centerline. It never creates a
+    // new wet path or makes a blocked source louder. If the probe cannot finish
+    // within eight additional casts, retain the existing occlusion unchanged.
+    // The opt-in is internal and remains false in normal launcher configurations.
+    if (c.experimentalPermeation && occlusion > 1.0e-6) {
+        const auto permeation = measureVoxelPermeation(world, in.source, in.listener, 8);
+        out.rayCount += permeation.casts;
+        if (permeation.complete && std::isfinite(permeation.weightedDistance)) {
+            occlusion = std::max(occlusion, std::min(permeation.weightedDistance,
+                                                      static_cast<double>(c.maxOcclusion)));
         }
     }
 

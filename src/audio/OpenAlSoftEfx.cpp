@@ -265,6 +265,12 @@ bool OpenAlSoftEfx::configureLoopbackVoicing(const spr::SoundPhysicsConfig& conf
         // keeping diffuse cave reverb comfortably ahead and preserving zero clipping.
         alAuxiliaryEffectSlotf(echoSlot_, AL_EFFECTSLOT_GAIN, kLoopbackEchoSlotGain);
     }
+    // Capture each band's late delay, so RT Audio can restore the original voicing.
+    for (std::size_t i = 0; i < kReverbBands; ++i) {
+        float value = AL_EAXREVERB_DEFAULT_LATE_REVERB_DELAY;
+        if (reverbs_[i] != 0) alGetEffectf(reverbs_[i], AL_EAXREVERB_LATE_REVERB_DELAY, &value);
+        reflectionBaselineLateDelay_[i] = std::isfinite(value) ? value : AL_EAXREVERB_DEFAULT_LATE_REVERB_DELAY;
+    }
     // Record what OpenAL actually holds for the early cluster, so RT Audio can restore
     // it exactly rather than assuming the value it wrote survived intact.
     if (reverbs_[0] != 0) {
@@ -290,7 +296,7 @@ bool OpenAlSoftEfx::configureLoopbackVoicing(const spr::SoundPhysicsConfig& conf
 // drive the reverb's reflection parameters rather than only its decay.
 //
 // We do the same with the measurements SPZR already produces: SppRoomMeasurement
-// reports earlyVisibility / lateVisibility / meanVisibleDistance from three-bounce rays
+// reports early visibility and full early-return path length from three-bounce rays
 // with a real return-path visibility test.
 //
 // Two details matter for this to be audible rather than decorative:
@@ -308,7 +314,7 @@ bool OpenAlSoftEfx::configureLoopbackVoicing(const spr::SoundPhysicsConfig& conf
 // `enabled == false` restores the exact loopback constants, so the toggle is a true A/B
 // rather than a slow drift.
 bool OpenAlSoftEfx::applyReflectionShape(bool enabled, float earlyVisibility,
-                                         float earlyArrivalMeters) noexcept {
+                                         float earlyArrivalMeters, float lateArrivalMeters) noexcept {
     if (!ready() || alcGetCurrentContext() != context_) return false;
 
     // Restore the pre-feature voicing exactly and skip the AL calls when nothing changed.
@@ -327,10 +333,16 @@ bool OpenAlSoftEfx::applyReflectionShape(bool enabled, float earlyVisibility,
                 ? reflectionBaselineGain_ : kLoopbackEarlyGain[i];
             alEffectf(reverbs_[i], AL_EAXREVERB_REFLECTIONS_GAIN, baseGain);
             alEffectf(reverbs_[i], AL_EAXREVERB_REFLECTIONS_DELAY, baseDelay);
+            alEffectf(reverbs_[i], AL_EAXREVERB_LATE_REVERB_DELAY, reflectionBaselineLateDelay_[i]);
+            if (slots_[i] != 0)
+                alAuxiliaryEffectSloti(slots_[i], AL_EFFECTSLOT_EFFECT,
+                                       static_cast<ALint>(reverbs_[i]));
         }
+        if (alGetError() != AL_NO_ERROR) return false;
         reflectionShapeOn_ = false;
         reflectionGain_ = -1.0f;
         reflectionDelay_ = -1.0f;
+        reflectionLateDelay_ = -1.0f;
         return alGetError() == AL_NO_ERROR;
     }
 
@@ -348,10 +360,18 @@ bool OpenAlSoftEfx::applyReflectionShape(bool enabled, float earlyVisibility,
     // No visible early returns means no early cluster: collapse the reflections to
     // near-silence instead of leaving a stale bright cluster from the previous room.
     const float band0Gain = 0.55f * visibility;
+    // EAX late delay is relative to reflections delay. Only use a measured
+    // visible late arrival; otherwise keep the original per-band late delay.
+    const bool hasLate = std::isfinite(lateArrivalMeters) && lateArrivalMeters >= 17.15f;
+    const float lateDelay = hasLate
+        ? std::clamp(lateArrivalMeters / 343.0f - delay,
+                     AL_EAXREVERB_MIN_LATE_REVERB_DELAY, AL_EAXREVERB_MAX_LATE_REVERB_DELAY)
+        : -1.0f;
 
     if (reflectionShapeOn_ &&
         std::abs(band0Gain - reflectionGain_) < 0.005f &&
-        std::abs(delay - reflectionDelay_) < 0.002f) {
+        std::abs(delay - reflectionDelay_) < 0.002f &&
+        std::abs(lateDelay - reflectionLateDelay_) < 0.002f) {
         return true;
     }
 
@@ -364,10 +384,19 @@ bool OpenAlSoftEfx::applyReflectionShape(bool enabled, float earlyVisibility,
                   std::clamp(kLoopbackEarlyGain[i] * (band0Gain / 1.18f), 0.0f,
                              AL_EAXREVERB_MAX_REFLECTIONS_GAIN));
         alEffectf(reverbs_[i], AL_EAXREVERB_REFLECTIONS_DELAY, delay);
+        alEffectf(reverbs_[i], AL_EAXREVERB_LATE_REVERB_DELAY,
+                  hasLate ? lateDelay : reflectionBaselineLateDelay_[i]);
+        // EFX slots use a copy of effect properties. Updating the effect object
+        // alone does not reliably update the reverb that is actually heard.
+        if (slots_[i] != 0)
+            alAuxiliaryEffectSloti(slots_[i], AL_EFFECTSLOT_EFFECT,
+                                   static_cast<ALint>(reverbs_[i]));
     }
+    if (alGetError() != AL_NO_ERROR) return false;
     reflectionShapeOn_ = true;
     reflectionGain_ = band0Gain;
     reflectionDelay_ = delay;
+    reflectionLateDelay_ = lateDelay;
     return alGetError() == AL_NO_ERROR;
 }
 

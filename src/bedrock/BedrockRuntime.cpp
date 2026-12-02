@@ -1654,14 +1654,11 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                 audio::FmodMasterEfxBridge::publishRoomShape(
                     snap.decaySeconds, snap.density, snap.gainHF);
             }
-            // Ray Tracing Audio (Beta): drive the EAX early-reflection cluster from the
-            // measured reflection pattern. Off by default; while off this publishes
-            // enabled=false, which restores the loopback voicing constants exactly, so
-            // the mix is bit-identical to before the feature existed.
+            // The reflection-shape input previously came from SPP room returns.
+            // Restore baseline EFX reflection voicing while retaining the independent
+            // RT Audio geometry, corner routing and material-weighted paths.
             audio::FmodMasterEfxBridge::publishReflectionShape(
-                features.rtAudio, snap.spp.earlyVisibility,
-                snap.spp.meanVisibleDistance, snap.spp.portDistanceMeters,
-                snap.spp.portVisibility);
+                false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
             audio::FmodMasterEfxBridge::publishAcoustics(snap.acoustics);
             // The per-source OpenAL renderer only forwards a channel's audio once that
             // channel has a published acoustic result. Nothing in the tree ever called
@@ -1679,7 +1676,6 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                 fmodSystem, features.reverb, features.echo, snap.environmentWet);
 
             const auto& dir = snap.directional;
-            const auto& spp = snap.spp;
             static spr::AcousticSpaceKind shownKind = spr::AcousticSpaceKind::Invalid;
             static bool shownAuth = false;
             static float shownDecay = -1.0f;
@@ -1702,10 +1698,9 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                 shownEcho = snap.acoustics.echoSendGain;
                 SPZR_LOGI(
                     "SPZR room: kind={} auth(in={},rev={},echo={}) "
-                    "horiz(w={}/{},cliff={}/{},pairs={},span={:.1f}m,corr={:.1f}m,rim={}/{}) "
+                    "horiz(w={}/{},cliff={}/{},pairs={},span={:.1f}m,corr={:.1f}m,confirmed={:.1f}m,resolved={},rim={}/{}) "
                     "vert(ceil={}/{},unres={},h={:.1f}m,floor={}/{},fd={:.1f}m) "
                     "base(enc={:.2f},dist={:.1f}m) "
-                    "spp(vis={}/{},e={:.2f},l={:.2f},t60={:.2f}s) "
                     "shape(t60={:.2f}s,dens={:.3f},hf={:.2f}) "
                     "chord(mfp={:.1f}m) "
                     "send=({:.3f},{:.3f},{:.3f},{:.3f}) cut={:.3f} "
@@ -1719,6 +1714,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                     static_cast<unsigned>(dir.wallHits + dir.wallUnresolved),
                     static_cast<unsigned>(dir.opposingWallPairs),
                     dir.minLateralSpan, dir.corridorLength,
+                    dir.confirmedCorridorSpan, dir.corridorLengthFullyResolved,
                     static_cast<unsigned>(dir.horizonHits),
                     static_cast<unsigned>(dir.horizonHits + dir.horizonUnresolved),
                     static_cast<unsigned>(dir.ceilingHits),
@@ -1729,8 +1725,6 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                     static_cast<unsigned>(dir.floorHits + dir.floorUnresolved),
                     dir.floorDistance,
                     snap.base.probe.enclosure, snap.base.meanHitDistance,
-                    spp.visibleReturns, spp.hits,
-                    spp.earlyVisibility, spp.lateVisibility, spp.decaySeconds,
                     snap.decaySeconds, snap.density, snap.gainHF,
                     roomController_.measuredMeanFreePath(),
                     snap.acoustics.sendGain[0], snap.acoustics.sendGain[1],

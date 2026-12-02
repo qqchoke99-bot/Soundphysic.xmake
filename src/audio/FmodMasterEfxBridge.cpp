@@ -156,6 +156,7 @@ std::atomic<bool> g_reflectionShapePending{false};
 std::atomic<bool> g_reflectionEnabled{false};
 std::atomic<float> g_reflectionVisibility{0.0f};
 std::atomic<float> g_reflectionMeters{0.0f};
+std::atomic<float> g_lateReflectionMeters{0.0f};
 // RT Audio port chamber: returns that leave the sounding space and come back from the
 // connected one. Measured per room update, applied on the mixer thread.
 std::atomic<float> g_portMeters{0.0f};
@@ -379,6 +380,7 @@ void workerLoop() noexcept {
     float menuTailGain = 1.0f;
     spzr::audio::AcousticPermission permission;
     bool pendingShapeDeferred = false;
+    bool reflectionUpdateDeferred = false;
     float deferredDecay = 0.0f;
     float deferredDensity = 0.0f;
     float deferredGainHF = 1.0f;
@@ -501,27 +503,23 @@ void workerLoop() noexcept {
                 g_appliedRoomDensity.store(0.0f, std::memory_order_relaxed);
             }
         }
-        // Ray Tracing Audio (beta): reflection cluster shape follows the measured
-        // early-return pattern. Applied on the same mixer thread and the same
-        // reverbAllowed gate as the room shape, so a paused or gated bridge never
-        // reshapes a tail that is already decaying.
+        // Defer reflection updates while reverb input is gated: do not reshape an
+        // existing tail, and retain the newest measurement for the next allowed block.
         {
             const bool rtOn = g_reflectionEnabled.load(std::memory_order_relaxed);
-            const bool pending =
-                g_reflectionShapePending.exchange(false, std::memory_order_acq_rel);
-            if (pending || rtOn != efx.reflectionShapeActive()) {
-                efx.applyReflectionShape(
-                    rtOn && reverbAllowed,
-                    g_reflectionVisibility.load(std::memory_order_relaxed),
-                    g_reflectionMeters.load(std::memory_order_relaxed));
-            }
-            // Port chamber shares the same gate: a paused or gated bridge must not
-            // reshape a return that is already in flight.
-            if (pending || rtOn != efx.portChamberActive()) {
-                efx.applyPortChamber(
-                    rtOn && reverbAllowed,
-                    g_portMeters.load(std::memory_order_relaxed),
-                    g_portVisibility.load(std::memory_order_relaxed));
+            reflectionUpdateDeferred =
+                g_reflectionShapePending.exchange(false, std::memory_order_acq_rel) ||
+                reflectionUpdateDeferred || rtOn != efx.reflectionShapeActive();
+            if (reflectionUpdateDeferred && reverbAllowed) {
+                const bool shapeOk = efx.applyReflectionShape(
+                    rtOn, g_reflectionVisibility.load(std::memory_order_relaxed),
+                    g_reflectionMeters.load(std::memory_order_relaxed),
+                    g_lateReflectionMeters.load(std::memory_order_relaxed));
+                // Some devices lack the optional port resources; don't retry their
+                // unavailable port on every audio block.
+                efx.applyPortChamber(rtOn, g_portMeters.load(std::memory_order_relaxed),
+                                     g_portVisibility.load(std::memory_order_relaxed));
+                reflectionUpdateDeferred = !shapeOk;
             }
             g_portChamberActive.store(efx.portChamberActive(), std::memory_order_relaxed);
         }
@@ -1047,13 +1045,16 @@ void FmodMasterEfxBridge::setUiGateWindowMs(std::uint32_t milliseconds) noexcept
 void FmodMasterEfxBridge::publishReflectionShape(bool enabled, float earlyVisibility,
                                                  float earlyArrivalMeters,
                                                  float portDistanceMeters,
-                                                 float portVisibility) noexcept {
+                                                 float portVisibility,
+                                                 float lateArrivalMeters) noexcept {
     const bool finite = std::isfinite(earlyVisibility) && std::isfinite(earlyArrivalMeters);
     g_reflectionEnabled.store(enabled, std::memory_order_relaxed);
     g_reflectionVisibility.store(finite ? std::clamp(earlyVisibility, 0.0f, 1.0f) : 0.0f,
                                  std::memory_order_relaxed);
     g_reflectionMeters.store(finite ? std::clamp(earlyArrivalMeters, 0.0f, 120.0f) : 0.0f,
                              std::memory_order_relaxed);
+    g_lateReflectionMeters.store(std::isfinite(lateArrivalMeters)
+        ? std::clamp(lateArrivalMeters, 0.0f, 200.0f) : 0.0f, std::memory_order_relaxed);
     const bool portFinite = std::isfinite(portDistanceMeters) && std::isfinite(portVisibility);
     g_portMeters.store(portFinite ? std::clamp(portDistanceMeters, 0.0f, 200.0f) : 0.0f,
                        std::memory_order_relaxed);
