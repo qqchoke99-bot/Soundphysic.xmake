@@ -83,6 +83,7 @@ inline constexpr detail::Entry kReflectivityTable[] = {
     {"soul_sand", {0.20f, 1.0f, true, false}},
     {"soul_soil", {0.20f, 1.0f, true, false}},
     {"coral_block", {0.20f, 1.0f, true, false}},
+    {"grass_block", {0.30f, 1.0f, true, false}}, // grass sound-type profile
     {"sand", {0.20f, 1.0f, true, false}},
     {"snow", {0.15f, 0.1f, true, false}},
     {"wool", {0.10f, 1.5f, true, false}},
@@ -166,6 +167,7 @@ inline constexpr BlockEntry kBlockAcousticsTable[] = {
     {"oak_log", {0.40f, 1.0f, false, false}},
     {"spruce_planks", {0.40f, 1.0f, false, false}},
     {"birch_planks", {0.40f, 1.0f, false, false}},
+    {"grass_block", {0.30f, 1.0f, true, false}}, // grass sound-type profile
     {"sand", {0.20f, 1.0f, true, false}},
     {"gravel", {0.30f, 1.0f, true, false}},
     {"snow", {0.15f, 0.1f, true, false}},

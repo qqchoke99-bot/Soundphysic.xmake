@@ -16,6 +16,8 @@ inline AcousticResult occludeWetSends(AcousticResult room, float gain, float cut
         room.sendCutoff[i] *= cutoff;
     }
     room.echoSendGain *= gain;
+    room.rtEarlySendGain = std::isfinite(room.rtEarlySendGain)
+        ? std::clamp(room.rtEarlySendGain, 0.0f, 1.0f) * gain : 0.0f;
     return room;
 }
 } // namespace sprbedrock::spr

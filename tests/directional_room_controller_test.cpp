@@ -255,6 +255,20 @@ int main() {
               shelterSnap.acoustics.sendGain[3] == 0.0f,
           "shelter decay is short and bounded with zero cavern band-3 wash");
 
+    // A thick hard roof alone must not turn an open pavilion into a cavern.
+    SyntheticWorld thickPavilion([](BlockPos p) {
+        if (p.y <= 0) return kStone;
+        if (p.y >= 5 && p.y <= 8 && std::abs(p.x) <= 8 && std::abs(p.z) <= 8)
+            return kStone;
+        return 0.0f;
+    });
+    const auto thickPavilionSnap = evalFresh(thickPavilion);
+    check(thickPavilionSnap.valid && allFinite(thickPavilionSnap) &&
+              thickPavilionSnap.directional.spaceKind != AcousticSpaceKind::LargeCavern &&
+              thickPavilionSnap.acoustics.sendGain[3] == 0.0f &&
+              thickPavilionSnap.totalRaysCast <= 400,
+          "thick open pavilion does not acquire cavern reverb");
+
     // 5. Sheer outdoor mountain cliff (single hard stone wall at x = +24, height 30 m,
     // completely open sky and 3 open sides): echo-only open reflection!
     SyntheticWorld cliffWorld([](BlockPos p) {
@@ -301,6 +315,14 @@ int main() {
               stripSnap.directional.minLateralSpan <= 1.2f &&
               stripSnap.directional.corridorLength > 150.0f,
           "strip mine measures tight width, low ceiling, and long corridor reach");
+    check(!stripSnap.directional.corridorLengthFullyResolved &&
+              stripSnap.directional.confirmedCorridorSpan < stripSnap.directional.corridorLength,
+          "unresolved tunnel ends are distinguished from confirmed reflecting walls");
+    RoomAcousticController stripRt;
+    stripRt.setUseMeasuredRoomGeometry(true);
+    const auto stripRtSnap = stripRt.evaluateNow(stripMine, {0.5, 2.62, 0.5}, 0.5f);
+    check(stripRtSnap.valid && allFinite(stripRtSnap) && stripRtSnap.totalRaysCast <= 400,
+          "RT tunnel correction remains finite within the shared room ray budget");
     // Probe offset must point along open Z axis, NEVER into solid +-X wall!
     check(std::abs(stripSnap.directional.clearProbeOffset.x) < 0.1 &&
               std::abs(stripSnap.directional.clearProbeOffset.z) > 0.5,
@@ -380,6 +402,13 @@ int main() {
             return 0.0f;
         });
     };
+    // Five-by-five-by-five air volume: surface at +/-3 and floor/ceiling at 0/6.
+    const auto fiveStone = evalFresh(makeBox(3, 6, kStone));
+    const auto fiveWool = evalFresh(makeBox(3, 6, kWool));
+    check(fiveStone.valid && fiveWool.valid && allFinite(fiveStone) && allFinite(fiveWool) &&
+              fiveStone.reverbAuthorized && fiveStone.decaySeconds > fiveWool.decaySeconds &&
+              fiveStone.totalRaysCast <= 400 && fiveWool.totalRaysCast <= 400,
+          "5x5x5 stone room is finite, budgeted and rings longer than wool");
     const auto smallStone = evalFresh(makeBox(4, 5, kStone));
     const auto smallWood = evalFresh(makeBox(4, 5, kWood));
     const auto smallWool = evalFresh(makeBox(4, 5, kWool));
@@ -713,10 +742,10 @@ int main() {
             const auto s = caveWalker.step(stackedJaggedCave, {cx, -16.38, cz}, 0x777u, ct);
             ct += 0.5;
             ++caveSteps;
-            check(s.base.raysCast >= 20 && s.spp.rays >= 20 &&
+            check(s.base.raysCast >= 20 && s.totalRaysCast <= 400 && s.spp.rays == 0 &&
                       s.acoustics.environmentRayCount >= 20 &&
                       s.directional.raysCast >= 80,
-                  "every raycasting subsystem fires >= 20 rays per tick");
+                  "main probes run within budget without SPP helper");
             const float mb = maxBand(s.acoustics);
             if (!s.reverbAuthorized || s.environmentWet < 0.45f || mb < 0.35f ||
                 s.directional.ceilingCoverage < 0.55f) {

@@ -2,6 +2,8 @@
 #pragma once
 
 #include "spr/AcousticEvaluator.hpp"
+#include "spr/JavaWorldSnapshotWire.hpp"
+#include "spr/VoxelShapeRay.hpp"
 
 #include <atomic>
 #include <array>
@@ -23,6 +25,14 @@ public:
     using BlockIdentityFn = bool (*)(void* region, const std::int32_t* blockPosition,
                                      char* out, std::size_t outCapacity);
 
+    // Optional collision geometry provider. Only bind a version-verified game
+    // accessor; returning false means unknown and keeps the existing solid-cube
+    // fallback. True with count=0 means explicitly verified empty shape.
+    // Boxes use local voxel coordinates in [0,1], at most 8 per block.
+    using ShapeFn = bool (*)(void* region, const std::int32_t* position,
+                             spr::VoxelBox* boxes, std::size_t capacity, std::size_t* count);
+    void setVerifiedShapeProvider(ShapeFn fn) noexcept;
+
     void bind(void* region, SolidFn solidFunction, std::thread::id gameThread,
               float defaultReflectivity,
               BlockIdentityFn identityFunction = nullptr) noexcept;
@@ -31,6 +41,16 @@ public:
     bool queriesAvailable() const noexcept override;
     // Invalidate the game-thread-only cache once per frame, before world queries.
     void beginQueryFrame() noexcept;
+    // Experimental game-thread snapshot for the Java bridge. This is NOT used by
+    // the renderer. Without a verified loaded-chunk/shape API, non-solid cells
+    // remain Unknown; solid hits are conservative full-voxel approximations.
+    // Caller supplies a monotonically changing region epoch and capture tick.
+    bool captureJavaSnapshot(spr::java_snapshot::Snapshot& out,
+                             std::size_t queryLimit) const;
+    // Fail closed: on capture or encoding failure the output frame is cleared.
+    bool captureJavaSnapshotFrame(spr::java_snapshot::Snapshot& request,
+                                  std::size_t queryLimit,
+                                  std::vector<std::uint8_t>& frame) const;
 
     spr::RayHit raycast(spr::Vec3 from, spr::Vec3 to,
                         const spr::BlockPos* ignore) const noexcept override;
@@ -64,6 +84,7 @@ private:
     std::atomic<void*> region_{nullptr};
     std::atomic<SolidFn> solidFunction_{nullptr};
     std::atomic<BlockIdentityFn> identityFunction_{nullptr};
+    std::atomic<ShapeFn> shapeFunction_{nullptr};
     std::atomic<std::thread::id> gameThread_{};
     std::atomic<float> defaultReflectivity_{0.5f};
 };

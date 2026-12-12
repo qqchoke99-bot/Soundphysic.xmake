@@ -91,6 +91,10 @@ struct AcousticResult {
     float echoSpread = -0.35f;
     float echoEnergy = 0.0f;
     float echoWetDb = -80.0f;
+    // RT Audio per-source early return. These are zero unless a fresh path is
+    // measured and a pre-existing per-source wet send has authorized it.
+    float rtEarlySendGain = 0.0f;
+    float rtEarlyDelaySeconds = 0.0f;
     std::array<float, 4> sendGain{};
     std::array<float, 4> sendCutoff{1.0f, 1.0f, 1.0f, 1.0f};
     std::array<float, 4> bounceReflectivity{};

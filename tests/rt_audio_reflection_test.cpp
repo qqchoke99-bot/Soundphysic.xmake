@@ -54,6 +54,7 @@ int main() {
     // --- Baseline: what the loopback constants are with RT Audio never enabled. ------
     const float baseGain = readParam(fx, AL_EAXREVERB_REFLECTIONS_GAIN);
     const float baseDelay = readParam(fx, AL_EAXREVERB_REFLECTIONS_DELAY);
+    const float baseLateDelay = readParam(fx, AL_EAXREVERB_LATE_REVERB_DELAY);
     std::printf("[rt-audio] baseline reflections gain=%.3f delay=%.4fs\n",
                 static_cast<double>(baseGain), static_cast<double>(baseDelay));
 
@@ -91,6 +92,11 @@ int main() {
            "reflections gain is scaled by visibility and stays below the loopback "
            "constant so early energy cannot comb against the dry signal");
 
+    // The late delay is relative to the early cluster, not a second absolute delay.
+    fx.applyReflectionShape(true, 0.80f, 6.86f, 27.44f); // 20 ms and 80 ms
+    expect(std::abs(readParam(fx, AL_EAXREVERB_LATE_REVERB_DELAY) - 0.06f) < 0.002f,
+           "late delay follows visible late travel relative to the early cluster");
+
     // --- Visibility must actually gate it. ------------------------------------------
     fx.applyReflectionShape(true, 0.0f, metres);
     const float darkGain = readParam(fx, AL_EAXREVERB_REFLECTIONS_GAIN);
@@ -106,6 +112,8 @@ int main() {
            "disabling RT Audio restores the exact loopback reflections gain");
     expect(std::abs(restoredDelay - baseDelay) < 1.0e-6f,
            "disabling RT Audio restores the exact loopback reflections delay");
+    expect(std::abs(readParam(fx, AL_EAXREVERB_LATE_REVERB_DELAY) - baseLateDelay) < 1.0e-6f,
+           "disabling RT Audio restores the original late delay");
     std::printf("[rt-audio] restored: gain=%.3f delay=%.4fs\n",
                 static_cast<double>(restoredGain), static_cast<double>(restoredDelay));
 

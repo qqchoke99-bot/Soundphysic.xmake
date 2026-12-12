@@ -42,6 +42,9 @@ void BedrockBlockWorld::bind(void* region, SolidFn solidFunction,
                              std::thread::id gameThread,
                              float defaultReflectivity,
                              BlockIdentityFn identityFunction) noexcept {
+    // Never carry an optional, version-specific shape provider across worlds.
+    if (region_.load(std::memory_order_acquire) != region)
+        shapeFunction_.store(nullptr, std::memory_order_release);
     const float safeRefl = std::isfinite(defaultReflectivity)
         ? std::clamp(defaultReflectivity, 0.1f, 4.0f)
         : 0.75f;
@@ -52,7 +55,14 @@ void BedrockBlockWorld::bind(void* region, SolidFn solidFunction,
     region_.store(region, std::memory_order_release);
 }
 
+void BedrockBlockWorld::setVerifiedShapeProvider(ShapeFn fn) noexcept {
+    // Call only from the bound game thread. No live Bedrock callback is currently
+    // installed; this interface is exercised with synthetic shapes only.
+    if (onGameThread()) shapeFunction_.store(fn, std::memory_order_release);
+}
+
 void BedrockBlockWorld::clear() noexcept {
+    shapeFunction_.store(nullptr, std::memory_order_release);
     region_.store(nullptr, std::memory_order_release);
     solidFunction_.store(nullptr, std::memory_order_release);
     identityFunction_.store(nullptr, std::memory_order_release);
@@ -79,6 +89,44 @@ void BedrockBlockWorld::beginQueryFrame() noexcept {
         for (auto& entry : solidCache_) entry.epoch = 0;
         cacheEpoch_ = 1;
     }
+}
+
+bool BedrockBlockWorld::captureJavaSnapshot(spr::java_snapshot::Snapshot& out,
+                                             std::size_t queryLimit) const {
+    // Keep this opt-in and bounded; each sampled voxel is an extra game-thread
+    // query independent of the 400 room-ray budget. Never silently infer air.
+    constexpr std::size_t kMaxSnapshotQueries = 1024;
+    if (!queriesAvailable()) return false;
+    const auto initialRegion = region_.load(std::memory_order_acquire);
+    const auto initialFn = solidFunction_.load(std::memory_order_acquire);
+    spr::java_snapshot::Snapshot candidate;
+    candidate.regionEpoch = out.regionEpoch;
+    candidate.capturedTick = out.capturedTick;
+    candidate.x = out.x; candidate.y = out.y; candidate.z = out.z;
+    candidate.sx = out.sx; candidate.sy = out.sy; candidate.sz = out.sz;
+    const auto sample = [this](int x, int y, int z) noexcept {
+        const spr::BlockPos p{x, y, z};
+        if (!validBlockPosition(p)) return spr::java_snapshot::Cell::Unknown;
+        return solidAt(p) ? spr::java_snapshot::Cell::Solid
+                          : spr::java_snapshot::Cell::Unknown;
+    };
+    if (!spr::java_snapshot::capture(candidate, std::min(queryLimit, kMaxSnapshotQueries), sample) ||
+        !queriesAvailable() || region_.load(std::memory_order_acquire) != initialRegion ||
+        solidFunction_.load(std::memory_order_acquire) != initialFn) return false;
+    out.cells.swap(candidate.cells);
+    return true;
+}
+
+bool BedrockBlockWorld::captureJavaSnapshotFrame(spr::java_snapshot::Snapshot& request,
+                                                  std::size_t queryLimit,
+                                                  std::vector<std::uint8_t>& frame) const {
+    frame.clear();
+    if (!captureJavaSnapshot(request, queryLimit)) return false;
+    if (!spr::java_snapshot::encodeFrame(request, frame)) {
+        frame.clear();
+        return false;
+    }
+    return true;
 }
 
 bool BedrockBlockWorld::solidAt(spr::BlockPos block) const noexcept {
@@ -140,7 +188,55 @@ spr::RayHit BedrockBlockWorld::raycast(spr::Vec3 from, spr::Vec3 to,
             (cell.y < kMinBuildY && stepY <= 0)) {
             return miss;
         }
-        if ((!ignore || !same(cell, *ignore)) && solidAt(cell)) {
+        bool shapeKnown = false;
+        if ((!ignore || !same(cell, *ignore)) && validBlockPosition(cell)) {
+            const auto shapeFn = shapeFunction_.load(std::memory_order_acquire);
+            void* region = region_.load(std::memory_order_acquire);
+            if (shapeFn && region) {
+                std::array<spr::VoxelBox, 8> boxes{};
+                std::size_t count = 0;
+                const std::int32_t pos[3] = {cell.x, cell.y, cell.z};
+                if (shapeFn(region, pos, boxes.data(), boxes.size(), &count) && count <= boxes.size()) {
+                    bool valid = true, found = false;
+                    double nearest = 2.0;
+                    spr::Vec3 hitNormal{};
+                    for (std::size_t j = 0; j < count; ++j) {
+                        const auto& b = boxes[j];
+                        const auto axis = [](double lo, double hi) noexcept {
+                            return std::isfinite(lo) && std::isfinite(hi) && lo >= 0 && hi <= 1 && lo < hi;
+                        };
+                        if (!axis(b.min.x,b.max.x) || !axis(b.min.y,b.max.y) || !axis(b.min.z,b.max.z)) {
+                            valid = false; break;
+                        }
+                        const spr::Vec3 offset{static_cast<double>(cell.x), static_cast<double>(cell.y),
+                                               static_cast<double>(cell.z)};
+                        const spr::VoxelBox worldBox{b.min + offset, b.max + offset};
+                        const auto hit = spr::intersectVoxelBox(from, to, worldBox);
+                        if (hit.hit && hit.fraction + kEpsilon >= t && hit.fraction < nearest) {
+                            nearest = hit.fraction; hitNormal = hit.normal; found = true;
+                        }
+                    }
+                    if (valid) {
+                        shapeKnown = true;
+                        if (found) {
+                            // A start-inside normal is ambiguous. Match the full-cube
+                            // fallback instead of returning a zero normal to callers.
+                            if (hitNormal.lengthSquared() < kEpsilon) {
+                                hitNormal = normal;
+                                if (hitNormal.lengthSquared() < kEpsilon) {
+                                    const double ax = std::abs(d.x), ay = std::abs(d.y), az = std::abs(d.z);
+                                    hitNormal = ax >= ay && ax >= az ? spr::Vec3{double(-stepX),0,0} :
+                                                ay >= az ? spr::Vec3{0,double(-stepY),0} :
+                                                           spr::Vec3{0,0,double(-stepZ)};
+                                }
+                            }
+                            return {true, from + d * nearest, hitNormal, cell};
+                        }
+                    }
+                }
+            }
+        }
+        if ((!ignore || !same(cell, *ignore)) && !shapeKnown && solidAt(cell)) {
             if (normal.lengthSquared() < kEpsilon) {
                 const double ax = std::abs(d.x), ay = std::abs(d.y), az = std::abs(d.z);
                 normal = ax >= ay && ax >= az ? spr::Vec3{static_cast<double>(-stepX), 0, 0} :

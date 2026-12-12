@@ -13,6 +13,29 @@ bool solid(void* raw, const std::int32_t* p) {
     return c->x == p[0] && c->y == p[1] && c->z == p[2] &&
            std::strcmp(c->id, "minecraft:water") != 0;
 }
+bool syntheticShape(void* raw, const std::int32_t* p, sprbedrock::spr::VoxelBox* boxes,
+                    std::size_t capacity, std::size_t* count) {
+    const auto* c = static_cast<const SolidCell*>(raw);
+    if (c->x != p[0] || c->y != p[1] || c->z != p[2] || capacity < 1) return false;
+    *count = 1;
+    boxes[0] = {{0,0,0}, {1,0.5,1}}; // synthetic lower slab
+    return true;
+}
+bool invalidShape(void* raw, const std::int32_t* p, sprbedrock::spr::VoxelBox* boxes,
+                  std::size_t capacity, std::size_t* count) {
+    const auto* c = static_cast<const SolidCell*>(raw);
+    if (c->x != p[0] || c->y != p[1] || c->z != p[2] || capacity < 1) return false;
+    *count = 1;
+    boxes[0] = {{-1,0,0},{1,1,1}}; // invalid: outside voxel
+    return true;
+}
+bool emptyShape(void* raw, const std::int32_t* p, sprbedrock::spr::VoxelBox*,
+                std::size_t, std::size_t* count) {
+    const auto* c = static_cast<const SolidCell*>(raw);
+    if (c->x != p[0] || c->y != p[1] || c->z != p[2]) return false;
+    *count = 0; // synthetic verified open shape, not a real Bedrock door
+    return true;
+}
 bool identity(void* raw, const std::int32_t* p, char* out, std::size_t capacity) {
     const auto* c = static_cast<const SolidCell*>(raw);
     if (c->x != p[0] || c->y != p[1] || c->z != p[2] || !c->id) return false;
@@ -51,6 +74,25 @@ int main() {
     check(afterEdit.hit && afterEdit.block.x == 4, "new frame invalidates cache after a block edit");
     wall.x = 3;
     world.beginQueryFrame();
+
+    world.setVerifiedShapeProvider(&syntheticShape);
+    auto lower = world.raycast({0.5,0.25,0.5}, {5.5,0.25,0.5}, nullptr);
+    auto upper = world.raycast({0.5,0.75,0.5}, {5.5,0.75,0.5}, nullptr);
+    check(lower.hit && lower.block.x == 3 && !upper.hit,
+          "synthetic verified half-slab blocks lower ray and passes upper ray");
+    world.setVerifiedShapeProvider(&invalidShape);
+    check(world.raycast({0.5,0.75,0.5}, {5.5,0.75,0.5}, nullptr).hit,
+          "malformed shapes fail back to conservative solid cube");
+    world.setVerifiedShapeProvider(&emptyShape);
+    check(!world.raycast({0.5,0.25,0.5}, {5.5,0.25,0.5}, nullptr).hit,
+          "synthetic explicitly empty shape passes; not a real door claim");
+    world.setVerifiedShapeProvider(&syntheticShape);
+    const auto insideShape = world.raycast({3.5,0.25,0.5}, {5.5,0.25,0.5}, nullptr);
+    check(insideShape.hit && insideShape.normal.x == -1,
+          "ray starting inside verified shape receives stable fallback normal");
+    world.setVerifiedShapeProvider(nullptr);
+    check(world.raycast({0.5,0.75,0.5}, {5.5,0.75,0.5}, nullptr).hit,
+          "no verified shape provider retains conservative full cube");
 
     check(world.occlusion({3, 0, 0}) == 1.0f, "solid block fully occludes in conservative adapter");
     check(world.reflectivity({3, 0, 0}) == 0.7f, "default reflectivity is clamped and returned");
