@@ -81,6 +81,44 @@ void BedrockBlockWorld::beginQueryFrame() noexcept {
     }
 }
 
+bool BedrockBlockWorld::captureJavaSnapshot(spr::java_snapshot::Snapshot& out,
+                                             std::size_t queryLimit) const {
+    // Keep this opt-in and bounded; each sampled voxel is an extra game-thread
+    // query independent of the 400 room-ray budget. Never silently infer air.
+    constexpr std::size_t kMaxSnapshotQueries = 1024;
+    if (!queriesAvailable()) return false;
+    const auto initialRegion = region_.load(std::memory_order_acquire);
+    const auto initialFn = solidFunction_.load(std::memory_order_acquire);
+    spr::java_snapshot::Snapshot candidate;
+    candidate.regionEpoch = out.regionEpoch;
+    candidate.capturedTick = out.capturedTick;
+    candidate.x = out.x; candidate.y = out.y; candidate.z = out.z;
+    candidate.sx = out.sx; candidate.sy = out.sy; candidate.sz = out.sz;
+    const auto sample = [this](int x, int y, int z) noexcept {
+        const spr::BlockPos p{x, y, z};
+        if (!validBlockPosition(p)) return spr::java_snapshot::Cell::Unknown;
+        return solidAt(p) ? spr::java_snapshot::Cell::Solid
+                          : spr::java_snapshot::Cell::Unknown;
+    };
+    if (!spr::java_snapshot::capture(candidate, std::min(queryLimit, kMaxSnapshotQueries), sample) ||
+        !queriesAvailable() || region_.load(std::memory_order_acquire) != initialRegion ||
+        solidFunction_.load(std::memory_order_acquire) != initialFn) return false;
+    out.cells.swap(candidate.cells);
+    return true;
+}
+
+bool BedrockBlockWorld::captureJavaSnapshotFrame(spr::java_snapshot::Snapshot& request,
+                                                  std::size_t queryLimit,
+                                                  std::vector<std::uint8_t>& frame) const {
+    frame.clear();
+    if (!captureJavaSnapshot(request, queryLimit)) return false;
+    if (!spr::java_snapshot::encodeFrame(request, frame)) {
+        frame.clear();
+        return false;
+    }
+    return true;
+}
+
 bool BedrockBlockWorld::solidAt(spr::BlockPos block) const noexcept {
     const auto fn = solidFunction_.load(std::memory_order_acquire);
     void* region = region_.load(std::memory_order_acquire);

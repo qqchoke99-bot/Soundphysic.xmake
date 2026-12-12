@@ -102,7 +102,9 @@ struct DirectionalRoomAnalysis {
     float meanLateralSpan = 0.0f;           // average opposing-wall separation
     float minCliffSpan = 0.0f;              // narrowest opposing-cliff separation
     float meanCliffSpan = 0.0f;             // average opposing-cliff separation
-    float corridorLength = 0.0f;            // longest horizontal axis span (bounded)
+    float corridorLength = 0.0f;            // longest axis span; unresolved rays use range
+    float confirmedCorridorSpan = 0.0f;     // longest axis with walls confirmed at both ends
+    bool corridorLengthFullyResolved = false; // winning longest axis has both wall hits
     float corridorAspect = 1.0f;            // corridorLength / minLateralSpan
 
     // Upper-horizon (+24 deg interleaved ring, detects cliff rims, domes, doorways)
@@ -506,8 +508,12 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
         const bool hitA = out.wallHitMask[axis];
         const bool hitB = out.wallHitMask[opp];
         const float axisSpan = dA + dB;
-        maxAxis = std::max(maxAxis, axisSpan);
+        if (axisSpan > maxAxis) {
+            maxAxis = axisSpan;
+            out.corridorLengthFullyResolved = hitA && hitB;
+        }
         if (hitA && hitB) {
+            out.confirmedCorridorSpan = std::max(out.confirmedCorridorSpan, axisSpan);
             ++out.opposingWallPairs;
             minPair = std::min(minPair, axisSpan);
             pairSum += axisSpan;
@@ -1003,6 +1009,13 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
         }
     }
 
+    // Unresolved rays represent a lower bound or an opening, not a confirmed
+    // reflecting end wall. Keep the raw span for classification and diagnostics,
+    // but do not use the range-limit placeholder as a measured acoustic length.
+    const float acousticCorridorLength = out.corridorLengthFullyResolved
+        ? out.corridorLength
+        : std::max(out.confirmedCorridorSpan, std::max(12.0f, out.minLateralSpan * 4.0f));
+
     // Characteristic physical room dimensions and aperture-weighted Sabine decay.
     float spanX = 0.0f;
     float spanZ = 0.0f;
@@ -1010,7 +1023,7 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
     if (out.opposingWallPairs > 0) {
         spanX = out.minLateralSpan;
         spanZ = isRoofedTunnel
-            ? std::min(out.corridorLength, std::max(out.minLateralSpan * 4.5f, 24.0f))
+            ? std::min(acousticCorridorLength, std::max(out.minLateralSpan * 4.5f, 24.0f))
             : std::max(out.meanLateralSpan, out.minLateralSpan);
     } else if (out.wallHits >= 2) {
         spanX = 2.0f * out.meanWallDistance;
@@ -1061,7 +1074,7 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
                 // reverb return" and an actual tail.
                 const float perimeterLoss = std::clamp(1.0f - out.meanAbsorption, 0.08f, 0.98f);
                 const float axialGrowth =
-                    0.55f * std::log2(1.0f + std::max(0.0f, out.corridorLength) / 12.0f);
+                    0.55f * std::log2(1.0f + std::max(0.0f, acousticCorridorLength) / 12.0f);
                 const float openMultiplier =
                     std::clamp(1.0f + axialGrowth * (0.35f + 0.65f * perimeterLoss), 1.0f, 2.60f);
                 effectiveAlpha = std::clamp(

@@ -93,6 +93,13 @@ int main() {
            "BAR maps wool block ID to its independent soft profile");
     expect(glassBlock.reflectivity == 0.75f && glassBlock.absorption == 0.1f,
            "BAR maps glass block ID to its low-occlusion reflective profile");
+    MaterialAcoustics grassBlock;
+    const auto grassType = get("grass");
+    expect(blockAcoustics("minecraft:grass_block", &grassBlock) &&
+               grassBlock.reflectivity == grassType.reflectivity &&
+               grassBlock.absorption == grassType.absorption &&
+               grassBlock.diffuse == grassType.diffuse,
+           "BAR maps grass_block to the grass sound-type profile");
     MaterialAcoustics waterBlock;
     expect(blockAcoustics("minecraft:water", &waterBlock) && waterBlock.fluid &&
                waterBlock.absorption == 0.25f,
