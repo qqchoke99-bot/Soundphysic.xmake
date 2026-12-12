@@ -742,10 +742,10 @@ int main() {
             const auto s = caveWalker.step(stackedJaggedCave, {cx, -16.38, cz}, 0x777u, ct);
             ct += 0.5;
             ++caveSteps;
-            check(s.base.raysCast >= 20 && s.totalRaysCast <= 400 &&
+            check(s.base.raysCast >= 20 && s.totalRaysCast <= 400 && s.spp.rays == 0 &&
                       s.acoustics.environmentRayCount >= 20 &&
                       s.directional.raysCast >= 80,
-                  "main probes run within budget with optional SPP helper");
+                  "main probes run within budget without SPP helper");
             const float mb = maxBand(s.acoustics);
             if (!s.reverbAuthorized || s.environmentWet < 0.45f || mb < 0.35f ||
                 s.directional.ceilingCoverage < 0.55f) {

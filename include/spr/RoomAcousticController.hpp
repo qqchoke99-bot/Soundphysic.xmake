@@ -245,8 +245,8 @@ private:
         }
         out.base.probe.listenerUnderwater = out.directional.listenerUnderwater;
 
-        // SPR 4-band + echo evaluator. It remains the authority for this room;
-        // SPP supporting evidence is collected only after the main stages.
+        // SPR 4-band + echo evaluator remains the room authority. The experimental
+        // SPP room probe is disabled; per-source occlusion remains independent.
         SoundPhysicsConfig evalConfig = config_;
         evalConfig.environmentEvaluationRayCount = primary;
         // This is a room probe, not the independent per-source occlusion path.
