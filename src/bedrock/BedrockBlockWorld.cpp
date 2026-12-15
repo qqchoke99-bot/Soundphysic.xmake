@@ -42,8 +42,11 @@ void BedrockBlockWorld::bind(void* region, SolidFn solidFunction,
                              std::thread::id gameThread,
                              float defaultReflectivity,
                              BlockIdentityFn identityFunction) noexcept {
-    // Never carry an optional, version-specific shape provider across worlds.
-    if (region_.load(std::memory_order_acquire) != region)
+    // The provider is only verified for the binding it was installed against.
+    // bind runs every frame, so retain it only while all binding identities match.
+    if (region_.load(std::memory_order_acquire) != region ||
+        solidFunction_.load(std::memory_order_acquire) != solidFunction ||
+        gameThread_.load(std::memory_order_acquire) != gameThread)
         shapeFunction_.store(nullptr, std::memory_order_release);
     const float safeRefl = std::isfinite(defaultReflectivity)
         ? std::clamp(defaultReflectivity, 0.1f, 4.0f)

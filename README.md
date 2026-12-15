@@ -30,9 +30,14 @@ worse. Keep HRTF disabled.**
 SPZR packages are for **Android arm64-v8a** and a compatible LeviLamina-based
 launcher/runtime. Choose the package matching your Minecraft Bedrock version:
 
-- **OG:** Minecraft Bedrock 1.26.52 (`SPZR-EFX-0.2.0.0.levipack`)
-- **Newer Support:** Minecraft Bedrock 1.26.60 and newer
-  (`SPZR-Newer-Support-0.2.0.0-mc26.60+.levipack`)
+- **26.70 Experimental:** the replacement for the former 26.52 build target.
+  Its Android build and device behavior have not yet been verified. It is
+  gated by the investigated 26.70 RVA fingerprint (not a cryptographic check).
+- **Newer Support:** the separate 26.60/26.62 edition
+  (`SPZR-Newer-Support-0.2.0.0-mc26.60+.levipack`); retain it for 26.62.
+
+Use only one SPZR edition at a time. Do not assume the 26.60+ label establishes
+compatibility with 26.70; see `research/BEDROCK_26_70_RE.md`.
 
 Install the matching `.levipack` using your compatible launcher, then enable or
 disable SPZR features from its mod/feature menu. The main Reverb, Echo,

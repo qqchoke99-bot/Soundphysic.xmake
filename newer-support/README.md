@@ -4,7 +4,13 @@
 
 It does **not** replace or modify the original **OG 1.26.52** package (`Sound Physic Zero Remastered` / `SPZR-EFX-0_1_9_8.levipack` / `libSPZR.so`).
 
-## Side-by-Side Edition Comparison
+> The Android workflows now build a separate **26.70 Experimental** package
+> instead of the former 26.52 package; the 26.60/26.62 Newer Support package is
+> retained. 26.70 has static ABI findings but no completed Android build or
+> device validation yet. See `research/BEDROCK_26_70_RE.md`. The older table
+> below describes the historical 26.52 edition for reference.
+
+## Historical Side-by-Side Edition Comparison
 
 | Property | OG Edition (1.26.52) | Newer Support Edition (1.26.60+) |
 | --- | --- | --- |

@@ -38,7 +38,7 @@
 //        - Forwards `(this, pos.x, pos.y, pos.z)` to slot 55 (+0x1B8) @ 0x103734cc / 0x10373bb8
 //          -> slot 2 `getBlock` @ 0x10371934 -> `Block::isSolidBlockingBlock`.
 //
-// Zero-crash 26.60+ / 26.62+ / 26.70+ forward-compatibility guarantees:
+// Defensive compatibility measures (not a zero-crash or 26.70 support guarantee):
 //   * `ClientInstance::update(bool, bool)` is resolved BOTH by exact signature variants
 //     (covering unhooked and 4 B / 8 B / 12 B / 16 B GlossHook X18 Scudo-TBI / 20 B
 //     pre-existing detour stubs) AND cross-verified against the RTTI-anchored primary
@@ -55,6 +55,17 @@
 #include <cstdint>
 
 namespace sprbedrock::bedrock::newer2660 {
+
+// Guard for the specific user-supplied 26.70 Android image. Matching RVAs
+// and signatures reduces risk; it does not replace a verified build ID.
+inline constexpr bool matches2670Fingerprint(std::uintptr_t base,
+    std::uintptr_t update, std::uintptr_t region, std::uintptr_t player,
+    std::uintptr_t solid) noexcept {
+    constexpr std::uintptr_t maxRva = 0x0fca1bf8u;
+    if (!base || base > UINTPTR_MAX - maxRva) return false;
+    return update == base + 0x090ae44cu && region == base + 0x090b28e4u &&
+           player == base + 0x090b297cu && solid == base + maxRva;
+}
 
 inline constexpr std::size_t kDefaultClientUpdateSlot = 24;    // +0xC0: bool update(bool, bool)
 inline constexpr std::size_t kDefaultGetRegionSlot = 30;       // +0xF0: BlockSource* getRegion()
@@ -348,8 +359,36 @@ inline VtableUpdateResolution resolveClientUpdateFromVtable(
     std::uintptr_t knownGetLocalPlayerFn,
     ReadSlotFn&& readSlot,
     ReadWordFn&& readWord,
-    IsCodePtrFn&& isCodePtr) noexcept {
+    IsCodePtrFn&& isCodePtr,
+    std::uintptr_t knownUpdateFn = 0) noexcept {
     VtableUpdateResolution out{};
+
+    // When all three independently resolved signatures are available, use
+    // their actual vtable relationship instead of assuming a fixed distance.
+    // 26.70's audited table has only one entry between update and region.
+    // Require the adjacent region/player pair and a unique update pointer;
+    // no guessed slot becomes callable if these anchors are missing.
+    if (knownUpdateFn && knownGetRegionFn && knownGetLocalPlayerFn) {
+        std::size_t regionCount = 0, playerCount = 0, updateCount = 0;
+        std::size_t regionSlot = 0, playerSlot = 0, updateSlot = 0;
+        for (std::size_t slot = 0; slot < 64; ++slot) {
+            std::uintptr_t fn = 0;
+            if (!readSlot(slot, fn)) continue;
+            if (fn == knownGetRegionFn) { ++regionCount; regionSlot = slot; }
+            if (fn == knownGetLocalPlayerFn) { ++playerCount; playerSlot = slot; }
+            if (fn == knownUpdateFn) { ++updateCount; updateSlot = slot; }
+        }
+        if (regionCount == 1 && playerCount == 1 && updateCount == 1 &&
+            playerSlot == regionSlot + 1 && updateSlot < regionSlot &&
+            regionSlot - updateSlot <= 8 && isCodePtr(knownUpdateFn)) {
+            std::size_t stub = 0;
+            if (verifyClientUpdateFunction(knownUpdateFn, true, readWord, &stub))
+                return VtableUpdateResolution{knownUpdateFn, updateSlot, stub, true};
+        }
+        // Fully available but conflicting anchors must not fall back to a
+        // different plausible-looking function in the same vtable.
+        return out;
+    }
 
     std::size_t anchorRegionSlot = kDefaultGetRegionSlot;
     for (std::size_t s = 16; s < 56; ++s) {

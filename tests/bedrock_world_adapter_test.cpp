@@ -1,5 +1,6 @@
 #include "bedrock/BedrockBlockWorld.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <thread>
@@ -13,6 +14,7 @@ bool solid(void* raw, const std::int32_t* p) {
     return c->x == p[0] && c->y == p[1] && c->z == p[2] &&
            std::strcmp(c->id, "minecraft:water") != 0;
 }
+bool alternateSolid(void* raw, const std::int32_t* p) { return solid(raw, p); }
 bool syntheticShape(void* raw, const std::int32_t* p, sprbedrock::spr::VoxelBox* boxes,
                     std::size_t capacity, std::size_t* count) {
     const auto* c = static_cast<const SolidCell*>(raw);
@@ -20,6 +22,22 @@ bool syntheticShape(void* raw, const std::int32_t* p, sprbedrock::spr::VoxelBox*
     *count = 1;
     boxes[0] = {{0,0,0}, {1,0.5,1}}; // synthetic lower slab
     return true;
+}
+bool multiShape(void* raw, const std::int32_t* p, sprbedrock::spr::VoxelBox* boxes,
+                std::size_t capacity, std::size_t* count) {
+    const auto* c = static_cast<const SolidCell*>(raw);
+    if (c->x != p[0] || c->y != p[1] || c->z != p[2] || capacity < 2) return false;
+    // Deliberately reverse spatial order; traversal must choose nearest.
+    boxes[0] = {{0.7,0,0},{0.9,1,1}};
+    boxes[1] = {{0.1,0,0},{0.3,1,1}};
+    *count = 2; return true;
+}
+bool excessiveShape(void* raw, const std::int32_t* p, sprbedrock::spr::VoxelBox*,
+                    std::size_t capacity, std::size_t* count) {
+    const auto* c = static_cast<const SolidCell*>(raw);
+    if (c->x != p[0] || c->y != p[1] || c->z != p[2]) return false;
+    // Reports required size without writing outside the supplied array.
+    *count = capacity + 1; return true;
 }
 bool invalidShape(void* raw, const std::int32_t* p, sprbedrock::spr::VoxelBox* boxes,
                   std::size_t capacity, std::size_t* count) {
@@ -80,6 +98,15 @@ int main() {
     auto upper = world.raycast({0.5,0.75,0.5}, {5.5,0.75,0.5}, nullptr);
     check(lower.hit && lower.block.x == 3 && !upper.hit,
           "synthetic verified half-slab blocks lower ray and passes upper ray");
+    world.setVerifiedShapeProvider(&multiShape);
+    const auto multiForward = world.raycast({0.5,0.5,0.5}, {5.5,0.5,0.5}, nullptr);
+    const auto multiReverse = world.raycast({5.5,0.5,0.5}, {0.5,0.5,0.5}, nullptr);
+    check(multiForward.hit && std::abs(multiForward.point.x - 3.1) < 1e-9 &&
+          multiReverse.hit && std::abs(multiReverse.point.x - 3.9) < 1e-9,
+          "multi-box shape chooses nearest hit regardless of box order and ray direction");
+    world.setVerifiedShapeProvider(&excessiveShape);
+    check(world.raycast({0.5,0.75,0.5}, {5.5,0.75,0.5}, nullptr).hit,
+          "oversized shape falls back to solid cube rather than treating it as empty");
     world.setVerifiedShapeProvider(&invalidShape);
     check(world.raycast({0.5,0.75,0.5}, {5.5,0.75,0.5}, nullptr).hit,
           "malformed shapes fail back to conservative solid cube");
@@ -90,6 +117,20 @@ int main() {
     const auto insideShape = world.raycast({3.5,0.25,0.5}, {5.5,0.25,0.5}, nullptr);
     check(insideShape.hit && insideShape.normal.x == -1,
           "ray starting inside verified shape receives stable fallback normal");
+    // A routine same-binding frame must retain the provider, but an ABI/thread
+    // change must invalidate it even if a region pointer is reused.
+    world.bind(&wall, &solid, std::this_thread::get_id(), 0.7f);
+    check(!world.raycast({0.5,0.75,0.5}, {5.5,0.75,0.5}, nullptr).hit,
+          "same binding retains verified shape provider across frames");
+    world.bind(&wall, &alternateSolid, std::this_thread::get_id(), 0.7f);
+    check(world.raycast({0.5,0.75,0.5}, {5.5,0.75,0.5}, nullptr).hit,
+          "changed solid callback invalidates shape provider for same region");
+    world.bind(&wall, &solid, std::this_thread::get_id(), 0.7f);
+    world.setVerifiedShapeProvider(&syntheticShape);
+    world.bind(&wall, &solid, std::thread::id{}, 0.7f);
+    world.bind(&wall, &solid, std::this_thread::get_id(), 0.7f);
+    check(world.raycast({0.5,0.75,0.5}, {5.5,0.75,0.5}, nullptr).hit,
+          "changed game-thread binding invalidates shape provider");
     world.setVerifiedShapeProvider(nullptr);
     check(world.raycast({0.5,0.75,0.5}, {5.5,0.75,0.5}, nullptr).hit,
           "no verified shape provider retains conservative full cube");

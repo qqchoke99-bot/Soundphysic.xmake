@@ -606,6 +606,34 @@ void testTwoBoolDetourForwarding() {
         CHECK(futureResolved.address == updateFn);
     }
 
+    // Exact 26.70-observed relationship: one slot between update and region.
+    // No hardcoded absolute vtable slot is used; the three independent
+    // signatures must all occur once and the two getter entries be adjacent.
+    {
+        std::array<std::uintptr_t, 64> shifted{};
+        shifted.fill(reinterpret_cast<std::uintptr_t>(kRetStub));
+        shifted[24] = updateFn;
+        shifted[26] = regionFn;
+        shifted[27] = playerFn;
+        const auto slots = [&](std::size_t s, std::uintptr_t& out) noexcept {
+            if (s >= shifted.size()) return false;
+            out = shifted[s]; return out != 0;
+        };
+        auto found = resolveClientUpdateFromVtable(regionFn, playerFn, slots,
+                                                   readWord, isCode, updateFn);
+        CHECK(found.ok && found.slot == 24u && found.address == updateFn);
+        shifted[23] = updateFn; // ambiguous exact pointer must fail closed
+        found = resolveClientUpdateFromVtable(regionFn, playerFn, slots,
+                                              readWord, isCode, updateFn);
+        CHECK(!found.ok);
+        shifted[23] = reinterpret_cast<std::uintptr_t>(kRetStub);
+        shifted[27] = reinterpret_cast<std::uintptr_t>(kRetStub);
+        shifted[28] = playerFn; // nonadjacent getter anchors must fail closed
+        found = resolveClientUpdateFromVtable(regionFn, playerFn, slots,
+                                              readWord, isCode, updateFn);
+        CHECK(!found.ok);
+    }
+
     // Ambiguity refuses: two verifying candidates inside the search radius.
     {
         std::array<std::uintptr_t, 64> doubled{};
@@ -741,6 +769,18 @@ void testClientVtableAndRegionSafety() {
     CHECK(!validateRegionForBlockSolid(&nullVtRegion, &fakePlayer, &fakeClient, 55u, readPtr, isCode));
 }
 
+void test2670Fingerprint() {
+    using sprbedrock::bedrock::newer2660::matches2670Fingerprint;
+    constexpr std::uintptr_t base = 0x100000000ULL;
+    constexpr auto u = base + 0x090ae44cu, r = base + 0x090b28e4u;
+    constexpr auto p = base + 0x090b297cu, b = base + 0x0fca1bf8u;
+    CHECK(matches2670Fingerprint(base,u,r,p,b));
+    CHECK(!matches2670Fingerprint(base,u+4,r,p,b));
+    CHECK(!matches2670Fingerprint(base,u,r,p,b+4));
+    CHECK(!matches2670Fingerprint(0,u,r,p,b));
+    CHECK(!matches2670Fingerprint(UINTPTR_MAX-1,u,r,p,b));
+}
+
 void testActorStateVectorAutoDecoder() {
     using namespace sprbedrock::bedrock::newer2660;
 
@@ -806,6 +846,23 @@ void testActorStateVectorAutoDecoder() {
         CHECK(p.crossConfirmed);
         CHECK(p.getPosSlot == 15);
         CHECK(p.confirmSlot == 26);
+    }
+
+    // Exact 26.70 binary getter at 0x0f56ac98. A unique HFA getter is
+    // enough to detect the shifted 0x230; this does not prove a live player.
+    {
+        constexpr std::uint32_t getter2670[] = {
+            0xF9411808u, 0x2D400500u, 0xBD400902u, 0xD65F03C0u,
+        };
+        std::array<std::uintptr_t, 96> vt{};
+        vt[13] = reinterpret_cast<std::uintptr_t>(getter2670);
+        const auto p = decodeActorStateVectorOffset(
+            vt.size(), [&](std::size_t slot, std::uintptr_t& out) noexcept {
+                out = vt[slot]; return out != 0;
+            }, [](std::uintptr_t a, std::uint32_t& w) noexcept {
+                std::memcpy(&w, reinterpret_cast<const void*>(a), 4); return true;
+            });
+        CHECK(p.autoDetected && p.offset == 0x230u && p.getPosSlot == 13);
     }
 
     // 3. Unreadable vtable safely falls back to verified 1.26.60 default 0x228, and rejects
@@ -885,6 +942,7 @@ int main() {
     testRttiClientInstanceVtable();
     testTwoBoolDetourForwarding();
     testClientVtableAndRegionSafety();
+    test2670Fingerprint();
     testActorStateVectorAutoDecoder();
     testRuntimeBuildFingerprint();
     testNewerSupportIdentityAndMenu();

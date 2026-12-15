@@ -102,11 +102,19 @@ using BlockGetterFn = const void* (*)(void* region, const std::int32_t* blockPos
 constexpr double kWorldLimit = 30'000'000.0;
 
 #if defined(SPZR_NEWER_SUPPORT)
+#if defined(SPZR_TARGET_2670)
+constexpr const char* kRuntimeTargetLabel = "1.26.70 (experimental)";
+#else
 constexpr const char* kRuntimeTargetLabel = "1.26.60+ (Newer Support)";
+#endif
 constexpr std::size_t kClientInstanceGetRegionSlot = newer2660::kDefaultGetRegionSlot;           // 30
 constexpr std::size_t kClientInstanceGetLocalPlayerSlot = newer2660::kDefaultGetLocalPlayerSlot; // 31
+#if defined(SPZR_TARGET_2670)
+constexpr std::size_t kActorStateVectorComponentOffset = 0; // require live vtable detection
+#else
 constexpr std::size_t kActorStateVectorComponentOffset =
     newer2660::kDefaultActorStateVectorOffset; // 0x228
+#endif
 constexpr const char* const* kClientUpdatePatterns = newer2660::kClientUpdatePatterns;
 constexpr std::size_t kClientUpdatePatternCount = newer2660::kClientUpdatePatternCount;
 #else
@@ -542,7 +550,13 @@ std::size_t resolvePlayerStateVectorOffset2660(const void* player) noexcept {
             [](std::uintptr_t addr, std::uint32_t& wordOut) noexcept {
                 return safeValue(reinterpret_cast<const void*>(addr), wordOut);
             });
+#if defined(SPZR_TARGET_2670)
+        // Never read an assumed 26.60/26.62 offset on 26.70. If the live
+        // vtable cannot verify the position accessor, leave position unknown.
+        g_resolvedActorStateVectorOffset = probe.autoDetected ? probe.offset : 0u;
+#else
         g_resolvedActorStateVectorOffset = probe.offset;
+#endif
         SPZR_LOGI("Newer Support Actor StateVectorComponent offset=0x{:x} "
                   "(autoDetected={}, crossConfirmed={}, getPosSlot={}, confirmSlot={})",
                   probe.offset, probe.autoDetected, probe.crossConfirmed,
@@ -736,6 +750,12 @@ constexpr std::uintptr_t kDeadUiCallbackRva2662 = 0x09b6ee58u;
 
 void BedrockRuntime::pumpAudioWithoutHook() noexcept {
     if (!enabled_.load(std::memory_order_acquire)) return;
+#if defined(SPZR_TARGET_2670)
+    // The 26.70 build must not install FMOD hooks before the game-library
+    // fingerprint gate succeeds. In particular, a wrong-edition load must not
+    // keep an independently installed audio tap alive after hook refusal.
+    if (!hookInstalled_.load(std::memory_order_acquire)) return;
+#endif
     if (!audio::FmodSourceTap::installed()) {
         if (!audioSelfInitLogged_) {
             if (!spzr::audio::fmod_lookup::isModuleLoaded("libfmod.so")) {
@@ -847,7 +867,7 @@ bool BedrockRuntime::installHook() noexcept {
                 [](std::uintptr_t addr) noexcept {
                     return spzr::mem::plausibleCodePointer(
                         reinterpret_cast<const void*>(addr));
-                });
+                }, updateAddress);
             if (resolved.ok) {
                 if (updateAddress == 0) {
                     SPZR_LOGI("ClientInstanceUpdate recovered from RTTI vtable slot {} "
@@ -951,6 +971,19 @@ bool BedrockRuntime::installHook() noexcept {
               entryCheck.entry, updateAddress, updateMatch.variant,
               entryCheck.rewoundBytes, existingStubBytes, entryCheck.note, words);
     updateAddress = entryCheck.entry;
+#endif
+
+#if defined(SPZR_TARGET_2670)
+    // A distinct build fingerprint for the experimental 26.70 package. These
+    // four exact RVAs must match the user-supplied audited binary; this is a
+    // conservative guard, not a cryptographic game-build identification.
+    const std::uintptr_t base2670 = sprbedrock::memory::mappedModuleBase("libminecraftpe.so");
+    if (!newer2660::matches2670Fingerprint(base2670, updateAddress,
+                                           regionAddress, playerAddress, solidAddress)) {
+        SPZR_LOGE("26.70 experimental build fingerprint mismatch; game hook refused");
+        diagnosedHookRejected_ = true;
+        return false;
+    }
 #endif
 
     // Publish helper function pointers BEFORE live-patching ClientInstanceUpdate so
@@ -1209,7 +1242,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
 #else
     constexpr std::size_t stateVecOffset = kActorStateVectorComponentOffset;
 #endif
-    const bool readOk = player != nullptr &&
+    const bool readOk = player != nullptr && stateVecOffset != 0 &&
                         safeField(player, stateVecOffset, component) &&
                         component != nullptr &&
                         safeValue(component, raw);

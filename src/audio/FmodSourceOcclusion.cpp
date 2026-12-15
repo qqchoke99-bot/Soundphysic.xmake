@@ -1255,6 +1255,7 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
     // Rotate sampled axes as well as sources; a tight budget must not always
     // favour the same wall or permanently miss overhead reflections.
     static std::uint32_t reflectionDirectionStart = 0;
+    static std::uint32_t cornerDirectionStart = 0;
     const std::size_t start = workCount ? cornerStart % workCount : 0;
     if (workCount) cornerStart = (start + 1) % workCount;
     for (std::size_t n = 0; n < workCount; ++n) {
@@ -1315,19 +1316,17 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
             // With it disabled, the path search performs its own centerline test;
             // it may steer the source, but must not change the direct gain/filter.
             if (!modes.anyEnabled() || directOcclusion > 1.0e-6) {
-                const unsigned allowance = std::min({cornerBudget, 17u, config.maxOcclusionRays});
+                // This is a separate shared path budget, not the user's
+                // per-source direct-occlusion ray setting. Reserve six casts
+                // for reflection candidates when enough budget remains.
+                const unsigned allowance = std::min(
+                    cornerBudget > 8 ? cornerBudget - 6 : cornerBudget, 32u);
                 if (allowance >= 3) {
-                    corner = spr::findCornerSoundPath(world, input.source, input.listener, allowance);
+                    corner = spr::findCornerSoundPath(
+                        world, input.source, input.listener, allowance, cornerDirectionStart++);
                     cornerBudget -= corner.casts;
                     g_rtRaycasts.fetch_add(corner.casts, std::memory_order_relaxed);
                     checked = true;
-                } else if (work[w].cornerValid && std::isfinite(nowSec) &&
-                           nowSec >= work[w].cornerTime && nowSec - work[w].cornerTime <= 0.15 &&
-                           (input.source - work[w].cornerSource).lengthSquared() < 0.09 &&
-                           (input.listener - work[w].cornerListener).lengthSquared() < 0.09) {
-                    corner.found = true;
-                    corner.bend = work[w].cornerBend;
-                    corner.transmission = work[w].cornerTransmission;
                 }
             }
             // M1/M2: spend only unused corner-search allowance on
