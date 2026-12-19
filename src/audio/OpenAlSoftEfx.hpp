@@ -3,6 +3,7 @@
 
 #include <AL/al.h>
 #include <AL/alc.h>
+#include <AL/efx.h>
 #include "spr/AcousticEvaluator.hpp"
 #include "spr/ReverbBands.hpp"
 #include <array>
@@ -75,7 +76,7 @@ public:
     // Disabled state restores the loopback voicing constants exactly, so turning the
     // toggle off leaves the mix bit-identical to before this feature existed.
     bool applyReflectionShape(bool enabled, float earlyVisibility,
-                              float earlyArrivalMeters) noexcept;
+                              float earlyArrivalMeters, float lateArrivalMeters = 0.0f) noexcept;
     // Whether the reflection cluster is currently driven by measurement rather than by
     // the loopback constants. Diagnostic.
     bool reflectionShapeActive() const noexcept { return reflectionShapeOn_; }
@@ -184,6 +185,10 @@ private:
     bool reflectionShapeOn_ = false;
     float reflectionGain_ = -1.0f;
     float reflectionDelay_ = -1.0f;
+    float reflectionLateDelay_ = -1.0f;
+    std::array<float, kReverbBands> reflectionBaselineLateDelay_{
+        AL_EAXREVERB_DEFAULT_LATE_REVERB_DELAY, AL_EAXREVERB_DEFAULT_LATE_REVERB_DELAY,
+        AL_EAXREVERB_DEFAULT_LATE_REVERB_DELAY, AL_EAXREVERB_DEFAULT_LATE_REVERB_DELAY};
     // Exact pre-feature band-0 values, read back from OpenAL after the loopback voicing is
     // written. Restoring these rather than an assumed constant is what makes "off" a true
     // A/B: OpenAL Soft does not keep 0.007f as a readable value, so a guessed restore

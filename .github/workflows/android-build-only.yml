@@ -16,7 +16,7 @@ concurrency:
 jobs:
   build-android:
     if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[android-only]')
-    name: SPZR Android arm64-v8a (OG 1.26.52 + Newer Support 1.26.60+)
+    name: SPZR Android arm64-v8a (Experimental 1.26.70 + Newer Support 1.26.60+)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -27,14 +27,14 @@ jobs:
         id: meta
         run: |
           set -euo pipefail
-          ver="$(grep -oE '"0\.[0-9]+\.[0-9]+\.[0-9]+[^"]*"' include/spzr/Version.hpp | head -1 | tr -d '"')"
+          ver="$(grep -oE '"0\.[0-9]+\.[0-9]+\.[0-9]+[^"]*"' newer-support/Version2670.hpp | head -1 | tr -d '"')"
           ns_ver="$(grep -oE '"0\.[0-9]+\.[0-9]+\.[0-9]+[^"]*"' newer-support/VersionNewerSupport.hpp | head -1 | tr -d '"')"
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "ns_version=$ns_ver" >> "$GITHUB_OUTPUT"
           mkdir -p dist dist/newer-support
           bash scripts/ship_source_zip.sh "$ver" "$PWD/dist/SPZR-EFX-${ver}-source.zip"
 
-      - name: Configure & build OG (1.26.52) and Newer Support (1.26.60+) arm64-v8a
+      - name: Configure & build Experimental 1.26.70 and Newer Support (1.26.60+) arm64-v8a
         run: |
           set -uo pipefail
           emit_err() {
@@ -99,7 +99,7 @@ jobs:
           READELF="$(find "$NDK/toolchains/llvm/prebuilt" -name llvm-readelf | head -n 1)"
           echo "Using Android NDK: $NDK" | tee dist/build.log
 
-          # 1) OG 1.26.52 edition (SPZR_NEWER_SUPPORT=OFF)
+          # 1) Experimental 1.26.70 edition (26.70 ABI profile)
           cmake -S . -B build-android-og -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
@@ -107,7 +107,8 @@ jobs:
             -DANDROID_STL=c++_static \
             -DCMAKE_BUILD_TYPE=Release \
             -DSPZR_BUILD_ANDROID_MOD=ON \
-            -DSPZR_NEWER_SUPPORT=OFF \
+            -DSPZR_NEWER_SUPPORT=ON \
+            -DSPZR_TARGET_2670=ON \
             -DSPZR_BUILD_TESTS=OFF >> dist/build.log 2>&1 || { tail -n 80 dist/build.log; emit_err dist/build.log; exit 1; }
           cmake --build build-android-og --target SPZR --parallel >> dist/build.log 2>&1 || { tail -n 80 dist/build.log; emit_err dist/build.log; exit 1; }
           cp build-android-og/libSPZR.so dist/libSPZR.so
@@ -127,7 +128,7 @@ jobs:
           cp build-android-ns/libSPZR_NewerSupport.so dist/newer-support/libSPZR_NewerSupport.so
           verify_elf dist/newer-support/libSPZR_NewerSupport.so dist/newer-support/elf-report.txt libSPZR_NewerSupport.so
 
-      - name: Package OG & Newer Support .levipack + checksums
+      - name: Package 26.70 Experimental & Newer Support .levipack + checksums
         id: pkg
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -136,13 +137,13 @@ jobs:
           ver="${{ steps.meta.outputs.version }}"
           ns_ver="${{ steps.meta.outputs.ns_version }}"
           safe_ver="$(printf '%s' "${ver%%-*}" | tr '.' '_')"
-          og_pack="SPZR-EFX-${safe_ver}.levipack"
-          og_zip="SPZR-EFX-${safe_ver}.zip"
+          og_pack="SPZR-26_70-experimental-${safe_ver}.levipack"
+          og_zip="SPZR-26_70-experimental-${safe_ver}.zip"
 
           python3 scripts/package_levipack.py \
             --library dist/libSPZR.so \
             --icon assets/icon.png \
-            --version-header include/spzr/Version.hpp \
+            --version-header newer-support/Version2670.hpp \
             --license assets/LICENSE \
             --notice assets/NOTICE \
             --output "dist/${og_pack}"
@@ -211,14 +212,14 @@ jobs:
           print(f"::notice title=AndroidArtifacts::{json.dumps(out)}")
           PY
 
-      - name: Upload OG 1.26.52 artifact
+      - name: Upload Experimental 1.26.70 artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SPZR-EFX-${{ steps.meta.outputs.version }}-android-arm64
+          name: SPZR-26_70-experimental-${{ steps.meta.outputs.version }}-android-arm64
           path: |
             dist/libSPZR.so
-            dist/SPZR-EFX-*.levipack
-            dist/SPZR-EFX-*[0-9].zip
+            dist/SPZR-26_70-experimental-*.levipack
+            dist/SPZR-26_70-experimental-*.zip
             dist/SPZR-EFX-${{ steps.meta.outputs.version }}-source.zip
             dist/SHA256SUMS.txt
             dist/elf-report.txt

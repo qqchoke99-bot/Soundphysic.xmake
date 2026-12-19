@@ -3,6 +3,7 @@
 
 #include "spr/AcousticEvaluator.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 
@@ -10,15 +11,18 @@ namespace sprbedrock::spr {
 
 struct CornerSoundPath {
     bool found = false;
-    Vec3 bend{};
+    Vec3 bend{}; // last bend, nearest the listener
+    Vec3 firstBend{};
+    std::uint32_t bendCount = 0;
     float transmission = 0.0f;
     std::uint32_t casts = 0;
 };
 
-// A bounded one-bend approximation, not a full wave simulation. Both segments
-// must be clear: never treat an exhausted budget or a blocked segment as a path.
+// Bounded one- or two-bend approximation, not wave simulation. Every
+// segment must be explicitly clear; budget exhaustion cannot prove a path.
 inline CornerSoundPath findCornerSoundPath(const IBlockWorld& world, Vec3 source,
-                                           Vec3 listener, std::uint32_t maxCasts) noexcept {
+                                           Vec3 listener, std::uint32_t maxCasts,
+                                           std::uint32_t directionOffset = 0) noexcept {
     CornerSoundPath out{};
     const auto finite = [](Vec3 v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
     if (!world.queriesAvailable() || !finite(source) || !finite(listener) || maxCasts < 3)
@@ -35,7 +39,7 @@ inline CornerSoundPath findCornerSoundPath(const IBlockWorld& world, Vec3 source
                                static_cast<int>(std::floor(source.z))};
     const RayHit wall = world.raycast(source, listener, &sourceBlock);
     ++out.casts;
-    if (!wall.hit || !finite(wall.point) || !finite(wall.normal)) return out;
+    if (!world.queriesAvailable() || !wall.hit || !finite(wall.point) || !finite(wall.normal)) return out;
 
     // Sample just on the source-facing side of the obstacle, at increasing
     // lateral/vertical offsets. Candidates lying inside a block fail the second
@@ -46,23 +50,64 @@ inline CornerSoundPath findCornerSoundPath(const IBlockWorld& world, Vec3 source
     const Vec3 vertical = std::abs(normal.y) > 0.5 ? Vec3{0, 0, 1} : Vec3{0, 1, 0};
     const Vec3 face = wall.point + normal * 0.05;
     double best = direct * 2.5 + 2.0;
+    const std::array<Vec3, 4> axes{lateral, lateral * -1.0, vertical, vertical * -1.0};
     for (double distance : {1.25, 2.5}) {
-        for (Vec3 axis : {lateral, lateral * -1.0, vertical, vertical * -1.0}) {
+        for (std::size_t i = 0; i < axes.size(); ++i) {
+            const Vec3 axis = axes[(i + directionOffset) % axes.size()];
             if (out.casts + 2 > maxCasts) return out;
             const Vec3 bend = face + axis * distance;
             const double length = (bend - source).length() + (listener - bend).length();
             if (!std::isfinite(length) || length >= best) continue;
             const RayHit first = world.raycast(source, bend, &sourceBlock);
             ++out.casts;
+            if (!world.queriesAvailable()) { out.found = false; return out; }
             if (first.hit) continue;
             const RayHit second = world.raycast(bend, listener, nullptr);
             ++out.casts;
-            if (second.hit) continue;
-            best = length;
-            out.found = true;
-            out.bend = bend;
-            // Diffraction is audible but always weaker than direct sound.
-            out.transmission = static_cast<float>(0.30 * std::exp(-(length - direct) / 12.0));
+            if (!world.queriesAvailable()) { out.found = false; return out; }
+            if (!second.hit) {
+                best = length;
+                out.found = true;
+                out.bend = out.firstBend = bend;
+                out.bendCount = 1;
+                out.transmission = static_cast<float>(0.30 * std::exp(-(length - direct) / 12.0));
+                continue;
+            }
+            // The first bend is visible from the source, but its direct leg to
+            // the listener hit another surface. Probe around that second face.
+            if (!finite(second.point) || !finite(second.normal)) continue;
+            const Vec3 n2 = second.normal.normalized();
+            if (n2.lengthSquared() < 0.5) continue;
+            const Vec3 side2 = std::abs(n2.y) > 0.5 ? Vec3{1,0,0} : Vec3{-n2.z,0,n2.x};
+            const Vec3 up2 = std::abs(n2.y) > 0.5 ? Vec3{0,0,1} : Vec3{0,1,0};
+            const Vec3 face2 = second.point + n2 * 0.05;
+            const std::array<Vec3, 4> axes2{side2, side2 * -1.0, up2, up2 * -1.0};
+            for (double radius : {1.25, 2.5}) {
+                for (std::size_t j = 0; j < axes2.size(); ++j) {
+                    const Vec3 axis2 = axes2[(j + directionOffset) % axes2.size()];
+                    if (!world.queriesAvailable()) { out.found = false; return out; }
+                    if (out.casts + 2 > maxCasts) return out;
+                    const Vec3 bend2 = face2 + axis2 * radius;
+                    const double total = (bend-source).length() + (bend2-bend).length() +
+                                         (listener-bend2).length();
+                    if (!std::isfinite(total) || total >= best) continue;
+                    const RayHit middle = world.raycast(bend, bend2, nullptr);
+                    ++out.casts;
+                    if (!world.queriesAvailable()) { out.found = false; return out; }
+                    if (middle.hit) continue;
+                    const RayHit last = world.raycast(bend2, listener, nullptr);
+                    ++out.casts;
+                    if (!world.queriesAvailable()) { out.found = false; return out; }
+                    if (last.hit) continue;
+                    best = total;
+                    out.found = true;
+                    out.firstBend = bend;
+                    out.bend = bend2;
+                    out.bendCount = 2;
+                    // Extra bend is quieter; never exceed the one-bend gain.
+                    out.transmission = static_cast<float>(0.20 * std::exp(-(total-direct)/12.0));
+                }
+            }
         }
     }
     return out;

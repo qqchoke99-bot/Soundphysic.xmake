@@ -15,6 +15,10 @@
 
 #include "audio/DopplerMath.hpp"
 #include "spr/CornerSoundPath.hpp"
+#include "spr/ReflectionMotionGuard.hpp"
+#include "spr/SourceRayBudget.hpp"
+#include "spr/SourceReflectionPaths.hpp"
+#include "spr/SourceScheduling.hpp"
 #include "audio/FmodDspAbi.hpp"
 #include "audio/FmodLookup.hpp"
 #include "spzr/Log.hpp"
@@ -151,6 +155,9 @@ struct Slot {
         cornerValid = false;
         cornerSmoothing = false;
         cornerTime = 0.0;
+        reflectionValid = false;
+        reflectionGuard = {};
+        budgetDeferrals = 0;
     }
 
     std::atomic<bool> active{false};
@@ -181,6 +188,16 @@ struct Slot {
     spr::Vec3 cornerBend{}, cornerSource{}, cornerListener{};
     float cornerTransmission{0.0f};
     double cornerTime{0.0};
+    spr::SourceReflectionPaths reflection{};
+    spr::Vec3 reflectionSource{}, reflectionListener{};
+    double reflectionTime{0.0};
+    bool reflectionValid{false};
+    // Freshness/movement guard consumed by channelReflection(); published
+    // together with every reflection measurement (M5).
+    spr::ReflectionMotionGuard reflectionGuard{};
+    // Consecutive updates this source was skipped by SourceRayBudget
+    // exhaustion; feeds the bounded fairness boost in SourceScheduling.
+    std::uint8_t budgetDeferrals{0};
 
     // Mixer-thread-only DSP state (initialized before addDSP, never touched concurrently).
     float currentGain{1.0f};
@@ -215,9 +232,17 @@ struct RtRedirectEntry {
 std::array<RtRedirectEntry, kMaxSources> g_rtRedirects{};
 std::atomic<std::uint32_t> g_rtActiveRedirects{0};
 std::atomic<std::uint64_t> g_rtRaycasts{0};
+// M1/M2 diagnostics only: not an audio authorization or effect send.
+std::atomic<std::uint64_t> g_rtSourceReflectionSamples{0};
+std::atomic<std::uint64_t> g_rtEarlyReturns{0};
+std::atomic<std::uint64_t> g_rtLateReturns{0};
 std::atomic<std::uint64_t> g_rtReflectedEvaluations{0};
 std::atomic<std::uint64_t> g_rtPositionWrites{0};
 std::atomic<std::uint64_t> g_rtSet3DRedirects{0};
+// Bumped when the bound game region/world changes. Cached per-source
+// reflection measurements must not survive an A -> B region transition.
+// Starts at 1 so a stored epoch of 0 is never mistaken for a live world.
+std::atomic<std::uint64_t> g_worldEpoch{1};
 std::atomic<float> g_rtLastOffsetMeters{0.0f};
 std::atomic<float> g_rtLastSourceX{0.0f}, g_rtLastSourceY{0.0f}, g_rtLastSourceZ{0.0f};
 std::atomic<float> g_rtLastReflectedX{0.0f}, g_rtLastReflectedY{0.0f},
@@ -1057,6 +1082,26 @@ bool FmodSourceOcclusion::channelOcclusion(void* channel, float& gain, float& cu
     return true;
 }
 
+bool FmodSourceOcclusion::channelReflection(void* channel, spr::SourceReflectionPaths& out) noexcept {
+    if (!channel) return false;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const auto index = slotFor(channel);
+    if (index == kMaxSources) return false;
+    const auto& slot = g_slots[index];
+    const double now = g_listenerTimeSec.load(std::memory_order_relaxed);
+    const spr::Vec3 source{slot.sourceX.load(std::memory_order_relaxed),
+                           slot.sourceY.load(std::memory_order_relaxed),
+                           slot.sourceZ.load(std::memory_order_relaxed)};
+    const spr::Vec3 listener{g_listenerX.load(std::memory_order_relaxed),
+                             g_listenerY.load(std::memory_order_relaxed),
+                             g_listenerZ.load(std::memory_order_relaxed)};
+    if (!slot.reflectionGuard.current(
+            source, listener, now,
+            g_worldEpoch.load(std::memory_order_relaxed))) return false;
+    out = slot.reflection;
+    return true;
+}
+
 bool FmodSourceOcclusion::rtAudioRedirectPosition(void* channel, float& x,
                                                         float& y,
                                                         float& z) noexcept {
@@ -1102,6 +1147,12 @@ void FmodSourceOcclusion::clearRtAudioRedirects() noexcept {
     }
 }
 
+void FmodSourceOcclusion::notifyWorldChanged() noexcept {
+    // Any measurement captured under the previous epoch becomes invalid;
+    // channelReflection() compares the stored guard epoch against this value.
+    g_worldEpoch.fetch_add(1, std::memory_order_relaxed);
+}
+
 void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
                                  const spr::SoundPhysicsConfig& config) noexcept {
     const spr::OcclusionModeFlags modes{
@@ -1128,10 +1179,10 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
         std::size_t slotIndex{0};
         void* channel{nullptr};
         spr::Vec3 source{};
-        bool cornerValid{false};
-        spr::Vec3 cornerBend{}, cornerSource{}, cornerListener{};
-        float cornerTransmission{0.0f};
-        double cornerTime{0.0};
+        // Scheduling inputs for the shared SourceRayBudget priority order.
+        bool needsInitialEval{false};
+        bool usefulOpening{false}; // a corner path was verified recently
+        std::uint8_t deferrals{0}; // updates skipped by budget pressure
     };
     std::array<PendingEval, kMaxSources> work{};
     std::size_t workCount = 0;
@@ -1143,6 +1194,11 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
         for (std::size_t i = 0; i < kMaxSources; ++i) {
             Slot& slot = g_slots[i];
             if (slot.channel == nullptr) continue;
+            // RT Audio disable takes effect even in the fast no-occlusion path.
+            if (!rayDirectionEnabled) {
+                slot.reflectionValid = false;
+                slot.reflectionGuard = {};
+            }
             if (!rayDirectionEnabled && !slot.rtRedirected)
                 refreshSlotFromFmod3DLocked(slot, nowSec);
             if (!modes.anyEnabled() && !rayDirectionEnabled) {
@@ -1160,6 +1216,9 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
                 continue;
             }
             if (!slot.hasPosition.load(std::memory_order_acquire)) continue;
+            const bool initialEval = slot.needsInitialEval.load(std::memory_order_acquire);
+            const bool usefulOpening = slot.cornerValid;
+            const std::uint8_t deferrals = slot.budgetDeferrals;
             slot.needsInitialEval.store(false, std::memory_order_release);
             work[workCount++] = PendingEval{
                 i,
@@ -1167,8 +1226,7 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
                 {static_cast<double>(slot.sourceX.load(std::memory_order_relaxed)),
                  static_cast<double>(slot.sourceY.load(std::memory_order_relaxed)),
                  static_cast<double>(slot.sourceZ.load(std::memory_order_relaxed))},
-                slot.cornerValid, slot.cornerBend, slot.cornerSource, slot.cornerListener,
-                slot.cornerTransmission, slot.cornerTime};
+                initialEval, usefulOpening, deferrals};
         }
     }
 
@@ -1207,24 +1265,62 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
         bool redirected{false};
         bool cornerChecked{false};
         spr::CornerSoundPath corner{};
+        spr::SourceReflectionPaths reflection{};
+        bool reflectionChecked{false};
+        // Set when SourceRayBudget denied this source: existing targets stay
+        // untouched and the deferral counter promotes it next update.
+        bool deferred{false};
     };
     std::array<EvalOutput, kMaxSources> outputs{};
     std::size_t outCount = 0;
 
-    // Bound added corner rays across ALL sources per update, not per source.
-    // Rotate the starting source so busy scenes share the budget fairly.
-    std::uint32_t cornerBudget = 48;
-    static std::size_t cornerStart = 0;
-    const std::size_t start = workCount ? cornerStart % workCount : 0;
-    if (workCount) cornerStart = (start + 1) % workCount;
+    // One explicit unified ceiling for every source-related cast in this
+    // update (direct occlusion, direction evaluation, corner paths and
+    // source reflections). Room measurement casts keep their separate
+    // RoomRayBudget ceiling. The wrapper hard-denies casts once a partition
+    // is exhausted; a denied source is deferred whole rather than published
+    // from an incomplete measurement.
+    spr::SourceRayBudget budget;
+    spr::SourceRayBudgetWorld budgetWorld(world, budget);
+
+    // Audibility-prioritized order for spending the budget: sources without
+    // targets first, then sources the budget previously deferred (bounded
+    // fairness), then known useful openings, then nearest (loudest) first.
+    std::array<spr::SourceScheduleItem, kMaxSources> schedule{};
+    for (std::size_t i = 0; i < workCount; ++i) {
+        const double dx = work[i].source.x - listener.x;
+        const double dy = work[i].source.y - listener.y;
+        const double dz = work[i].source.z - listener.z;
+        schedule[i].index = i;
+        schedule[i].needsInitialEval = work[i].needsInitialEval;
+        schedule[i].usefulOpening = work[i].usefulOpening;
+        schedule[i].deferrals = work[i].deferrals;
+        schedule[i].distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+    }
+    spr::prioritizeSources(schedule.data(), schedule.data() + workCount);
+
+    auto deferSource = [&](std::size_t w) {
+        EvalOutput out{};
+        out.slotIndex = work[w].slotIndex;
+        out.channel = work[w].channel;
+        out.source = work[w].source;
+        out.deferred = true;
+        outputs[outCount++] = out;
+    };
+
+    // Rotate sampled axes as well as sources; a tight budget must not always
+    // favour the same wall or permanently miss overhead reflections.
+    static std::uint32_t reflectionDirectionStart = 0;
+    static std::uint32_t cornerDirectionStart = 0;
     for (std::size_t n = 0; n < workCount; ++n) {
-        const std::size_t w = (start + n) % workCount;
+        const std::size_t w = schedule[n].index;
         spr::SoundInput input;
         input.listener = listener;
         input.source = work[w].source;
         input.listenerUnderwater = listenerUnderwater;
         input.sourceMaxDistance = static_cast<float>(config.maxSoundProcessingDistance);
         if (rayDirectionEnabled) {
+            if (budget.primaryAllowance() == 0) { deferSource(w); continue; }
             spr::SoundPhysicsConfig directionConfig = config;
             directionConfig.materialWeightedDirections = true;
             // Per-source RT Audio runs at roughly 20 Hz. A modest ray budget keeps the
@@ -1233,9 +1329,13 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
                 directionConfig.environmentEvaluationRayCount, 12u);
             directionConfig.environmentEvaluationRayBounces = std::min<std::uint32_t>(
                 directionConfig.environmentEvaluationRayBounces, 2u);
+            budgetWorld.beginPhase(spr::SourceRayBudgetWorld::Phase::Primary);
             const spr::AcousticResult res =
-                spr::AcousticEvaluator::evaluate(world, directionConfig, input);
+                spr::AcousticEvaluator::evaluate(budgetWorld, directionConfig, input);
             g_rtRaycasts.fetch_add(res.environmentRayCount, std::memory_order_relaxed);
+            // A denied cast is not a miss: discard the whole measurement and
+            // defer this source instead of publishing from partial data.
+            if (budgetWorld.denied()) { deferSource(w); continue; }
             if (!res.evaluated) continue;
             if (res.redirected) {
                 const spr::Vec3 offset = res.effectiveSource - work[w].source;
@@ -1259,9 +1359,14 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
             float directCutoff = 1.0f;
             double directOcclusion = 0.0;
             if (modes.anyEnabled()) {
+                if (budget.primaryAllowance() == 0) { deferSource(w); continue; }
+                spr::SoundPhysicsConfig directConfig = config;
+                directConfig.maxOcclusionRays = std::max<std::uint32_t>(
+                    1u, std::min(config.maxOcclusionRays, budget.primaryAllowance()));
                 const spr::DirectOcclusionResult direct =
                     spr::AcousticEvaluator::evaluateDirectOcclusion(
-                        world, config, input, modes);
+                        budgetWorld, directConfig, input, modes);
+                if (budgetWorld.denied()) { deferSource(w); continue; }
                 if (direct.evaluated) {
                     directOcclusion = direct.occlusion;
                     directGain = std::clamp(direct.directGain, 0.0f, 1.0f);
@@ -1275,21 +1380,46 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
             // With it disabled, the path search performs its own centerline test;
             // it may steer the source, but must not change the direct gain/filter.
             if (!modes.anyEnabled() || directOcclusion > 1.0e-6) {
-                const unsigned allowance = std::min({cornerBudget, 17u, config.maxOcclusionRays});
+                // Corner and reflection searches draw from the shared 48-cast
+                // auxiliary reserve (SourceRayBudget), not the user's per-source
+                // direct-occlusion ray setting. Reserve six casts for reflection
+                // candidates when enough budget remains. Room casts retain their
+                // independent 400-cast ceiling.
+                const std::uint32_t aux = budget.auxAllowance();
+                const unsigned allowance = std::min(aux > 8 ? aux - 6 : aux, 32u);
                 if (allowance >= 3) {
-                    corner = spr::findCornerSoundPath(world, input.source, input.listener, allowance);
-                    cornerBudget -= corner.casts;
-                    g_rtRaycasts.fetch_add(corner.casts, std::memory_order_relaxed);
+                    budgetWorld.beginPhase(spr::SourceRayBudgetWorld::Phase::Aux);
+                    corner = spr::findCornerSoundPath(
+                        budgetWorld, input.source, input.listener, allowance,
+                        cornerDirectionStart++);
                     checked = true;
-                } else if (work[w].cornerValid && std::isfinite(nowSec) &&
-                           nowSec >= work[w].cornerTime && nowSec - work[w].cornerTime <= 0.15 &&
-                           (input.source - work[w].cornerSource).lengthSquared() < 0.09 &&
-                           (input.listener - work[w].cornerListener).lengthSquared() < 0.09) {
-                    corner.found = true;
-                    corner.bend = work[w].cornerBend;
-                    corner.transmission = work[w].cornerTransmission;
+                    g_rtRaycasts.fetch_add(corner.casts, std::memory_order_relaxed);
                 }
             }
+            // M1/M2: spend only unused auxiliary allowance on per-source paths.
+            // Measurements can only reduce the authorized wet send, never
+            // increase it.
+            spr::SourceReflectionPaths paths{};
+            bool reflectionChecked = false;
+            if (budget.auxAllowance() >= 2 && world.queriesAvailable()) {
+                if (!checked)
+                    budgetWorld.beginPhase(spr::SourceRayBudgetWorld::Phase::Aux);
+                paths = spr::measureSourceReflections(
+                    budgetWorld, input.source, input.listener,
+                    std::min(budget.auxAllowance(), 6u),
+                    reflectionDirectionStart++ % 6u);
+                reflectionChecked = paths.casts > 0;
+                g_rtRaycasts.fetch_add(paths.casts, std::memory_order_relaxed);
+                if (paths.casts) {
+                    g_rtSourceReflectionSamples.fetch_add(1, std::memory_order_relaxed);
+                    g_rtEarlyReturns.fetch_add(paths.earlyCount, std::memory_order_relaxed);
+                    g_rtLateReturns.fetch_add(paths.lateCount, std::memory_order_relaxed);
+                }
+            }
+            // Any denied cast discards this source's whole result — including
+            // valid direct-occlusion data from earlier phases — so a starved
+            // source can never publish a half-measured path or gain.
+            if (budgetWorld.denied()) { deferSource(w); continue; }
             if (corner.found) {
                 // A found opening is quieter and duller than clear line-of-sight.
                 if (modes.soundOcclusionEnabled() || modes.volumeEnabled())
@@ -1299,10 +1429,17 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
             outputs[outCount++] = EvalOutput{
                 work[w].slotIndex, work[w].channel, work[w].source,
                 corner.found ? corner.bend : res.effectiveSource, directGain, directCutoff,
-                corner.found || res.redirected, checked, corner};
+                corner.found || res.redirected, checked, corner, paths, reflectionChecked};
         } else {
+            if (budget.primaryAllowance() == 0) { deferSource(w); continue; }
+            spr::SoundPhysicsConfig directConfig = config;
+            directConfig.maxOcclusionRays = std::max<std::uint32_t>(
+                1u, std::min(config.maxOcclusionRays, budget.primaryAllowance()));
+            budgetWorld.beginPhase(spr::SourceRayBudgetWorld::Phase::Primary);
             const spr::DirectOcclusionResult res =
-                spr::AcousticEvaluator::evaluateDirectOcclusion(world, config, input, modes);
+                spr::AcousticEvaluator::evaluateDirectOcclusion(
+                    budgetWorld, directConfig, input, modes);
+            if (budgetWorld.denied()) { deferSource(w); continue; }
             if (!res.evaluated) continue;
             outputs[outCount++] = EvalOutput{
                 work[w].slotIndex, work[w].channel, work[w].source, work[w].source,
@@ -1322,6 +1459,33 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
             Slot& slot = g_slots[outputs[k].slotIndex];
             // Verify the slot still owns the same channel before publishing targets.
             if (slot.channel != outputs[k].channel) continue;
+            if (outputs[k].deferred) {
+                // SourceRayBudget denied this source: keep existing targets
+                // untouched and promote it in the next update's priority order
+                // (bounded boost, so audibility reasserts afterwards).
+                if (slot.budgetDeferrals < 8) ++slot.budgetDeferrals;
+                continue;
+            }
+            slot.budgetDeferrals = 0;
+            // Publish only to the channel instance just checked above. Incomplete
+            // budget results expire quickly; unavailable measurements do not add wet.
+            if (rayDirectionEnabled && outputs[k].reflectionChecked) {
+                slot.reflection = outputs[k].reflection;
+                slot.reflectionSource = outputs[k].source;
+                slot.reflectionListener = listener;
+                slot.reflectionTime = nowSec;
+                slot.reflectionValid = std::isfinite(nowSec);
+                // M5: publish the freshness/movement guard with the measurement
+                // so channelReflection() rejects it after movement, expiry or a
+                // region/world change instead of re-reading stale paths.
+                slot.reflectionGuard = spr::ReflectionMotionGuard{
+                    outputs[k].source, listener, nowSec,
+                    g_worldEpoch.load(std::memory_order_relaxed),
+                    slot.reflectionValid};
+            } else if (!rayDirectionEnabled || !world.queriesAvailable()) {
+                slot.reflectionValid = false;
+                slot.reflectionGuard = {};
+            }
             slot.targetGain.store(outputs[k].gain, std::memory_order_release);
             slot.targetCutoff.store(outputs[k].cutoff, std::memory_order_release);
             if (outputs[k].cornerChecked) {
@@ -1336,6 +1500,16 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
             }
             if (rayDirectionEnabled) {
                 if (outputs[k].corner.found || slot.cornerSmoothing) {
+                    if (!outputs[k].redirected && slot.rtRedirected) {
+                        // The fresh check did not re-establish any path (revoked
+                        // by geometry or starved by the budget): snap straight
+                        // back to the true source. Never glide the position
+                        // through geometry that may have closed since the path
+                        // was last verified.
+                        outputs[k].effectiveSource = outputs[k].source;
+                        outputs[k].redirected = false;
+                        slot.cornerSmoothing = false;
+                    } else {
                     // Smooth transitions toward and away from a bend. Never smooth
                     // across a teleport: the true path then has to be reacquired.
                     const spr::Vec3 desired = outputs[k].redirected
@@ -1347,6 +1521,7 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
                     outputs[k].effectiveSource = close ? desired : previous + delta * 0.30;
                     if (!close) outputs[k].redirected = true;
                     slot.cornerSmoothing = outputs[k].corner.found || !close;
+                    }
                 }
                 const bool moved = outputs[k].redirected &&
                     (!slot.rtRedirected ||
@@ -1474,6 +1649,9 @@ FmodSourceOcclusionStatus FmodSourceOcclusion::status() noexcept {
     }
     out.rtRedirectedSources = g_rtActiveRedirects.load(std::memory_order_relaxed);
     out.rtRaycasts = g_rtRaycasts.load(std::memory_order_relaxed);
+    out.rtSourceReflectionSamples = g_rtSourceReflectionSamples.load(std::memory_order_relaxed);
+    out.rtEarlyReturns = g_rtEarlyReturns.load(std::memory_order_relaxed);
+    out.rtLateReturns = g_rtLateReturns.load(std::memory_order_relaxed);
     out.rtReflectedEvaluations =
         g_rtReflectedEvaluations.load(std::memory_order_relaxed);
     out.rtPositionWrites = g_rtPositionWrites.load(std::memory_order_relaxed);

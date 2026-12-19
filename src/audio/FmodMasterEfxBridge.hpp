@@ -79,7 +79,7 @@ public:
     // restores the pre-feature voicing exactly.
     static void publishReflectionShape(bool enabled, float earlyVisibility,
                                        float earlyArrivalMeters, float portDistanceMeters,
-                                       float portVisibility) noexcept;
+                                       float portVisibility, float lateArrivalMeters = 0.0f) noexcept;
     static void stop() noexcept;
     static bool attached() noexcept;
     static FmodMasterEfxStatus status() noexcept;

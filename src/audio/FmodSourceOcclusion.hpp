@@ -6,6 +6,7 @@
 #include "spr/AcousticEvaluator.hpp"
 #include "spr/SoundPhysicsConfig.hpp"
 
+namespace sprbedrock::spr { struct SourceReflectionPaths; }
 namespace sprbedrock::audio {
 
 struct FmodSourceOcclusionStatus {
@@ -20,6 +21,9 @@ struct FmodSourceOcclusionStatus {
     std::uint32_t rtTrackedSources = 0;
     std::uint32_t rtRedirectedSources = 0;
     std::uint64_t rtRaycasts = 0;
+    std::uint64_t rtSourceReflectionSamples = 0;
+    std::uint64_t rtEarlyReturns = 0;
+    std::uint64_t rtLateReturns = 0;
     std::uint64_t rtReflectedEvaluations = 0;
     std::uint64_t rtPositionWrites = 0;
     std::uint64_t rtSet3DRedirects = 0;
@@ -71,6 +75,13 @@ public:
     static void clearOcclusionTargets() noexcept;
     // Retrieve the latest per-channel occlusion for the pre-occlusion wet tap.
     static bool channelOcclusion(void* channel, float& gain, float& cutoff) noexcept;
+    // Returns only a fresh RT Audio measurement for this channel.
+    static bool channelReflection(void* channel, spr::SourceReflectionPaths& out) noexcept;
+
+    // Invalidates cached per-source reflection measurements when the bound
+    // game region/world changes (region A -> region B while channels stay
+    // attached). Must be called on region transitions and world teardown.
+    static void notifyWorldChanged() noexcept;
 
     // Game thread: evaluates direct world obstruction for attached 3D sources and
     // publishes gain/cutoff targets honoring all active occlusion toggles.

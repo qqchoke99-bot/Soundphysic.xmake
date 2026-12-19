@@ -91,6 +91,9 @@ struct SourceSlot {
     ALuint source = 0;
     ALuint reverbFilter = 0;
     ALuint echoFilter = 0;
+    ALuint earlyFilter = 0, earlyEffect = 0, earlySlot = 0;
+    bool earlyUnavailable = false;
+    float earlyDelay = -1.0f;
     bool inUse = false;
     bool born = false;
     std::uint64_t lastSeenBlock = 0;
@@ -473,6 +476,7 @@ void destroy(SourceSlot& slot) noexcept {
         alSourceStop(slot.source);
         alSource3i(slot.source, AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 0, AL_FILTER_NULL);
         alSource3i(slot.source, AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 1, AL_FILTER_NULL);
+        if (slot.earlySlot) alSource3i(slot.source, AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 2, AL_FILTER_NULL);
         alSourcei(slot.source, AL_DIRECT_FILTER, AL_FILTER_NULL);
         ALint queued = 0;
         alGetSourcei(slot.source, AL_BUFFERS_QUEUED, &queued);
@@ -492,7 +496,55 @@ void destroy(SourceSlot& slot) noexcept {
         alDeleteFilters(1, &slot.echoFilter);
         slot.echoFilter = 0;
     }
+    if (slot.earlySlot) alDeleteAuxiliaryEffectSlots(1, &slot.earlySlot);
+    if (slot.earlyEffect) alDeleteEffects(1, &slot.earlyEffect);
+    if (slot.earlyFilter) alDeleteFilters(1, &slot.earlyFilter);
+    slot.earlySlot = slot.earlyEffect = slot.earlyFilter = 0;
+    slot.earlyUnavailable = false;
+    slot.earlyDelay = -1.0f;
     slot.born = false;
+}
+
+// Optional independent early cluster per source. The existing room/echo sends
+// remain untouched. Failure or fewer than three sends falls back to those sends.
+bool ensureEarly(SourceSlot& slot) noexcept {
+    if (slot.earlySlot) return true;
+    if (slot.earlyUnavailable) return false;
+    slot.earlyUnavailable = true;
+    ALCcontext* context = alcGetCurrentContext();
+    ALCdevice* device = context ? alcGetContextsDevice(context) : nullptr;
+    ALCint sends = 0;
+    if (!device) return false;
+    alcGetIntegerv(device, ALC_MAX_AUXILIARY_SENDS, 1, &sends);
+    if (sends < 3 || alcGetError(device) != ALC_NO_ERROR) return false;
+    while (alGetError() != AL_NO_ERROR) {}
+    alGenEffects(1, &slot.earlyEffect);
+    if (slot.earlyEffect) {
+        alEffecti(slot.earlyEffect, AL_EFFECT_TYPE, AL_EFFECT_EAXREVERB);
+        alEffectf(slot.earlyEffect, AL_EAXREVERB_REFLECTIONS_GAIN, 0.5f);
+        alEffectf(slot.earlyEffect, AL_EAXREVERB_LATE_REVERB_GAIN, 0.0f);
+        alGenAuxiliaryEffectSlots(1, &slot.earlySlot);
+        alGenFilters(1, &slot.earlyFilter);
+    }
+    if (!slot.earlyEffect || !slot.earlySlot || !slot.earlyFilter || alGetError() != AL_NO_ERROR) {
+        if (slot.earlySlot) alDeleteAuxiliaryEffectSlots(1, &slot.earlySlot);
+        if (slot.earlyEffect) alDeleteEffects(1, &slot.earlyEffect);
+        if (slot.earlyFilter) alDeleteFilters(1, &slot.earlyFilter);
+        slot.earlySlot = slot.earlyEffect = slot.earlyFilter = 0;
+        return false;
+    }
+    alFilteri(slot.earlyFilter, AL_FILTER_TYPE, AL_FILTER_LOWPASS);
+    alFilterf(slot.earlyFilter, AL_LOWPASS_GAIN, 0.0f);
+    alFilterf(slot.earlyFilter, AL_LOWPASS_GAINHF, 1.0f);
+    alAuxiliaryEffectSloti(slot.earlySlot, AL_EFFECTSLOT_EFFECT, static_cast<ALint>(slot.earlyEffect));
+    if (alGetError() != AL_NO_ERROR) {
+        alDeleteAuxiliaryEffectSlots(1, &slot.earlySlot); alDeleteEffects(1, &slot.earlyEffect);
+        alDeleteFilters(1, &slot.earlyFilter);
+        slot.earlySlot = slot.earlyEffect = slot.earlyFilter = 0;
+        return false;
+    }
+    slot.earlyUnavailable = false;
+    return true;
 }
 
 bool birth(SourceSlot& slot) noexcept {
@@ -556,6 +608,7 @@ void silenceSlotSends(SourceSlot& slot, ALuint reverbSlot, ALuint echoSlot) noex
             alSource3i(slot.source, AL_AUXILIARY_SEND_FILTER,
                        static_cast<ALint>(reverbSlot), 0, static_cast<ALint>(slot.reverbFilter));
     }
+    if (slot.earlyFilter != 0) alFilterf(slot.earlyFilter, AL_LOWPASS_GAIN, 0.0f);
     if (slot.echoFilter != 0) {
         alFilterf(slot.echoFilter, AL_LOWPASS_GAIN, 0.0f);
         alFilterf(slot.echoFilter, AL_LOWPASS_GAINHF, 1.0f);
@@ -921,6 +974,29 @@ void PushSourceRenderer::pumpGated(float* out, int frames, bool allowInput,
             alSource3i(slot->source, AL_AUXILIARY_SEND_FILTER,
                        static_cast<ALint>(echoSlot), 1,
                        static_cast<ALint>(slot->echoFilter));
+        }
+
+        // Send 2 belongs to this source's early-only EAX cluster. Its input
+        // comes from the already authorized per-source wet gain; no return is
+        // introduced if authorization, room reverb, or fresh data is absent.
+        const float earlyGain = reverbEnabled && std::isfinite(acoustics.rtEarlySendGain)
+            ? std::clamp(acoustics.rtEarlySendGain * reverbScale, 0.0f, 0.1f) : 0.0f;
+        if (earlyGain > 1.0e-5f && std::isfinite(acoustics.rtEarlyDelaySeconds) && ensureEarly(*slot)) {
+            const float delay = std::clamp(acoustics.rtEarlyDelaySeconds,
+                                           AL_EAXREVERB_MIN_REFLECTIONS_DELAY,
+                                           AL_EAXREVERB_MAX_REFLECTIONS_DELAY);
+            if (slot->earlyDelay < 0 || std::abs(delay - slot->earlyDelay) >= 0.002f) {
+                alEffectf(slot->earlyEffect, AL_EAXREVERB_REFLECTIONS_DELAY, delay);
+                alAuxiliaryEffectSloti(slot->earlySlot, AL_EFFECTSLOT_EFFECT,
+                                       static_cast<ALint>(slot->earlyEffect));
+                slot->earlyDelay = delay;
+            }
+            alFilterf(slot->earlyFilter, AL_LOWPASS_GAIN, earlyGain);
+            alFilterf(slot->earlyFilter, AL_LOWPASS_GAINHF, revHf);
+            alSource3i(slot->source, AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(slot->earlySlot),
+                       2, static_cast<ALint>(slot->earlyFilter));
+        } else if (slot->earlyFilter) {
+            alFilterf(slot->earlyFilter, AL_LOWPASS_GAIN, 0.0f);
         }
 
         ALint playing = 0;

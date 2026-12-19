@@ -12,3 +12,6 @@ __pycache__/
 # Build outputs and locally generated release bundles are rebuilt by CI; the
 # shipped SPZR artifacts live on the GitHub release, not in the tree.
 release/
+
+# Downloaded source snapshots (e.g. from Google Drive)
+google_drive/

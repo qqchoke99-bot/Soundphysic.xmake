@@ -1,5 +1,7 @@
 #pragma once
-#if defined(SPZR_NEWER_SUPPORT)
+#if defined(SPZR_TARGET_2670)
+#include "Version2670.hpp"
+#elif defined(SPZR_NEWER_SUPPORT)
 #include "VersionNewerSupport.hpp"
 #else
 #include <string_view>

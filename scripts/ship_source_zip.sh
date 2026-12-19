@@ -37,7 +37,7 @@ required=(src/audio/OpenAlSoftEfx.cpp src/audio/FmodMasterEfxBridge.cpp
           tests/directional_room_controller_test.cpp
           tests/efx_gate_lifecycle_integration_test.cpp
           tests/newer_support_2660_test.cpp
-          newer-support/VersionNewerSupport.hpp newer-support/BedrockNewerSupport.hpp
+          newer-support/VersionNewerSupport.hpp newer-support/Version2670.hpp newer-support/BedrockNewerSupport.hpp
           newer-support/README.md research/BEDROCK_26_60_RE.md
           CMakeLists.txt include/spzr/Version.hpp
           assets/NOTICE assets/LICENSE assets/SPP-LICENSE.txt assets/icon.png
