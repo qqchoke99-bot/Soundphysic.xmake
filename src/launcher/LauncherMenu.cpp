@@ -504,12 +504,13 @@ abi::ModuleInfo buildCard(const CardSpec& spec) {
     }
 
     if (std::string_view(spec.id) == kRayMasterId) {
-        const auto addSlider = [&](const char* key, const char* title, const char* value,
-                                   const char* min, const char* max) {
+        const auto addEntry = [&](const char* key, const char* title, const char* value,
+                                  const char* min, const char* max,
+                                  abi::ConfigType type = abi::ConfigType::SliderInt) {
             abi::ConfigEntry e;
             e.key = key;
             e.displayName = title;
-            e.type = abi::ConfigType::SliderInt;
+            e.type = type;
             e.defaultValue = value;
             e.minValue = min;
             e.maxValue = max;
@@ -521,11 +522,12 @@ abi::ModuleInfo buildCard(const CardSpec& spec) {
         const auto directional = std::to_string(saved.customRayCounts.directional);
         const auto primary = std::to_string(saved.customRayCounts.primary);
         const auto occlusion = std::to_string(saved.customRayCounts.occlusion);
-        addSlider("preset", "Preset: 0 Default / 1 Custom / 2 High", preset.c_str(), "0", "2");
-        addSlider("basic", "Custom: Basic rays", basic.c_str(), "8", "100");
-        addSlider("directional", "Custom: Directional rays", directional.c_str(), "90", "150");
-        addSlider("primary", "Custom: Primary rays per stage", primary.c_str(), "8", "32");
-        addSlider("occlusion", "Custom: Occlusion ray limit", occlusion.c_str(), "1", "32");
+        addEntry("preset", "Preset: 0 Default / 1 Custom / 2 High", preset.c_str(), "0", "2",
+                 abi::ConfigType::Radio);
+        addEntry("basic", "Custom: Basic rays", basic.c_str(), "8", "100");
+        addEntry("directional", "Custom: Directional rays", directional.c_str(), "90", "150");
+        addEntry("primary", "Custom: Primary rays per stage", primary.c_str(), "8", "32");
+        addEntry("occlusion", "Custom: Occlusion ray limit", occlusion.c_str(), "1", "32");
         info.onConfigChanged = [](std::string_view, std::string_view key, std::string_view value) {
             applyRayMasterConfig(key, value);
             if (g_raySchemaActive) refreshRayMasterSchema();
@@ -533,13 +535,14 @@ abi::ModuleInfo buildCard(const CardSpec& spec) {
     }
 
     if (std::string_view(spec.id) == kRtAudioId) {
-        // Legacy fallback for preloaders without the V2 schema: a 0/1 slider,
-        // the same pattern as Ray Master's preset slider. The V2 schema choice
-        // (Legacy Reverb / Modern Reverb) supersedes it when available.
+        // Legacy fallback for preloaders without the V2 schema: 0/1 radio
+        // options, the same choice pattern as Ray Master's preset select. The
+        // V2 schema choice (Legacy Reverb / Modern Reverb) supersedes it when
+        // available.
         abi::ConfigEntry e;
         e.key = "reverbType";
         e.displayName = "Reverb type: 0 Legacy Reverb / 1 Modern Reverb";
-        e.type = abi::ConfigType::SliderInt;
+        e.type = abi::ConfigType::Radio;
         e.defaultValue = "0";
         e.minValue = "0";
         e.maxValue = "1";
@@ -547,7 +550,7 @@ abi::ModuleInfo buildCard(const CardSpec& spec) {
         abi::ConfigEntry viz;
         viz.key = "soundViz";
         viz.displayName = "Sound visualization: 0 Off / 1 On (accessibility)";
-        viz.type = abi::ConfigType::SliderInt;
+        viz.type = abi::ConfigType::Radio;
         viz.defaultValue = "0";
         viz.minValue = "0";
         viz.maxValue = "1";
