@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only AND MIT
 #include "bedrock/BedrockBlockWorld.hpp"
+#include "bedrock/ShapeProviderStats.hpp"
 
 #include "spr/BlockMaterials.hpp"
 #include "spzr/Log.hpp"
@@ -63,7 +64,16 @@ void BedrockBlockWorld::setVerifiedShapeProvider(ShapeFn fn) noexcept {
     // installs a version-verified provider (copyBlockShape2662); tests install
     // synthetic shapes. A null fn clears the provider back to the solid-cube
     // fallback.
-    if (onGameThread()) shapeFunction_.store(fn, std::memory_order_release);
+    if (!onGameThread()) return;
+    const bool wasBound = shapeFunction_.load(std::memory_order_relaxed) != nullptr;
+    shapeFunction_.store(fn, std::memory_order_release);
+    if (fn && !wasBound) {
+        static std::atomic<bool> loggedFirstBind{false};
+        if (!loggedFirstBind.exchange(true, std::memory_order_relaxed)) {
+            SPZR_LOGI("collision-shape provider bound (per-cell collector active; "
+                      "the 5s 'shape provider' line reports what it returns)");
+        }
+    }
 }
 
 void BedrockBlockWorld::clear() noexcept {
@@ -94,6 +104,39 @@ void BedrockBlockWorld::beginQueryFrame() noexcept {
         for (auto& entry : solidCache_) entry.epoch = 0;
         cacheEpoch_ = 1;
     }
+#if defined(SPZR_NEWER_SUPPORT)
+    // Cumulative shape-provider stats, at most one line every 5 s: proves
+    // whether the collector ran this session, how often it succeeded or was
+    // rejected and at which stage, whether a provider was bound at all, and
+    // whether ray hits came from collector boxes or the full-cube fallback.
+    static std::atomic<std::int64_t> nextShapeReportMs{0};
+    const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    auto nextMs = nextShapeReportMs.load(std::memory_order_relaxed);
+    if (nowMs >= nextMs && nextShapeReportMs.compare_exchange_strong(
+            nextMs, nowMs + 5000, std::memory_order_relaxed)) {
+        namespace stats = shapestats;
+        const auto stageFail = [](stats::Stage stage) {
+            return stats::stageFails[static_cast<std::size_t>(stage)]
+                .load(std::memory_order_relaxed);
+        };
+        const auto calls = stats::calls.load(std::memory_order_relaxed);
+        const auto ok = stats::ok.load(std::memory_order_relaxed);
+        SPZR_LOGI(
+            "shape provider: calls={} ok={} empty={} partial={} fail={} noProvider={} "
+            "hits shape={} solid={} failStages[gate={} getter={} legacy={} vtable={} "
+            "collector={} vector={} clip={}]",
+            calls, ok, stats::empty.load(std::memory_order_relaxed),
+            stats::partial.load(std::memory_order_relaxed), calls - ok,
+            stats::noProvider.load(std::memory_order_relaxed),
+            stats::shapeHits.load(std::memory_order_relaxed),
+            stats::solidHits.load(std::memory_order_relaxed),
+            stageFail(stats::Stage::Gate), stageFail(stats::Stage::Getter),
+            stageFail(stats::Stage::Legacy), stageFail(stats::Stage::Vtable),
+            stageFail(stats::Stage::Collector), stageFail(stats::Stage::Vector),
+            stageFail(stats::Stage::Clip));
+    }
+#endif
 }
 
 bool BedrockBlockWorld::captureJavaSnapshot(spr::java_snapshot::Snapshot& out,
@@ -235,10 +278,13 @@ spr::RayHit BedrockBlockWorld::raycast(spr::Vec3 from, spr::Vec3 to,
                                                            spr::Vec3{0,0,double(-stepZ)};
                                 }
                             }
+                            shapestats::shapeHits.fetch_add(1, std::memory_order_relaxed);
                             return {true, from + d * nearest, hitNormal, cell};
                         }
                     }
                 }
+            } else {
+                shapestats::noProvider.fetch_add(1, std::memory_order_relaxed);
             }
         }
         if ((!ignore || !same(cell, *ignore)) && !shapeKnown && solidAt(cell)) {
@@ -248,6 +294,7 @@ spr::RayHit BedrockBlockWorld::raycast(spr::Vec3 from, spr::Vec3 to,
                          ay >= az ? spr::Vec3{0, static_cast<double>(-stepY), 0} :
                                     spr::Vec3{0, 0, static_cast<double>(-stepZ)};
             }
+            shapestats::solidHits.fetch_add(1, std::memory_order_relaxed);
             return {true, from + d * std::clamp(t, 0.0, 1.0), normal, cell};
         }
 

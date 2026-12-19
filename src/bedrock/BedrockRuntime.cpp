@@ -8,6 +8,7 @@
 #include "audio/FmodSourceOcclusion.hpp"
 #include "audio/HrtfSpatializer.hpp"
 #include "bedrock/FeatureState.hpp"
+#include "bedrock/ShapeProviderStats.hpp"
 
 #include "bedrock/Arm64Prologue.hpp"
 #include "bedrock/InlineHook.hpp"
@@ -456,34 +457,56 @@ using ShapeCollectorFn = void (*)(void* blockLegacy, const void* block, void* re
 bool copyBlockShape2662(void* region, const std::int32_t* position,
                         spr::VoxelBox* boxes, std::size_t capacity,
                         std::size_t* count) noexcept {
+    namespace stats = shapestats;
+    stats::calls.fetch_add(1, std::memory_order_relaxed);
     if (count) *count = 0;
-    if (!region || !position || !boxes || !count || capacity == 0) return false;
-    if (!g_blockShapeEnabled.load(std::memory_order_acquire)) return false;
+    // Every rejection records its stage; the first failure per stage logs the
+    // position once so a device log pinpoints where validation breaks without
+    // flooding logcat (at most seven lines per session).
+    const auto fail = [&](stats::Stage stage) noexcept {
+        const auto idx = static_cast<std::size_t>(stage);
+        stats::stageFails[idx].fetch_add(1, std::memory_order_relaxed);
+        const std::uint32_t bit = 1u << idx;
+        if ((stats::loggedStages.fetch_or(bit, std::memory_order_acq_rel) & bit) == 0) {
+            SPZR_LOGW("collision-shape provider: first '{}' failure at pos=({},{},{}) "
+                      "(this cell falls back to a solid cube)",
+                      stats::kStageNames[idx],
+                      position ? position[0] : 0, position ? position[1] : 0,
+                      position ? position[2] : 0);
+        }
+        return false;
+    };
+    if (!region || !position || !boxes || !count || capacity == 0) {
+        return fail(stats::Stage::Gate);
+    }
+    if (!g_blockShapeEnabled.load(std::memory_order_acquire)) return fail(stats::Stage::Gate);
     const BlockGetterFn getter = g_blockGetterFn.load(std::memory_order_acquire);
     const ShapesBufferFreeFn release = g_shapesBufferFreeFn.load(std::memory_order_acquire);
-    if (!getter || !release) return false;
+    if (!getter || !release) return fail(stats::Stage::Gate);
 
     const void* block = getter(region, position); // Block const& in x0 (audited slot 2)
     if (!spzr::mem::plausibleUserRange(
             block, kShapeBlockLegacyOffset2662 + sizeof(void*), alignof(void*))) {
-        return false; // unloaded or unknown cell → solid-cube fallback
+        return fail(stats::Stage::Getter); // unloaded or unknown cell → fallback
     }
     void* blockLegacy = nullptr;
     if (!safeField(block, kShapeBlockLegacyOffset2662, blockLegacy) ||
         !spzr::mem::plausibleUserRange(
             blockLegacy, (kShapeCollectorVtableSlot2662 + 1) * sizeof(void*),
             alignof(void*))) {
-        return false;
+        return fail(stats::Stage::Legacy);
     }
     void** legacyVtable = nullptr;
     void* collectorRaw = nullptr;
     if (!safeValue(blockLegacy, legacyVtable) ||
         !spzr::mem::plausibleUserRange(
             legacyVtable, (kShapeCollectorVtableSlot2662 + 1) * sizeof(void*),
-            alignof(void*)) ||
-        !safeValue(legacyVtable + kShapeCollectorVtableSlot2662, collectorRaw) ||
+            alignof(void*))) {
+        return fail(stats::Stage::Vtable);
+    }
+    if (!safeValue(legacyVtable + kShapeCollectorVtableSlot2662, collectorRaw) ||
         !spzr::mem::plausibleCodePointer(collectorRaw)) {
-        return false;
+        return fail(stats::Stage::Collector);
     }
 
     const double cellOrigin[3] = {static_cast<double>(position[0]),
@@ -504,24 +527,38 @@ bool copyBlockShape2662(void* region, const std::int32_t* position,
 
     const auto* begin = static_cast<const unsigned char*>(shapeVector[0]);
     const auto* end = static_cast<const unsigned char*>(shapeVector[1]);
-    bool ok = true;
+    stats::Stage failure = stats::Stage::Count_; // Count_ = no failure recorded
     if (begin != end) {
         if (!begin || !end || end < begin) {
-            ok = false;
+            failure = stats::Stage::Vector;
         } else {
             const auto bytes = static_cast<std::size_t>(end - begin);
             if (bytes % 24 != 0 || bytes / 24 > kShapeMaxCollectorBoxes2662) {
-                ok = false;
+                failure = stats::Stage::Vector;
             } else if (!spr::clipWorldShapeBoxes(begin, bytes / 24, cellOrigin,
                                                  boxes, capacity, count)) {
-                ok = false;
+                failure = stats::Stage::Clip;
             }
         }
     }
     if (shapeVector[0]) release(shapeVector[0]); // audited game delete stub
-    if (!ok) {
+    if (failure != stats::Stage::Count_) {
         if (count) *count = 0;
-        return false;
+        return fail(failure);
+    }
+    stats::ok.fetch_add(1, std::memory_order_relaxed);
+    const std::size_t boxesFound = count ? *count : 0;
+    if (boxesFound == 0) {
+        stats::empty.fetch_add(1, std::memory_order_relaxed);
+    } else if (boxesFound < capacity) {
+        // Fewer boxes than the query capacity means partial-block geometry
+        // (doors, slabs, stairs) actually flowed through the collector.
+        stats::partial.fetch_add(1, std::memory_order_relaxed);
+        if (stats::partial.load(std::memory_order_relaxed) <= 3) {
+            SPZR_LOGI("collision-shape provider: partial shape at pos=({},{},{}) "
+                      "boxes={} (door/slab/stair geometry flowing)",
+                      position[0], position[1], position[2], boxesFound);
+        }
     }
     return true;
 }
