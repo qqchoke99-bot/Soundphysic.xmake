@@ -513,9 +513,19 @@ DirectOcclusionResult AcousticEvaluator::evaluateDirectOcclusion(
             if (in.blockCategory) variation = std::max(variation, 0.49);
             double best = primary;
             if (variation > 0.0) {
-                for (int x : {-1, 1}) for (int y : {-1, 1}) for (int z : {-1, 1}) {
+                // Phase 3 adaptive ray counts: candidate offsets are tested
+                // in the original nested order (x, then y, then z), but the
+                // scan stops as soon as an offset proves a fully clear side
+                // path - occlusion is non-negative and the aperture branch
+                // below only distinguishes best <= 1e-6, so the remaining
+                // offsets cannot change the result. Exact value, fewer casts.
+                for (int i = 0; i < 8; ++i) {
+                    const int x = ((i >> 2) & 1) ? 1 : -1;
+                    const int y = ((i >> 1) & 1) ? 1 : -1;
+                    const int z = (i & 1) ? 1 : -1;
                     const Vec3 offset{variation * x, variation * y, variation * z};
                     best = std::min(best, traceOne(in.source + offset, in.listener + offset));
+                    if (best <= 1.0e-6) break;
                 }
             }
             // A clear side path means the wall has an opening; it does not make the
