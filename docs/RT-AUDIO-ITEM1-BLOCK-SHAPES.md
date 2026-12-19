@@ -103,3 +103,48 @@ proven that this caller's receiver is the audited BlockSource. The generated
 `x4` comes from an object constructor and must not be imitated by simply
 inventing a pointer or C++ optional layout. The default-null case still needs
 independent proof. The callsite was added to the read-only lead audit.
+
+## Resolved binding (user-supplied `super-winner` libraries, 26.62)
+
+The user supplied `qqchoke99-bot/super-winner` containing split archives of both
+1.26.62 and 1.26.70 `libminecraftpe.so`. The 26.62 library again matches SHA-256
+`4de40e1dcbbca6d4773af57fa6753afd991b95878bc5d51dcceaebf0d65283d8`, so the
+earlier audit applies. The following chain was derived by disassembly and is now
+wired as the experimental provider `copyBlockShape2662` in
+`src/bedrock/BedrockRuntime.cpp` (fail-closed; no guessed slots):
+
+* The slot-22 gatherer's worker calls the per-block collector shim at RVA
+  `0x109f6524`, which loads `BlockLegacy` from `Block + 0x68` (the same audited
+  field the identity reader uses) and tail-calls `BlockLegacy` vtable **slot 6**
+  (`+0x30`) with register arguments `(legacy, block, region, position, aabb,
+  outVector, ctx)`.
+* `outVector` is a null-start libc++ vector of **24-byte world-space AABBs**
+  `{min[3], max[3]}`; `push_back` at `0x1038bc28` grows it with
+  `operator new` at `0x135d3f30` and frees the old buffer with the
+  **operator-delete GOT stub at `0x135d3df0`** — the same stub the gatherer and
+  the real caller at `0x0fa51648` use after their calls. The provider therefore
+  starts the vector null (never stack-backed, so growth can never free stack
+  memory), releases every non-null buffer with that audited stub, and never
+  mixes this library's allocator with game-owned buffers.
+* `getBlock` is the already production-verified slot-2 getter
+  (`0x10371934`, runtime-checked against the live vtable by the identity
+  path). It returns the state-specific `Block const&`, so door open/closed
+  state reaches the collector. The collector clips to the query AABB; the
+  provider passes the exact world-space voxel box and re-clips every returned
+  box to the voxel through `clipWorldShapeBoxes`
+  (`include/spr/BlockShapeBoxes.hpp`), which drops non-overlapping neighbour
+  boxes, rejects non-finite/inverted input and rejects overflow past the
+  8-box capacity — any rejection returns unknown and keeps the solid-cube
+  fallback. Unloaded cells: `getBlock`'s null-chunk path returns no block, so
+  the provider reports unknown exactly where the old fallback already applied.
+* Gate: exact 1.26.62 update RVA (`0x09b7b338`), exact `getBlock` address, and
+  the free-stub resolve; all reset on unhook. Disabled on every other build
+  (26.60/26.70 keep the current fallback) until the same chain is re-derived
+  for those binaries — the 26.70 library is in `super-winner` for that pass.
+* Host test `block_shape_boxes_test` covers the clip math (full cube, edge
+  slab, neighbour drop, boundary clip, verified empty, non-finite/inverted
+  rejection, capacity overflow). Unbuilt and unexecuted locally; **device
+  validation still required**: real doors (closed = muffle, open = thin-slab
+  behavior), slabs/stairs, unloaded-chunk travel, world transitions, and
+  raycast cost with the provider active (every visited cell now performs one
+  `getBlock` + collector call; air cells allocate nothing).

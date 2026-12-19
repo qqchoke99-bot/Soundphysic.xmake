@@ -43,9 +43,9 @@ An Android CI build for both editions succeeded on commit `41701a460ff7d9a2eb93b
 
 New host tests `source_ray_budget_test` and `source_scheduling_test` pin the budget partitions and priority order; they were written alongside this change but not executed in the same session, and no device validation exists. See `docs/RT-AUDIO-ITEMS-2-5.md` for the implemented approximation, limitations and current budget.
 
-### 3. Real block shapes and doors: paused, not finished
+### 3. Real block shapes and doors: binding derived, device test pending
 
-The user explicitly paused Item 1, which targets 26.62. Synthetic AABB helpers and tests exist, but no verified real Bedrock collision-shape callback is wired. Do not enable guessed vtable slots. `docs/RT-AUDIO-ITEM1-BLOCK-SHAPES.md` and `tools/audit_blocksource_2662.py` document leads, not a validated ABI. Resume only when requested; first establish type, lifetime, call signature, allocator, loaded-chunk semantics, and game-thread safety on the exact binary. Doors, partial blocks, unavailable chunks and world changes need real-world tests.
+Resumed at the user's request after they supplied the 1.26.62/1.26.70 libraries via `qqchoke99-bot/super-winner`. The provider chain is now disassembly-proven on the SHA-verified 26.62 binary (slot-2 `getBlock` → `Block+0x68` → `BlockLegacy` vtable slot 6 per-block collector → 24-byte world AABBs → audited `0x135d3df0` delete stub) and wired as `copyBlockShape2662`, gated on the exact 26.62 update RVA with fail-closed fallback; see the "Resolved binding" section of `docs/RT-AUDIO-ITEM1-BLOCK-SHAPES.md`. `block_shape_boxes_test` covers the clip math. Still needed: push + CI, then real-world device tests (closed door muffle, open door thin-slab pass, slabs/stairs, unloaded chunks, world transitions, raycast cost). 26.70 keeps the fallback until the same chain is re-derived for that binary. Do not enable guessed vtable slots.
 
 ### 4. Original Java SPP/SPR runtime: unfinished
 

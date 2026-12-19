@@ -59,8 +59,10 @@ void BedrockBlockWorld::bind(void* region, SolidFn solidFunction,
 }
 
 void BedrockBlockWorld::setVerifiedShapeProvider(ShapeFn fn) noexcept {
-    // Call only from the bound game thread. No live Bedrock callback is currently
-    // installed; this interface is exercised with synthetic shapes only.
+    // Call only from the bound game thread. The 1.26.62 Newer Support build
+    // installs a version-verified provider (copyBlockShape2662); tests install
+    // synthetic shapes. A null fn clears the provider back to the solid-cube
+    // fallback.
     if (onGameThread()) shapeFunction_.store(fn, std::memory_order_release);
 }
 

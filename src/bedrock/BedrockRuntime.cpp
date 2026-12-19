@@ -13,6 +13,7 @@
 #include "bedrock/InlineHook.hpp"
 #include "bedrock/SignatureResolver.hpp"
 #include "spr/EnvironmentRaycaster.hpp"
+#include "spr/BlockShapeBoxes.hpp"
 #include "spr/RoomModes.hpp"
 #include "spr/SppRoomMeasurement.hpp"
 #include "spr/SoundVisualization.hpp"
@@ -203,6 +204,12 @@ std::atomic<std::size_t> g_blockSolidVtableSlot{newer2660::kDefaultBlockSolidVta
 std::atomic<BlockGetterFn> g_blockGetterFn{nullptr};
 std::atomic<bool> g_blockIdentityEnabled{false};
 std::atomic<bool> g_blockIdentityFailureLogged{false};
+// Collision-shape provider state (exact 1.26.62 build only). The buffer
+// release stub is the game's own operator-delete GOT entry: shape vectors are
+// allocated and grown by the game and must never be freed by this library.
+using ShapesBufferFreeFn = void (*)(void* buffer);
+std::atomic<bool> g_blockShapeEnabled{false};
+std::atomic<ShapesBufferFreeFn> g_shapesBufferFreeFn{nullptr};
 // Cached read-only vtable inspections (game-thread only, reset on unhook).
 void** g_checkedClientVtable = nullptr;
 newer2660::ClientSlotBinding g_clientSlots{};
@@ -419,6 +426,102 @@ bool copyBlockIdentity2662(void* region, const std::int32_t* position,
         auto& entry = cache[replacement++ % cache.size()];
         entry.type = blockType;
         std::memcpy(entry.id, out, length + 1);
+    }
+    return true;
+}
+
+// Collision-shape provider for the audited 1.26.62 build. Static derivation:
+// the BlockSource shape gatherer (vtable slot 22 impl at RVA 0x1037767c)
+// dispatches its per-block collector through the audited shim at 0x109f6524,
+// which loads BlockLegacy from Block+0x68 (the identity reader's audited
+// field) and tail-calls BlockLegacy vtable slot 6 (+0x30) with register args
+// (legacy, block, region, position, aabb, outVector, ctx). outVector is a
+// libc++ vector of 24-byte world-space AABBs {min[3], max[3]} that the
+// collector clips to the query AABB; both the gatherer and the collector's
+// own growth path release buffers with the operator-delete GOT stub at RVA
+// 0x135d3df0 (disassembled in both call sites), so this library must free
+// with the same stub and never with its own allocator. Every pointer is
+// re-validated at call time; anything unreadable returns false (unknown) and
+// the solid-cube fallback keeps working. Gated on the exact 1.26.62 update
+// RVA, the exact getBlock address, and the free-stub resolve.
+constexpr std::size_t kShapeBlockLegacyOffset2662 = kBlockTypePointerOffset2662; // 0x68
+constexpr std::size_t kShapeCollectorVtableSlot2662 = 6; // vtable offset 0x30
+constexpr std::uintptr_t kShapesBufferFreeRva2662 = 0x135d3df0u;
+constexpr std::size_t kShapeMaxCollectorBoxes2662 = 4096;
+
+using ShapeCollectorFn = void (*)(void* blockLegacy, const void* block, void* region,
+                                  const std::int32_t* position, const float* aabb,
+                                  void* outVector, void* ctx);
+
+bool copyBlockShape2662(void* region, const std::int32_t* position,
+                        spr::VoxelBox* boxes, std::size_t capacity,
+                        std::size_t* count) noexcept {
+    if (count) *count = 0;
+    if (!region || !position || !boxes || !count || capacity == 0) return false;
+    if (!g_blockShapeEnabled.load(std::memory_order_acquire)) return false;
+    const BlockGetterFn getter = g_blockGetterFn.load(std::memory_order_acquire);
+    const ShapesBufferFreeFn release = g_shapesBufferFreeFn.load(std::memory_order_acquire);
+    if (!getter || !release) return false;
+
+    const void* block = getter(region, position); // Block const& in x0 (audited slot 2)
+    if (!spzr::mem::plausibleUserRange(
+            block, kShapeBlockLegacyOffset2662 + sizeof(void*), alignof(void*))) {
+        return false; // unloaded or unknown cell → solid-cube fallback
+    }
+    void* blockLegacy = nullptr;
+    if (!safeField(block, kShapeBlockLegacyOffset2662, blockLegacy) ||
+        !spzr::mem::plausibleUserRange(
+            blockLegacy, (kShapeCollectorVtableSlot2662 + 1) * sizeof(void*),
+            alignof(void*))) {
+        return false;
+    }
+    void** legacyVtable = nullptr;
+    void* collectorRaw = nullptr;
+    if (!safeValue(blockLegacy, legacyVtable) ||
+        !spzr::mem::plausibleUserRange(
+            legacyVtable, (kShapeCollectorVtableSlot2662 + 1) * sizeof(void*),
+            alignof(void*)) ||
+        !safeValue(legacyVtable + kShapeCollectorVtableSlot2662, collectorRaw) ||
+        !spzr::mem::plausibleCodePointer(collectorRaw)) {
+        return false;
+    }
+
+    const double cellOrigin[3] = {static_cast<double>(position[0]),
+                                  static_cast<double>(position[1]),
+                                  static_cast<double>(position[2])};
+    const float queryBox[6] = {
+        static_cast<float>(cellOrigin[0]), static_cast<float>(cellOrigin[1]),
+        static_cast<float>(cellOrigin[2]), static_cast<float>(cellOrigin[0] + 1.0),
+        static_cast<float>(cellOrigin[1] + 1.0), static_cast<float>(cellOrigin[2] + 1.0)};
+
+    // Null-start vector, exactly like the game's own callers: the collector
+    // allocates the first buffer with the game allocator (air pushes nothing
+    // and never allocates), growth pairs with the same delete stub, and the
+    // final buffer is released below through the audited stub.
+    void* shapeVector[3] = {};
+    const auto collect = reinterpret_cast<ShapeCollectorFn>(collectorRaw);
+    collect(blockLegacy, block, region, position, queryBox, shapeVector, nullptr);
+
+    const auto* begin = static_cast<const unsigned char*>(shapeVector[0]);
+    const auto* end = static_cast<const unsigned char*>(shapeVector[1]);
+    bool ok = true;
+    if (begin != end) {
+        if (!begin || !end || end < begin) {
+            ok = false;
+        } else {
+            const auto bytes = static_cast<std::size_t>(end - begin);
+            if (bytes % 24 != 0 || bytes / 24 > kShapeMaxCollectorBoxes2662) {
+                ok = false;
+            } else if (!spr::clipWorldShapeBoxes(begin, bytes / 24, cellOrigin,
+                                                 boxes, capacity, count)) {
+                ok = false;
+            }
+        }
+    }
+    if (shapeVector[0]) release(shapeVector[0]); // audited game delete stub
+    if (!ok) {
+        if (count) *count = 0;
+        return false;
     }
     return true;
 }
@@ -822,6 +925,8 @@ bool BedrockRuntime::installHook() noexcept {
     g_blockIdentityEnabled.store(false, std::memory_order_release);
     g_blockGetterFn.store(nullptr, std::memory_order_release);
     g_blockIdentityFailureLogged.store(false, std::memory_order_release);
+    g_blockShapeEnabled.store(false, std::memory_order_release);
+    g_shapesBufferFreeFn.store(nullptr, std::memory_order_release);
 #endif
     // 1) known prologue shapes (7 -> 6 -> 5 store pairs), 2) anchor fallback.
     auto updateMatch = sprbedrock::memory::resolveSignatureVariants(
@@ -1126,6 +1231,23 @@ bool BedrockRuntime::installHook() noexcept {
         g_blockIdentityEnabled.store(blockIdentityBuild, std::memory_order_release);
         SPZR_LOGW("BAR identity reader: experimental 1.26.62 path {} (BlockType name layout not binary-verified)",
                   blockIdentityBuild ? "enabled" : "disabled; using unknown/fallback");
+        // Collision-shape provider: same exact-build gate plus the audited
+        // game buffer-release stub (operator-delete GOT entry). Without both,
+        // raycasts keep the solid-cube fallback.
+        const auto shapeModuleBase = reinterpret_cast<std::uintptr_t>(
+            sprbedrock::memory::mappedModuleBase("libminecraftpe.so"));
+        void* shapesFreeRaw = shapeModuleBase
+            ? reinterpret_cast<void*>(shapeModuleBase + kShapesBufferFreeRva2662)
+            : nullptr;
+        const bool shapeBuild = blockIdentityBuild && shapesFreeRaw &&
+                                spzr::mem::plausibleCodePointer(shapesFreeRaw);
+        g_shapesBufferFreeFn.store(
+            shapeBuild ? reinterpret_cast<ShapesBufferFreeFn>(shapesFreeRaw) : nullptr,
+            std::memory_order_release);
+        g_blockShapeEnabled.store(shapeBuild, std::memory_order_release);
+        SPZR_LOGW("collision-shape provider: experimental 1.26.62 path {} "
+                  "(door/partial-block shapes; fail-closed to solid-cube fallback)",
+                  shapeBuild ? "enabled" : "disabled");
         const bool deadUiCallback =
             (rva == kDeadUiCallbackRva2660 || rva == kDeadUiCallbackRva2662);
         if (deadUiCallback) {
@@ -1185,6 +1307,8 @@ void BedrockRuntime::removeHook() noexcept {
     g_getRegionFn.store(nullptr, std::memory_order_release);
     g_blockGetterFn.store(nullptr, std::memory_order_release);
     g_blockIdentityEnabled.store(false, std::memory_order_release);
+    g_blockShapeEnabled.store(false, std::memory_order_release);
+    g_shapesBufferFreeFn.store(nullptr, std::memory_order_release);
     g_blockSolidVtableSlot.store(newer2660::kDefaultBlockSolidVtableSlot,
                                  std::memory_order_release);
     g_checkedClientVtable = nullptr;
@@ -1361,6 +1485,17 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
 #endif
         world_.bind(region, g_solidFunction.load(std::memory_order_acquire),
                     std::this_thread::get_id(), 0.75f, identityFn);
+#if defined(SPZR_NEWER_SUPPORT)
+        // bind() drops the shape provider when the region/solid/thread identity
+        // changes; re-arm it immediately after, on the game thread, so doors and
+        // other partial blocks report their audited collector boxes.
+        world_.setVerifiedShapeProvider(
+            g_blockShapeEnabled.load(std::memory_order_acquire) &&
+                    g_blockGetterFn.load(std::memory_order_acquire) != nullptr &&
+                    g_shapesBufferFreeFn.load(std::memory_order_acquire) != nullptr
+                ? &copyBlockShape2662
+                : nullptr);
+#endif
         world_.beginQueryFrame();
         if (region != priorRegion) {
             // Region A -> B keeps channels attached: invalidate cached
