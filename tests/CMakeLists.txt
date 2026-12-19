@@ -46,6 +46,22 @@ spzr_add_test(environment_probe_test)
 spzr_add_test(send_smoothing_test)
 spzr_add_test(environment_raycast_test)
 spzr_add_test(spp_stage1_test)
+spzr_add_test(spp_reflection_measurement_test)
+spzr_add_test(sound_visualization_test)
+target_sources(sound_visualization_test PRIVATE ../src/bedrock/BedrockBlockWorld.cpp)
+spzr_add_test(spp_separate_reverb_test)
+spzr_add_test(permeation_probe_test)
+target_sources(permeation_probe_test PRIVATE ../src/bedrock/BedrockBlockWorld.cpp)
+spzr_add_test(java_world_snapshot_wire_test)
+spzr_add_test(java_snapshot_mailbox_test)
+spzr_add_test(java_sound_event_wire_test)
+spzr_add_test(voxel_shape_ray_test)
+spzr_add_test(partial_door_world_adapter_test)
+target_sources(partial_door_world_adapter_test PRIVATE ../src/bedrock/BedrockBlockWorld.cpp)
+spzr_add_test(shape_dda_differential_test)
+target_sources(shape_dda_differential_test PRIVATE ../src/bedrock/BedrockBlockWorld.cpp)
+spzr_add_test(world_geometry_watchdog_test)
+target_sources(world_geometry_watchdog_test PRIVATE ../src/bedrock/BedrockBlockWorld.cpp)
 spzr_add_test(directional_room_controller_test)
 spzr_add_test(empty_world_hold_test)
 spzr_add_test(acoustic_permission_test)
@@ -57,6 +73,11 @@ spzr_add_test(adaptive_ray_budget_test)
 spzr_add_test(wet_occlusion_test)
 spzr_add_test(room_ray_budget_test)
 spzr_add_test(corner_sound_path_test)
+spzr_add_test(source_reflection_paths_test)
+spzr_add_test(source_reflection_mix_test)
+spzr_add_test(source_ray_budget_test)
+spzr_add_test(source_scheduling_test)
+spzr_add_test(reflection_motion_guard_test)
 spzr_add_test(reflection_material_test)
 spzr_add_test(rt_reflection_direction_test)
 spzr_add_test(ray_master_persistence_test)
@@ -114,7 +135,7 @@ set_target_properties(fake_fmod PROPERTIES OUTPUT_NAME fmod)
 foreach(al_test fmod_openal_efx_bridge_test fmod_source_occlusion_test
                 openal_soft_efx_effects_test openal_soft_efx_loopback_test
                 efx_reverb_audible_test efx_gate_lifecycle_integration_test
-                per_source_render_test aux_send_count_test
+                per_source_render_test per_source_early_efx_test aux_send_count_test
                 channel_tap_wiring_test
                 android14_safety_test
                 acoustic_balance_and_forest_test
@@ -122,6 +143,7 @@ foreach(al_test fmod_openal_efx_bridge_test fmod_source_occlusion_test
                 reverb_30s_and_echo_tail_test
                 reverb_pitch_tracking_test
                 rt_audio_reflection_test
+                rt_reflection_slot_render_test
                 aperture_occlusion_test
                 chord_room_geometry_test
                 decay_hf_limit_test

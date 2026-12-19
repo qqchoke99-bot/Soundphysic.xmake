@@ -185,6 +185,36 @@ struct ChannelPosEntry {
 std::array<ChannelPosEntry, kChannelPosRing> g_channelPos{};
 std::atomic<std::uint64_t> g_lastDrainedSeq{0};
 
+// Lock-free recent per-channel sound-name cache for the accessibility sound
+// visualization: written once per explicit 3D channel in playSoundDetour, read
+// on the game thread to class dots by sound type. Seqlock like the kinematics
+// ring above; payload bytes are atomic so a reader never sees a torn name.
+constexpr std::size_t kChannelNameRing = 64;
+constexpr std::size_t kChannelNameChars = 96;
+struct ChannelNameEntry {
+    std::atomic<std::uint64_t> stamp{0}; // odd while writing, even (seq*2) when committed
+    std::atomic<std::uintptr_t> channel{0};
+    std::array<std::atomic<char>, kChannelNameChars> name{};
+};
+std::array<ChannelNameEntry, kChannelNameRing> g_channelNames{};
+std::atomic<std::uint64_t> g_channelNameSeq{0};
+
+void recordChannelName(std::uintptr_t ch, const char* name) noexcept {
+    if (ch == 0 || name == nullptr || name[0] == '\0') return;
+    const std::uint64_t seq =
+        g_channelNameSeq.fetch_add(1, std::memory_order_relaxed) + 1u;
+    ChannelNameEntry& e = g_channelNames[seq % kChannelNameRing];
+    e.stamp.store(seq * 2u - 1u, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    e.channel.store(ch, std::memory_order_relaxed);
+    std::size_t len = 0;
+    while (len < kChannelNameChars && name[len] != '\0') ++len;
+    for (std::size_t i = 0; i < kChannelNameChars; ++i) {
+        e.name[i].store(i < len ? name[i] : '\0', std::memory_order_relaxed);
+    }
+    e.stamp.store(seq * 2u, std::memory_order_release);
+}
+
 void recordChannelKinematics(std::uintptr_t ch, float x, float y, float z,
                              float vx, float vy, float vz, bool hasVel,
                              double timeSec, std::uint64_t seq) noexcept {
@@ -292,6 +322,7 @@ Result playSoundDetour(void* system, void* sound, void* group, bool paused,
             const auto chBits = reinterpret_cast<std::uintptr_t>(channel);
             g_lastChannel.store(chBits, std::memory_order_relaxed);
             recordPendingChannel(chBits);
+            if (nameKnown) recordChannelName(chBits, soundName);
             FmodChannelTap::attachFresh(system, channel);
             // Attach source occlusion/Doppler DSP immediately while the new 3D channel
             // is still paused so sample zero flows through it and short one-shot sounds
@@ -743,6 +774,29 @@ bool FmodSourceTap::findChannelPosition(void* channel, float& x, float& y, float
     y = kin.y;
     z = kin.z;
     return true;
+}
+
+bool FmodSourceTap::findChannelSoundName(void* channel, char* out, int capacity) noexcept {
+    if (channel == nullptr || out == nullptr || capacity <= 0) return false;
+    const auto target = reinterpret_cast<std::uintptr_t>(channel);
+    std::uint64_t bestStamp = 0;
+    bool found = false;
+    for (const ChannelNameEntry& e : g_channelNames) {
+        const std::uint64_t s1 = e.stamp.load(std::memory_order_acquire);
+        if (s1 == 0 || (s1 & 1u) != 0u || s1 <= bestStamp) continue;
+        const std::uintptr_t ch = e.channel.load(std::memory_order_relaxed);
+        char cand[kChannelNameChars]{};
+        for (std::size_t i = 0; i < kChannelNameChars; ++i)
+            cand[i] = e.name[i].load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const std::uint64_t s2 = e.stamp.load(std::memory_order_relaxed);
+        if (s1 == s2 && ch == target) {
+            bestStamp = s1;
+            std::snprintf(out, static_cast<std::size_t>(capacity), "%s", cand);
+            found = true;
+        }
+    }
+    return found;
 }
 
 void FmodSourceTap::drainChannelKinematics(

@@ -14,7 +14,9 @@
 #include "bedrock/SignatureResolver.hpp"
 #include "spr/EnvironmentRaycaster.hpp"
 #include "spr/SppRoomMeasurement.hpp"
+#include "spr/SoundVisualization.hpp"
 #include "spr/WetOcclusion.hpp"
+#include "spr/SourceReflectionMix.hpp"
 #include "bedrock/GamePosition.hpp"
 #include "spzr/DiagLog.hpp"
 #include "spzr/Log.hpp"
@@ -41,6 +43,39 @@ namespace sprbedrock::bedrock {
 namespace {
 // Current room acoustic result, published to per-source slots each update.
 static spr::AcousticResult g_publishedRoomAcoustics{};
+
+// Accessibility sound visualization: positioned, audible channels gathered for
+// the next dot trace (~5 Hz). Fixed capacity, no allocation; the visitor below
+// fills it from FmodChannelTap::forEachActiveChannel.
+constexpr unsigned kVizMaxGatheredSources = 8;
+struct VizGather {
+    spr::Vec3 listener{};
+    spr::SoundVizSource sources[kVizMaxGatheredSources];
+    unsigned count = 0;
+};
+VizGather g_vizGather{};
+
+void collectVizChannel(void* channel) noexcept {
+    if (channel == nullptr || g_vizGather.count >= kVizMaxGatheredSources) return;
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    if (!audio::FmodSourceTap::findChannelPosition(channel, x, y, z)) return;
+    const spr::Vec3 pos{x, y, z};
+    const double distance = (pos - g_vizGather.listener).length();
+    if (!std::isfinite(distance) || distance > 48.0) return;
+    float gain = 1.0f, cutoff = 1.0f;
+    audio::FmodSourceOcclusion::channelOcclusion(channel, gain, cutoff);
+    if (!(gain > 0.001f)) return; // inaudible: no dot
+    char name[96]{};
+    const bool named =
+        audio::FmodSourceTap::findChannelSoundName(channel, name, sizeof(name));
+    spr::SoundVizSource src;
+    src.position = pos;
+    const float distanceFactor =
+        1.0f - 0.75f * std::min(static_cast<float>(distance) / 48.0f, 1.0f);
+    src.loudness = std::clamp(gain * distanceFactor, 0.05f, 1.0f);
+    src.soundClass = named ? spr::classifySoundName(name) : spr::kSoundVizGeneric;
+    g_vizGather.sources[g_vizGather.count++] = src;
+}
 
 void publishHrtfPose(void* channel, std::uint32_t tapId) noexcept {
     if (channel == nullptr || tapId == 0) return;
@@ -73,8 +108,11 @@ void publishRoomToChannel(void* channel) noexcept {
     if (tapId == 0) return;
     float gain = 1.0f, cutoff = 1.0f;
     audio::FmodSourceOcclusion::channelOcclusion(channel, gain, cutoff);
-    audio::PushSourceRenderer::publishChannelAcoustics(
-        tapId, spr::occludeWetSends(g_publishedRoomAcoustics, gain, cutoff));
+    auto wet = spr::occludeWetSends(g_publishedRoomAcoustics, gain, cutoff);
+    spr::SourceReflectionPaths reflection{};
+    if (audio::FmodSourceOcclusion::channelReflection(channel, reflection))
+        wet = spr::applySourceReflectionMix(wet, reflection);
+    audio::PushSourceRenderer::publishChannelAcoustics(tapId, wet);
     publishHrtfPose(channel, tapId);
 }
 
@@ -98,11 +136,19 @@ using BlockGetterFn = const void* (*)(void* region, const std::int32_t* blockPos
 constexpr double kWorldLimit = 30'000'000.0;
 
 #if defined(SPZR_NEWER_SUPPORT)
+#if defined(SPZR_TARGET_2670)
+constexpr const char* kRuntimeTargetLabel = "1.26.70 (experimental)";
+#else
 constexpr const char* kRuntimeTargetLabel = "1.26.60+ (Newer Support)";
+#endif
 constexpr std::size_t kClientInstanceGetRegionSlot = newer2660::kDefaultGetRegionSlot;           // 30
 constexpr std::size_t kClientInstanceGetLocalPlayerSlot = newer2660::kDefaultGetLocalPlayerSlot; // 31
+#if defined(SPZR_TARGET_2670)
+constexpr std::size_t kActorStateVectorComponentOffset = 0; // require live vtable detection
+#else
 constexpr std::size_t kActorStateVectorComponentOffset =
     newer2660::kDefaultActorStateVectorOffset; // 0x228
+#endif
 constexpr const char* const* kClientUpdatePatterns = newer2660::kClientUpdatePatterns;
 constexpr std::size_t kClientUpdatePatternCount = newer2660::kClientUpdatePatternCount;
 #else
@@ -538,7 +584,13 @@ std::size_t resolvePlayerStateVectorOffset2660(const void* player) noexcept {
             [](std::uintptr_t addr, std::uint32_t& wordOut) noexcept {
                 return safeValue(reinterpret_cast<const void*>(addr), wordOut);
             });
+#if defined(SPZR_TARGET_2670)
+        // Never read an assumed 26.60/26.62 offset on 26.70. If the live
+        // vtable cannot verify the position accessor, leave position unknown.
+        g_resolvedActorStateVectorOffset = probe.autoDetected ? probe.offset : 0u;
+#else
         g_resolvedActorStateVectorOffset = probe.offset;
+#endif
         SPZR_LOGI("Newer Support Actor StateVectorComponent offset=0x{:x} "
                   "(autoDetected={}, crossConfirmed={}, getPosSlot={}, confirmSlot={})",
                   probe.offset, probe.autoDetected, probe.crossConfirmed,
@@ -732,6 +784,12 @@ constexpr std::uintptr_t kDeadUiCallbackRva2662 = 0x09b6ee58u;
 
 void BedrockRuntime::pumpAudioWithoutHook() noexcept {
     if (!enabled_.load(std::memory_order_acquire)) return;
+#if defined(SPZR_TARGET_2670)
+    // The 26.70 build must not install FMOD hooks before the game-library
+    // fingerprint gate succeeds. In particular, a wrong-edition load must not
+    // keep an independently installed audio tap alive after hook refusal.
+    if (!hookInstalled_.load(std::memory_order_acquire)) return;
+#endif
     if (!audio::FmodSourceTap::installed()) {
         if (!audioSelfInitLogged_) {
             if (!spzr::audio::fmod_lookup::isModuleLoaded("libfmod.so")) {
@@ -843,7 +901,7 @@ bool BedrockRuntime::installHook() noexcept {
                 [](std::uintptr_t addr) noexcept {
                     return spzr::mem::plausibleCodePointer(
                         reinterpret_cast<const void*>(addr));
-                });
+                }, updateAddress);
             if (resolved.ok) {
                 if (updateAddress == 0) {
                     SPZR_LOGI("ClientInstanceUpdate recovered from RTTI vtable slot {} "
@@ -947,6 +1005,19 @@ bool BedrockRuntime::installHook() noexcept {
               entryCheck.entry, updateAddress, updateMatch.variant,
               entryCheck.rewoundBytes, existingStubBytes, entryCheck.note, words);
     updateAddress = entryCheck.entry;
+#endif
+
+#if defined(SPZR_TARGET_2670)
+    // A distinct build fingerprint for the experimental 26.70 package. These
+    // four exact RVAs must match the user-supplied audited binary; this is a
+    // conservative guard, not a cryptographic game-build identification.
+    const std::uintptr_t base2670 = sprbedrock::memory::mappedModuleBase("libminecraftpe.so");
+    if (!newer2660::matches2670Fingerprint(base2670, updateAddress,
+                                           regionAddress, playerAddress, solidAddress)) {
+        SPZR_LOGE("26.70 experimental build fingerprint mismatch; game hook refused");
+        diagnosedHookRejected_ = true;
+        return false;
+    }
 #endif
 
     // Publish helper function pointers BEFORE live-patching ClientInstanceUpdate so
@@ -1205,7 +1276,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
 #else
     constexpr std::size_t stateVecOffset = kActorStateVectorComponentOffset;
 #endif
-    const bool readOk = player != nullptr &&
+    const bool readOk = player != nullptr && stateVecOffset != 0 &&
                         safeField(player, stateVecOffset, component) &&
                         component != nullptr &&
                         safeValue(component, raw);
@@ -1291,6 +1362,9 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                     std::this_thread::get_id(), 0.75f, identityFn);
         world_.beginQueryFrame();
         if (region != priorRegion) {
+            // Region A -> B keeps channels attached: invalidate cached
+            // per-source reflection measurements from the previous world.
+            audio::FmodSourceOcclusion::notifyWorldChanged();
             if (identityFn) {
                 SPZR_LOGW("experimental BAR block-ID reader enabled for verified 1.26.62 getBlock path; "
                           "BlockType name layout remains unverified and may fail closed to fallback");
@@ -1528,8 +1602,16 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
             if (modesChanged || reenabledPerSource || rtAudioChanged ||
                 audio::FmodSourceOcclusion::hasPendingInitialOcclusion() ||
                 (frame % 3U) == 0U) {
-                const auto config =
+                auto config =
                     FeatureState::instance().applyTo(spr::SoundPhysicsConfig{});
+                // Modern Reverb permeation stage (the video's orange rays): rays
+                // through walls lose energy by wall thickness, adding muffling to
+                // the direct path. Conservative by contract - a complete probe may
+                // only increase existing obstruction, an incomplete one leaves it
+                // unchanged, and no wet path is ever opened by this. Legacy and
+                // RT Audio off keep the flag false, so the shipped mix is untouched.
+                config.experimentalPermeation = rtAudioEnabled &&
+                    features.reverbType == ReverbType::Modern;
                 audio::FmodSourceOcclusion::update(
                     world_, config, occModes, rtAudioEnabled);
                 if (havePublishedRoom_)
@@ -1558,11 +1640,13 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                     rt.rtLastReflectedZ, relative);
             SPZR_LOGI("SPZR RT Audio rotation: enabled={}, tracked3D={}, "
                       "reflectedSources={}, activeRedirects={}, raycasts={}, "
+                      "sourceReflectionSamples={}, earlyReturns={}, lateReturns={}, "
                       "FMOD-set3D-forwards={}, positionWrites={}, listenerOrientation={}, "
                       "lastOffset={:.2f}m, reflectedWorld=({:.2f},{:.2f},{:.2f}), "
                       "listenerRelative=({:.2f},{:.2f},{:.2f})",
                       rtAudioEnabled, rt.rtTrackedSources, rt.rtReflectedEvaluations,
-                      rt.rtRedirectedSources, rt.rtRaycasts, rt.rtSet3DRedirects,
+                      rt.rtRedirectedSources, rt.rtRaycasts, rt.rtSourceReflectionSamples,
+                      rt.rtEarlyReturns, rt.rtLateReturns, rt.rtSet3DRedirects,
                       rt.rtPositionWrites, pose.hasOrientation, rt.rtLastOffsetMeters,
                       rt.rtLastReflectedX, rt.rtLastReflectedY, rt.rtLastReflectedZ,
                       relativeValid ? relative.x : 0.0f,
@@ -1573,6 +1657,57 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         // Frame-rate 3D Doppler update + finished-channel slot reaping (zero world
         // raycasts; restores original channel base pitch immediately when Doppler is off).
         audio::FmodSourceOcclusion::updateDoppler(kinNowSec, wantDoppler);
+    }
+
+    // Ray-traced sound visualization (accessibility): rays fire outward from
+    // audible sounds and mark the first surface they strike; dot size scales
+    // with loudness and the class follows the FMOD sound name (mob, block,
+    // ambient, music). Runs at ~5 Hz on its own 96-cast budget - it never
+    // touches the room's 400-cast ceiling or the source ray budget. Dots are
+    // written to the teed diagnostic log; on-screen drawing needs a future
+    // verified render hook.
+    if (inputsValid && features.soundVisualization && (frame % 12U) == 0U) {
+        g_vizGather.listener = position;
+        g_vizGather.count = 0;
+        audio::FmodChannelTap::forEachActiveChannel(&collectVizChannel);
+        if (g_vizGather.count > 0) {
+            // Nearest sources first so the fixed dot budget favors what the
+            // player can actually hear.
+            std::sort(g_vizGather.sources,
+                      g_vizGather.sources + g_vizGather.count,
+                      [&position](const spr::SoundVizSource& a,
+                                  const spr::SoundVizSource& b) noexcept {
+                          return (a.position - position).lengthSquared() <
+                                 (b.position - position).lengthSquared();
+                      });
+            spr::SoundVizDot dots[24];
+            const unsigned dotCount = spr::computeSoundVizDots(
+                world_, position, g_vizGather.sources, g_vizGather.count,
+                spr::SoundVizSettings{}, dots, 24);
+            if (dotCount > 0) {
+                char line[704];
+                int off = std::snprintf(line, sizeof(line), "sound viz: %u dots",
+                                        dotCount);
+                const unsigned logged = std::min(dotCount, 12u);
+                for (unsigned i = 0; i < logged && off > 0 &&
+                                     off < static_cast<int>(sizeof(line)) - 56;
+                     ++i) {
+                    off += std::snprintf(
+                        line + off, sizeof(line) - static_cast<std::size_t>(off),
+                        " %u:(%.1f,%.1f,%.1f) r=%.2f c=%u", i,
+                        dots[i].position.x, dots[i].position.y,
+                        dots[i].position.z, static_cast<double>(dots[i].radius),
+                        static_cast<unsigned>(dots[i].soundClass));
+                }
+                if (dotCount > logged && off > 0 &&
+                    off < static_cast<int>(sizeof(line)) - 8) {
+                    off += std::snprintf(
+                        line + off, sizeof(line) - static_cast<std::size_t>(off),
+                        " +%u", dotCount - logged);
+                }
+                SPZR_LOGI("{}", line);
+            }
+        }
     }
 
     if (!inputsValid) {
@@ -1626,6 +1761,12 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         // wall distance. Off by default, so the shipped mix is untouched.
         const auto roomFeatures = FeatureState::instance().get();
         roomController_.setUseMeasuredRoomGeometry(roomFeatures.rtAudio);
+        // Modern Reverb (RT Audio card): run the retained SPP room probe so its
+        // early/late returns can shape the room. Legacy or RT Audio off keeps
+        // the probe disabled: zero extra casts, pre-SPP baseline behavior.
+        roomController_.setSppProbeEnabled(
+            roomFeatures.rtAudio &&
+            roomFeatures.reverbType == ReverbType::Modern);
         roomController_.setRayCounts(roomFeatures.effectiveRayCounts());
         const auto snap = roomController_.step(
             world_, position, reinterpret_cast<std::uintptr_t>(region),
@@ -1654,14 +1795,20 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                 audio::FmodMasterEfxBridge::publishRoomShape(
                     snap.decaySeconds, snap.density, snap.gainHF);
             }
-            // Ray Tracing Audio (Beta): drive the EAX early-reflection cluster from the
-            // measured reflection pattern. Off by default; while off this publishes
-            // enabled=false, which restores the loopback voicing constants exactly, so
-            // the mix is bit-identical to before the feature existed.
+            // Reverb type (RT Audio card): Modern drives the EAX early-reflection
+            // cluster and late delay from the measured SPP room returns; Legacy
+            // publishes enabled=false, which restores the baseline loopback
+            // voicing exactly. RT Audio off always publishes false regardless of
+            // the stored type. An invalid probe measurement fails closed to the
+            // baseline rather than shaping from stale data.
+            const bool modernReverb =
+                roomFeatures.rtAudio &&
+                roomFeatures.reverbType == ReverbType::Modern;
             audio::FmodMasterEfxBridge::publishReflectionShape(
-                features.rtAudio, snap.spp.earlyVisibility,
-                snap.spp.meanVisibleDistance, snap.spp.portDistanceMeters,
-                snap.spp.portVisibility);
+                modernReverb && snap.spp.valid,
+                snap.spp.earlyVisibility, snap.spp.meanEarlyArrivalMeters,
+                snap.spp.portDistanceMeters, snap.spp.portVisibility,
+                snap.spp.meanLateArrivalMeters);
             audio::FmodMasterEfxBridge::publishAcoustics(snap.acoustics);
             // The per-source OpenAL renderer only forwards a channel's audio once that
             // channel has a published acoustic result. Nothing in the tree ever called
@@ -1679,7 +1826,6 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                 fmodSystem, features.reverb, features.echo, snap.environmentWet);
 
             const auto& dir = snap.directional;
-            const auto& spp = snap.spp;
             static spr::AcousticSpaceKind shownKind = spr::AcousticSpaceKind::Invalid;
             static bool shownAuth = false;
             static float shownDecay = -1.0f;
@@ -1702,10 +1848,9 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                 shownEcho = snap.acoustics.echoSendGain;
                 SPZR_LOGI(
                     "SPZR room: kind={} auth(in={},rev={},echo={}) "
-                    "horiz(w={}/{},cliff={}/{},pairs={},span={:.1f}m,corr={:.1f}m,rim={}/{}) "
+                    "horiz(w={}/{},cliff={}/{},pairs={},span={:.1f}m,corr={:.1f}m,confirmed={:.1f}m,resolved={},rim={}/{}) "
                     "vert(ceil={}/{},unres={},h={:.1f}m,floor={}/{},fd={:.1f}m) "
                     "base(enc={:.2f},dist={:.1f}m) "
-                    "spp(vis={}/{},e={:.2f},l={:.2f},t60={:.2f}s) "
                     "shape(t60={:.2f}s,dens={:.3f},hf={:.2f}) "
                     "chord(mfp={:.1f}m) "
                     "send=({:.3f},{:.3f},{:.3f},{:.3f}) cut={:.3f} "
@@ -1719,6 +1864,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                     static_cast<unsigned>(dir.wallHits + dir.wallUnresolved),
                     static_cast<unsigned>(dir.opposingWallPairs),
                     dir.minLateralSpan, dir.corridorLength,
+                    dir.confirmedCorridorSpan, dir.corridorLengthFullyResolved,
                     static_cast<unsigned>(dir.horizonHits),
                     static_cast<unsigned>(dir.horizonHits + dir.horizonUnresolved),
                     static_cast<unsigned>(dir.ceilingHits),
@@ -1729,8 +1875,6 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                     static_cast<unsigned>(dir.floorHits + dir.floorUnresolved),
                     dir.floorDistance,
                     snap.base.probe.enclosure, snap.base.meanHitDistance,
-                    spp.visibleReturns, spp.hits,
-                    spp.earlyVisibility, spp.lateVisibility, spp.decaySeconds,
                     snap.decaySeconds, snap.density, snap.gainHF,
                     roomController_.measuredMeanFreePath(),
                     snap.acoustics.sendGain[0], snap.acoustics.sendGain[1],

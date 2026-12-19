@@ -38,6 +38,34 @@ SetSchemaFn g_setSchema = nullptr;
 bool g_raySchemaActive = false;
 std::mutex g_raySettingsMutex;
 std::string g_raySettingsPath;
+// RT Audio (Beta) card: reverb type choice (Legacy / Modern). Same on-disk
+// pattern as the Ray Master settings so an explicit save exists even when the
+// launcher does not replay config values on startup.
+bool g_rtAudioSchemaActive = false;
+std::mutex g_rtAudioSettingsMutex;
+std::string g_rtAudioSettingsPath;
+
+void saveRtAudioSettings() noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(g_rtAudioSettingsMutex);
+        if (g_rtAudioSettingsPath.empty()) return;
+        const auto snapshot = sprbedrock::bedrock::FeatureState::instance().get();
+        const auto temporary = g_rtAudioSettingsPath + ".tmp";
+        auto* file = std::fopen(temporary.c_str(), "w");
+        if (!file) { SPZR_LOGW("RT Audio settings could not be opened for writing"); return; }
+        const int written = std::fprintf(file, "SPZR_RT_AUDIO 2 %u %u\n",
+            static_cast<unsigned>(snapshot.reverbType),
+            snapshot.soundVisualization ? 1u : 0u);
+        const int closed = std::fclose(file);
+        if (written < 0 || closed != 0 ||
+            std::rename(temporary.c_str(), g_rtAudioSettingsPath.c_str()) != 0) {
+            std::remove(temporary.c_str());
+            SPZR_LOGW("RT Audio settings could not be saved");
+        }
+    } catch (...) {
+        SPZR_LOGW("RT Audio settings could not be saved");
+    }
+}
 
 void saveRayMasterSettings() noexcept {
     try {
@@ -246,6 +274,34 @@ void applyRtAudio(bool on) {
     sprbedrock::bedrock::FeatureState::instance().setRtAudio(on);
     SPZR_LOGI("feature toggle: {} = {}", kRtAudioId, on);
 }
+// Reverb type choice on the RT Audio card: 0 = Legacy Reverb (baseline SPR
+// room voicing), 1 = Modern Reverb (SPP-style measured early/late shaping).
+// Bounded unsigned values only; labels are fixed, so no untrusted input is
+// interpolated into logs or JSON.
+void applyRtAudioConfig(std::string_view key, std::string_view text) {
+    unsigned value = 0;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) return;
+    auto& state = sprbedrock::bedrock::FeatureState::instance();
+    if (key == "reverbType") {
+        if (value <= 1) {
+            state.setReverbType(static_cast<sprbedrock::bedrock::ReverbType>(value));
+            saveRtAudioSettings();
+            SPZR_LOGI("feature config: {}.reverbType = {}", kRtAudioId,
+                      value == 0 ? "Legacy Reverb" : "Modern Reverb");
+        }
+        return;
+    }
+    if (key == "soundViz") {
+        if (value <= 1) {
+            state.setSoundVisualization(value != 0);
+            saveRtAudioSettings();
+            SPZR_LOGI("feature config: {}.soundViz = {}", kRtAudioId,
+                      value != 0 ? "On" : "Off");
+        }
+        return;
+    }
+}
 // The launcher consumes JSON synchronously. Values are bounded unsigned integers;
 // all strings and labels are fixed, so no untrusted input is interpolated into JSON.
 std::string rayMasterSchema() {
@@ -290,6 +346,53 @@ void refreshRayMasterSchema() noexcept {
         g_raySchemaActive = g_setSchema(kRayMasterId, schema);
     } catch (...) {
         g_raySchemaActive = false;
+    }
+    refreshing = false;
+}
+
+// V2 schema for the RT Audio (Beta) card: the reverb type dropdown. Older
+// preloaders without setSchema keep the legacy 0/1 slider from buildCard.
+std::string rtAudioSchema() {
+    const auto snapshot = sprbedrock::bedrock::FeatureState::instance().get();
+    const unsigned type = static_cast<unsigned>(snapshot.reverbType);
+    const unsigned viz = snapshot.soundVisualization ? 1u : 0u;
+    std::string result =
+        R"json({"version":2,"default_category":"quality","categories":[)"
+        R"json({"id":"quality","title":"RT Audio (Beta)"}],"nodes":[)";
+    result +=
+        R"json({"id":"reverbType","key":"reverbType","title":"Reverb type",)"
+        R"json("description":"Legacy Reverb keeps the baseline SPR room voicing (bit-identical to the shipped mix). ")"
+        R"json("Modern Reverb runs the SPP room probe and shapes the early-reflection cluster, late delay, ")"
+        R"json("gain and size from its measured early/late returns. Applies only while RT Audio (Beta) is on.",)"
+        R"json("category":"quality","type":"choice","style":"dropdown","default_value":"0","current_value":")json";
+    result += std::to_string(type);
+    result +=
+        R"json(","options":[{"value":"0","label":"Legacy Reverb"},)"
+        R"json({"value":"1","label":"Modern Reverb"}]})json";
+    result +=
+        R"json(,{"id":"soundViz","key":"soundViz","title":"Sound visualization",)"
+        R"json("description":"Accessibility: casts rays outward from audible sounds and marks the surfaces they strike. ")"
+        R"json("Dot size scales with loudness; dot class follows the sound name (mob, block, ambient, music). ")"
+        R"json("Dots are written to the diagnostic log; on-screen drawing needs a future render hook.",)"
+        R"json("category":"quality","type":"choice","style":"dropdown","default_value":"0","current_value":")json";
+    result += std::to_string(viz);
+    result +=
+        R"json(","options":[{"value":"0","label":"Off"},)"
+        R"json({"value":"1","label":"On"}]})json";
+    result += "]}";
+    return result;
+}
+
+void refreshRtAudioSchema() noexcept {
+    if (!g_setSchema) return;
+    static thread_local bool refreshing = false;
+    if (refreshing) return;
+    refreshing = true;
+    try {
+        const auto schema = rtAudioSchema();
+        g_rtAudioSchemaActive = g_setSchema(kRtAudioId, schema);
+    } catch (...) {
+        g_rtAudioSchemaActive = false;
     }
     refreshing = false;
 }
@@ -361,7 +464,10 @@ constexpr std::array<CardSpec, 8> kCards{{
     {kRtAudioId, "RT Audio (Beta)",
      "Beta: traces reflections from each sound source and plays them as discrete "
      "early reflections, so reverb starts when the first reflection arrives instead "
-     "of instantly. Changes how the mix sounds - off by default.", false,
+     "of instantly. Reverb type: Legacy (baseline SPR room voicing) or Modern "
+     "(SPP-style measured early/late shaping). Sound visualization marks the "
+     "surfaces audible sounds strike (accessibility). Changes how the mix "
+     "sounds - off by default.", false,
      false, &applyRtAudio, nullptr},
     {kHrtfId, "HRTF (Beta)",
      "Beta: binaural spatial audio for positioned 3D game sounds. Requires OpenAL "
@@ -426,6 +532,33 @@ abi::ModuleInfo buildCard(const CardSpec& spec) {
         };
     }
 
+    if (std::string_view(spec.id) == kRtAudioId) {
+        // Legacy fallback for preloaders without the V2 schema: a 0/1 slider,
+        // the same pattern as Ray Master's preset slider. The V2 schema choice
+        // (Legacy Reverb / Modern Reverb) supersedes it when available.
+        abi::ConfigEntry e;
+        e.key = "reverbType";
+        e.displayName = "Reverb type: 0 Legacy Reverb / 1 Modern Reverb";
+        e.type = abi::ConfigType::SliderInt;
+        e.defaultValue = "0";
+        e.minValue = "0";
+        e.maxValue = "1";
+        info.configs.push_back(std::move(e));
+        abi::ConfigEntry viz;
+        viz.key = "soundViz";
+        viz.displayName = "Sound visualization: 0 Off / 1 On (accessibility)";
+        viz.type = abi::ConfigType::SliderInt;
+        viz.defaultValue = "0";
+        viz.minValue = "0";
+        viz.maxValue = "1";
+        info.configs.push_back(std::move(viz));
+        info.onConfigChanged = [](std::string_view, std::string_view key,
+                                  std::string_view value) {
+            applyRtAudioConfig(key, value);
+            if (g_rtAudioSchemaActive) refreshRtAudioSchema();
+        };
+    }
+
     info.onToggle = [apply = spec.apply](std::string_view, bool on) {
         if (apply != nullptr) apply(on);
     };
@@ -447,6 +580,41 @@ abi::ModuleInfo buildCard(const CardSpec& spec) {
 
 void setRayMasterDirectory(std::string_view directory) noexcept {
     try {
+        // RT Audio settings live beside the Ray Master file and are restored
+        // first: the reverb type must not depend on the Ray Master file existing.
+        {
+            std::lock_guard<std::mutex> rtLock(g_rtAudioSettingsMutex);
+            g_rtAudioSettingsPath = std::string(directory);
+            if (!g_rtAudioSettingsPath.empty()) {
+                if (g_rtAudioSettingsPath.back() != '/') g_rtAudioSettingsPath += '/';
+                g_rtAudioSettingsPath += "rt-audio.settings";
+                auto* rtFile = std::fopen(g_rtAudioSettingsPath.c_str(), "r");
+                if (rtFile) {
+                    unsigned version = 0, reverbType = 0, soundViz = 0;
+                    const int rtFields = std::fscanf(
+                        rtFile, "SPZR_RT_AUDIO %u %u %u", &version, &reverbType, &soundViz);
+                    std::fclose(rtFile);
+                    auto& state = sprbedrock::bedrock::FeatureState::instance();
+                    if (rtFields == 3 && version == 2 && reverbType <= 1 && soundViz <= 1) {
+                        state.setReverbType(
+                            static_cast<sprbedrock::bedrock::ReverbType>(reverbType));
+                        state.setSoundVisualization(soundViz != 0);
+                        SPZR_LOGI(
+                            "RT Audio settings restored: reverbType={} ({}) soundViz={}",
+                            reverbType, reverbType == 0 ? "Legacy" : "Modern",
+                            soundViz != 0 ? "On" : "Off");
+                    } else if (rtFields == 2 && version == 1 && reverbType <= 1) {
+                        // Version 1 files predate the sound-visualization bit.
+                        state.setReverbType(
+                            static_cast<sprbedrock::bedrock::ReverbType>(reverbType));
+                        SPZR_LOGI("RT Audio settings restored: reverbType={} ({})",
+                                  reverbType, reverbType == 0 ? "Legacy" : "Modern");
+                    } else {
+                        SPZR_LOGW("RT Audio settings invalid; using defaults");
+                    }
+                }
+            }
+        }
         std::lock_guard<std::mutex> lock(g_raySettingsMutex);
         g_raySettingsPath = std::string(directory);
         if (g_raySettingsPath.empty()) return;
@@ -507,6 +675,10 @@ bool registerLauncherMenu() noexcept {
                     refreshRayMasterSchema();
                     if (!g_raySchemaActive)
                         SPZR_LOGW("Ray Master V2 schema unavailable; using legacy controls");
+                } else if (std::string_view(spec.id) == kRtAudioId && g_setSchema) {
+                    refreshRtAudioSchema();
+                    if (!g_rtAudioSchemaActive)
+                        SPZR_LOGW("RT Audio V2 schema unavailable; using legacy controls");
                 }
                 ++succeeded;
             }
@@ -530,6 +702,7 @@ void unregisterLauncherMenu() noexcept {
     for (const CardSpec& spec : kCards) g_unregister(std::string_view(spec.id));
     g_registeredIds.clear();
     g_raySchemaActive = false;
+    g_rtAudioSchemaActive = false;
     g_cardsDone = false;
 }
 

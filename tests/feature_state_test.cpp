@@ -4,6 +4,7 @@
 
 int main() {
     using sprbedrock::bedrock::FeatureState;
+    using sprbedrock::bedrock::ReverbType;
     auto& state = FeatureState::instance();
     int checks = 0, failures = 0;
     auto check = [&](bool pass, const char* name) {
@@ -16,6 +17,25 @@ int main() {
           "all five EFX modules match the UI defaults");
     check(!value.rtAudio, "RT Audio (Beta) defaults to off");
     check(!value.hrtf, "HRTF (Beta) defaults to off");
+    check(value.reverbType == ReverbType::Legacy,
+          "Reverb type defaults to Legacy Reverb");
+    state.setReverbType(ReverbType::Modern);
+    check(state.get().reverbType == ReverbType::Modern,
+          "Reverb type switches to Modern Reverb");
+    check(state.get().rtAudio == value.rtAudio &&
+              state.get().rayPreset == sprbedrock::spr::RayPreset::Default,
+          "Reverb type changes leave other state untouched");
+    state.setReverbType(static_cast<ReverbType>(9));
+    check(state.get().reverbType == ReverbType::Legacy,
+          "Invalid reverb type falls back to Legacy Reverb");
+    state.setReverbType(ReverbType::Legacy);
+    check(!value.soundVisualization, "Sound visualization defaults to off");
+    state.setSoundVisualization(true);
+    check(state.get().soundVisualization, "Sound visualization switches on");
+    check(state.get().reverbType == ReverbType::Legacy,
+          "Sound visualization changes leave reverb type untouched");
+    state.setSoundVisualization(false);
+    check(!state.get().soundVisualization, "Sound visualization switches off");
     check(value.rayPreset == sprbedrock::spr::RayPreset::Default, "Ray Master defaults to Default");
     state.setCustomRayCounts({80, 120, 16, 11});
     state.setRayPreset(sprbedrock::spr::RayPreset::Custom);

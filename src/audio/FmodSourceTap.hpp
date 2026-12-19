@@ -100,6 +100,10 @@ public:
     // Lock-free lookup and incremental drain of per-channel 3D position + velocity
     // captured in ChannelControl::set3DAttributes for occlusion and Doppler tracking.
     static bool findChannelPosition(void* channel, float& x, float& y, float& z) noexcept;
+    // Recent FMOD sound name for an explicit 3D channel (written once in the
+    // playSound detour; consumed by the accessibility sound visualization to
+    // class dots by sound type). False when the name was never captured.
+    static bool findChannelSoundName(void* channel, char* out, int capacity) noexcept;
     static bool findChannelKinematics(void* channel, FmodChannelKinematics& out) noexcept;
     // Read the FMOD source's distance attenuation bounds so the replacement HRTF
     // renderer can preserve that source's near/far falloff instead of assuming 1 unit.
