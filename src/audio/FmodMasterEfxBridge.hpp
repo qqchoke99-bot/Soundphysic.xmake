@@ -72,7 +72,14 @@ public:
     static void clearAcoustics() noexcept;
 
     // Publishes measured room shape (T60 decay, modal density, HF damping).
-    static void publishRoomShape(float decaySeconds, float density, float gainHF) noexcept;
+    // `modeBoost` (0..1, default 0 = shipped voicing exactly) raises the EAX
+    // LF decay ratios so small hard rooms sustain their measured room modes;
+    // see spr/RoomModes.hpp. `materialDarkening` (0..1, default 0 = shipped
+    // voicing exactly) is the room's measured diffuse fraction and darkens
+    // the late reverb bands' input HF progressively (Phase 2 material spectra).
+    static void publishRoomShape(float decaySeconds, float density,
+                                 float gainHF, float modeBoost = 0.0f,
+                                 float materialDarkening = 0.0f) noexcept;
 
     // Ray Tracing Audio (beta). Publishes the measured early-reflection pattern so the
     // mixer thread can drive the EAX early-reflection cluster from it. `enabled=false`

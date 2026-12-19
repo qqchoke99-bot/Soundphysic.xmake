@@ -95,7 +95,16 @@ public:
     // non-zero send and that is audible as uncontrolled reverb and echo.
     // Shapes the room itself: decay time and density for every band. Separate from the
     // per-source sends because a room is a property of the space, not of a sound.
-    bool applyReverbShape(float decaySeconds, float density, float gainHF) noexcept;
+    // `modeBoost` (0..1, default 0 = shipped voicing exactly) scales each band's
+    // DECAY_LFRATIO toward the small-room mode targets in spr/RoomModes.hpp, so
+    // bass sustains longer than the broadband T60 in small hard enclosures.
+    // `materialDarkening` (0..1, default 0 = shipped voicing exactly) is the
+    // measured diffuse fraction of the room's bounce surfaces: rough walls
+    // scatter more energy per bounce, so late reverb bands darken progressively
+    // while band 0 (the early cluster) keeps its voicing.
+    bool applyReverbShape(float decaySeconds, float density, float gainHF,
+                          float modeBoost = 0.0f,
+                          float materialDarkening = 0.0f) noexcept;
 
     bool applySilentSends(ALuint source) noexcept;
 
@@ -162,6 +171,11 @@ private:
     float roomDecay_ = 0.0f;
     float roomDensity_ = 0.0f;
     float roomGainHF_ = -1.0f;
+    // -1 forces the first applyReverbShape to rewrite DECAY_LFRATIO even at mode 0,
+    // because configureLoopbackVoicing re-pins the baseline ratios on reconfigure.
+    float roomMode_ = -1.0f;
+    // Same force-rewrite semantics for the material-spectrum HF ladder.
+    float roomDark_ = -1.0f;
     float committedEchoDelay_ = -1.0f;
     float committedEchoLrDelay_ = -1.0f;
     float committedEchoDamping_ = -1.0f;

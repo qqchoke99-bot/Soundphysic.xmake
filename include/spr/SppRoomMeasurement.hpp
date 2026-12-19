@@ -8,8 +8,60 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 
 namespace sprbedrock::spr {
+
+namespace detail {
+
+// Deterministic per-(ray, bounce) key so repeated measurements of the same
+// geometry scatter identically: the room must not shimmer between 500 ms
+// probe runs.
+inline std::uint32_t scatterKey(unsigned ray, unsigned bounce) noexcept {
+    std::uint32_t h = static_cast<std::uint32_t>(ray) * 0x9E3779B9u +
+                      static_cast<std::uint32_t>(bounce) * 0x85EBCA6Bu +
+                      0x51ED270Bu;
+    h ^= h >> 16;
+    h *= 0x7FEB352Du;
+    h ^= h >> 15;
+    h *= 0x846CA68Bu;
+    h ^= h >> 16;
+    return h;
+}
+
+// Diffuse reflection (Phase 1 physics): rough materials scatter incident
+// energy across a cosine-weighted hemisphere around the normal instead of
+// mirroring it. `amount` blends scatter into the specular path (0 = exact
+// mirror, the pre-feature behaviour). The result is normalized and, since
+// both inputs have a positive normal component, always leaves the surface.
+inline Vec3 scatterReflection(const Vec3& specular, const Vec3& normal,
+                              std::uint32_t key, float amount) noexcept {
+    if (!(amount > 0.0f) || !std::isfinite(amount)) return specular;
+    // Orthonormal tangent frame around the normal.
+    const Vec3 up = std::abs(normal.y) < 0.99f ? Vec3{0.0, 1.0, 0.0}
+                                               : Vec3{1.0, 0.0, 0.0};
+    const Vec3 t1raw = up - normal * normal.dot(up);
+    const float t1len = t1raw.length();
+    if (!(t1len > 1.0e-6f)) return specular;
+    const Vec3 t1 = t1raw * (1.0f / t1len);
+    const Vec3 t2{normal.y * t1.z - normal.z * t1.y,
+                  normal.z * t1.x - normal.x * t1.z,
+                  normal.x * t1.y - normal.y * t1.x};
+    // Cosine-weighted hemisphere sample from the deterministic key.
+    const float u = static_cast<float>(key & 0xFFFFu) * (1.0f / 65535.0f);
+    const float v = static_cast<float>((key >> 16) & 0xFFFFu) * (1.0f / 65535.0f);
+    const float r = std::sqrt(u);
+    const float phi = 6.28318530718f * v;
+    const Vec3 scatter = t1 * (r * std::cos(phi)) +
+                         t2 * (r * std::sin(phi)) +
+                         normal * std::sqrt(std::max(0.0f, 1.0f - u));
+    Vec3 blended = specular * (1.0f - amount) + scatter * amount;
+    const float len = blended.length();
+    if (!std::isfinite(len) || !(len > 1.0e-6f)) return specular;
+    return blended * (1.0f / len);
+}
+
+} // namespace detail
 
 struct SppRoomMeasurement {
     bool valid = false;
@@ -27,6 +79,11 @@ struct SppRoomMeasurement {
     // walls, and their flight time is what the port chamber's arrival delay is set from.
     float portDistanceMeters = 0.0f;
     float portVisibility = 0.0f;
+    // Phase 2 material spectra: fraction of bounce surfaces carrying the
+    // material table's `diffuse` flag (gravel/grass/snow/moss/wool...).
+    // Rough rooms scatter more energy per bounce and their late field goes
+    // darker; 0 when nothing was sampled (fail closed to specular).
+    float diffuseFraction = 0.0f;
     float meanVisibleDistance = 0.0f;
     float meanEarlyArrivalMeters = 0.0f; // full listener-to-hit-to-listener path, visible early returns
     float meanLateArrivalMeters = 0.0f;  // same path length for visible late returns
@@ -74,6 +131,7 @@ inline SppRoomMeasurement measureSppRoom(
     unsigned upwardSamples = 0, lateralSamples = 0;
     double portDistanceSum = 0.0;
     unsigned portVisible = 0;
+    unsigned materialSamples = 0, diffuseSamples = 0;
 
     // SPP casts from the listener, reflects across hit normals, and tests return
     // visibility back to the listener. Bounded to 64 Fibonacci-sphere primary paths (24 by default;
@@ -140,9 +198,29 @@ inline SppRoomMeasurement measureSppRoom(
                 ++portVisible;
                 portDistanceSum += travelled;
             }
-            dir = dir - normal * (2.0 * dir.dot(normal));
+            // Rough materials scatter instead of mirroring (Phase 1). The
+            // table's `diffuse` flag (gravel, grass, snow, moss, wool, soul
+            // sand...) drives it; smooth stone keeps the exact specular path,
+            // so sealed-box measurements over stone are byte-identical to the
+            // pre-feature behaviour. Scattering moves coherent early energy
+            // into the late field - the physical meaning of a rough wall.
+            const Vec3 specular = dir - normal * (2.0 * dir.dot(normal));
+            const MaterialAcoustics material = world.acousticsAt(hit.block);
+            ++materialSamples;
+            if (material.diffuse) ++diffuseSamples;
+            dir = material.diffuse
+                ? detail::scatterReflection(
+                      specular, normal, detail::scatterKey(ray, bounce), 0.85f)
+                : specular;
             origin = start;
         }
+    }
+
+    // Phase 2 material spectra: share of bounce surfaces that scatter. Same
+    // lookup the scatter decision just consumed - no extra world queries.
+    if (materialSamples > 0) {
+        out.diffuseFraction = static_cast<float>(diffuseSamples) /
+                              static_cast<float>(materialSamples);
     }
 
     // Normalize by actual directions sampled, rather than the eight upward

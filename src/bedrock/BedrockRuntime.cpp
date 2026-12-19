@@ -13,6 +13,7 @@
 #include "bedrock/InlineHook.hpp"
 #include "bedrock/SignatureResolver.hpp"
 #include "spr/EnvironmentRaycaster.hpp"
+#include "spr/RoomModes.hpp"
 #include "spr/SppRoomMeasurement.hpp"
 #include "spr/SoundVisualization.hpp"
 #include "spr/WetOcclusion.hpp"
@@ -1791,19 +1792,42 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                     fmodSystem, features.reverb, features.echo, 0.0f);
             }
         } else {
-            if (snap.reverbAuthorized && snap.decaySeconds > 0.0f) {
-                audio::FmodMasterEfxBridge::publishRoomShape(
-                    snap.decaySeconds, snap.density, snap.gainHF);
-            }
             // Reverb type (RT Audio card): Modern drives the EAX early-reflection
             // cluster and late delay from the measured SPP room returns; Legacy
             // publishes enabled=false, which restores the baseline loopback
             // voicing exactly. RT Audio off always publishes false regardless of
             // the stored type. An invalid probe measurement fails closed to the
-            // baseline rather than shaping from stale data.
+            // baseline rather than shaping from stale data. Hoisted so the room
+            // shape publication below can gate its material spectra on it too.
             const bool modernReverb =
                 roomFeatures.rtAudio &&
                 roomFeatures.reverbType == ReverbType::Modern;
+            if (snap.reverbAuthorized && snap.decaySeconds > 0.0f) {
+                // Room modes (Phase 1 physics): small hard enclosures sustain
+                // standing waves, so their bass rings longer than the broadband
+                // T60. Strength comes from measured geometry only, and only
+                // under RT Audio - Legacy/off publishes 0, which restores the
+                // shipped LF decay ratios exactly.
+                const float modeBoost =
+                    roomFeatures.rtAudio && snap.directional.valid
+                        ? spr::computeModeBoost(
+                              snap.directional.characteristicSize,
+                              snap.directional.meanAbsorption,
+                              snap.directional.effectiveEnclosure,
+                              snap.decaySeconds)
+                        : 0.0f;
+                // Phase 2 material spectra: the Modern probe's measured
+                // diffuse fraction darkens late reverb bands (rough rooms
+                // scatter HF away per bounce). Legacy/off publishes 0,
+                // which restores the shipped per-band HF gains exactly.
+                const float darkening =
+                    modernReverb && snap.spp.valid
+                        ? std::clamp(snap.spp.diffuseFraction, 0.0f, 1.0f)
+                        : 0.0f;
+                audio::FmodMasterEfxBridge::publishRoomShape(
+                    snap.decaySeconds, snap.density, snap.gainHF, modeBoost,
+                    darkening);
+            }
             audio::FmodMasterEfxBridge::publishReflectionShape(
                 modernReverb && snap.spp.valid,
                 snap.spp.earlyVisibility, snap.spp.meanEarlyArrivalMeters,

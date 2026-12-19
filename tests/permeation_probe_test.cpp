@@ -32,8 +32,11 @@ int main() {
     assert(original.evaluated && experimental.evaluated && original.occlusion > 0.0);
     assert(experimental.occlusion >= original.occlusion);
     assert(experimental.directGain <= original.directGain);
+    // Phase 2 raised the per-source permeation cap from 8 to 16 casts so
+    // up-to-16-block terrain thickness can complete; the probe may charge
+    // at most that many extra casts to the evaluator's ray count.
     assert(experimental.rayCount > original.rayCount &&
-           experimental.rayCount <= original.rayCount + 8);
+           experimental.rayCount <= original.rayCount + 16);
     auto limited = spr::measureVoxelPermeation(world, {.5,.5,.5}, {5.5,.5,.5}, 1);
     assert(!limited.complete);
     assert(!spr::estimatePermeationTransmission(limited).valid);

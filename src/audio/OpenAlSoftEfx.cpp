@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only AND MIT
 #include "OpenAlSoftEfx.hpp"
+#include "spr/AirAbsorption.hpp"
 #include "spr/EnvironmentProbe.hpp"
 
 #include <AL/alext.h>
@@ -23,6 +24,20 @@ constexpr std::array<float, OpenAlSoftEfx::kReverbBands> kLoopbackDecayHfRatio{
     0.66f, 0.76f, 0.82f, 0.80f};
 constexpr std::array<float, OpenAlSoftEfx::kReverbBands> kLoopbackDecayLfRatio{
     1.00f, 1.01f, 1.04f, 1.06f};
+// Room modes (Phase 1): DECAY_LFRATIO targets at modeBoost = 1.0. Real small
+// hard rooms sustain low frequencies several times longer than the mid-band
+// T60 (bathroom-tile boomy bass); the EFX spec caps the ratio at 2.0. Band 0
+// (the early cluster) barely moves so tight early reflections stay tight, and
+// the boost grows with band length where the tail's body lives.
+constexpr std::array<float, OpenAlSoftEfx::kReverbBands> kModeLfRatioTarget{
+    1.15f, 1.50f, 1.75f, 1.90f};
+// Phase 2 material spectra: how much of the measured diffuse fraction darkens
+// each band's static HF gain. Band 0 (early cluster) is exempt so tight early
+// reflections keep their voicing; the ladder steepens with band length, where
+// scattered late energy actually lives. At diffuseFraction = 1 the cavern band
+// loses 55 % of its HF input gain - a gravel cave vs a stone cave.
+constexpr std::array<float, OpenAlSoftEfx::kReverbBands> kMaterialDarkWeight{
+    0.0f, 0.15f, 0.35f, 0.55f};
 constexpr float kLoopbackEchoSlotGain = 0.85f;
 
 float smoothstep01(float edge0, float edge1, float x) noexcept {
@@ -223,6 +238,8 @@ bool OpenAlSoftEfx::configureReverbBands(const spr::SoundPhysicsConfig& config) 
     roomDecay_ = 0.0f;
     roomDensity_ = 0.0f;
     roomGainHF_ = -1.0f;
+    roomMode_ = -1.0f;
+    roomDark_ = -1.0f;
     return alGetError() == AL_NO_ERROR;
 }
 
@@ -444,6 +461,12 @@ bool OpenAlSoftEfx::applyPortChamber(bool enabled, float portDistanceMetres,
     // Keep the port return clearly below the direct sound and beneath the reverb the
     // listener's own room produces; it is a cue, not a second room.
     const float gain = hasPort ? std::clamp(0.30f * vis, 0.0f, 0.30f) : 0.0f;
+    // Phase 2 aperture/portal model: sound crossing to the connected space
+    // loses treble to ISO 9613-1 air absorption over the measured port
+    // distance (6 kHz band), so a far cavern beyond the doorway arrives
+    // darker than an adjacent room. Derived from `metres`, so the delay
+    // change-detection below already covers it.
+    const float hf = spr::isoPathGainHf(hasPort ? metres : 0.0f);
 
     if (portChamberOn_ && std::abs(delay - portDistance_) < 0.002f &&
         std::abs(gain - portVisibility_) < 0.005f) {
@@ -453,6 +476,7 @@ bool OpenAlSoftEfx::applyPortChamber(bool enabled, float portDistanceMetres,
     while (alGetError() != AL_NO_ERROR) {}
     alEffectf(port_, AL_EAXREVERB_REFLECTIONS_DELAY, delay);
     alEffectf(port_, AL_EAXREVERB_REFLECTIONS_GAIN, gain);
+    alEffectf(port_, AL_EAXREVERB_GAINHF, hf);
     alAuxiliaryEffectSloti(portSlot_, AL_EFFECTSLOT_EFFECT, static_cast<ALint>(port_));
     portChamberOn_ = hasPort;
     portDistance_ = delay;
@@ -716,7 +740,8 @@ bool OpenAlSoftEfx::applyLoopbackAcoustics(ALuint source, const spr::AcousticRes
 }
 
 bool OpenAlSoftEfx::applyReverbShape(float decaySeconds, float density,
-                                     float gainHF) noexcept {
+                                     float gainHF, float modeBoost,
+                                     float materialDarkening) noexcept {
     if (!ready() || alcGetCurrentContext() != context_) return false;
     if (!std::isfinite(decaySeconds) || !(decaySeconds > 0.0f)) return false;
     while (alGetError() != AL_NO_ERROR) {}
@@ -725,9 +750,17 @@ bool OpenAlSoftEfx::applyReverbShape(float decaySeconds, float density,
                                             AL_EAXREVERB_MAX_DECAY_TIME));
     const float dens = std::isfinite(density) ? std::clamp(density, 0.0f, 1.0f) : 0.0f;
     const float hf = std::isfinite(gainHF) ? std::clamp(gainHF, 0.0f, 1.0f) : 1.0f;
+    // Room-mode strength: 0 restores the baseline LF decay ratios exactly.
+    const float mode = std::isfinite(modeBoost) ? std::clamp(modeBoost, 0.0f, 1.0f)
+                                               : 0.0f;
+    // Measured diffuse fraction: 0 restores the baseline per-band HF gains.
+    const float dark = std::isfinite(materialDarkening)
+        ? std::clamp(materialDarkening, 0.0f, 1.0f) : 0.0f;
     if (std::abs(decay - roomDecay_) < 0.01f &&
         std::abs(dens - roomDensity_) < 0.005f &&
-        std::abs(hf - roomGainHF_) < 0.01f) {
+        std::abs(hf - roomGainHF_) < 0.01f &&
+        std::abs(mode - roomMode_) < 0.02f &&
+        std::abs(dark - roomDark_) < 0.02f) {
         return true;
     }
     // Preserve SPR's early -> mid -> late -> cavern band hierarchy around the
@@ -773,8 +806,22 @@ bool OpenAlSoftEfx::applyReverbShape(float decaySeconds, float density,
             AL_EAXREVERB_MIN_DECAY_HFRATIO, AL_EAXREVERB_MAX_DECAY_HFRATIO);
         alEffectf(reverbs_[i], AL_EAXREVERB_DECAY_TIME, bandDecay);
         alEffectf(reverbs_[i], AL_EAXREVERB_DENSITY, bandDens);
-        alEffectf(reverbs_[i], AL_EAXREVERB_GAINHF, bandHf);
+        // Phase 2 material spectra: rough (diffuse-measured) rooms lose more
+        // HF per bounce, so the late bands' input HF gain darkens by the
+        // measured diffuse fraction while band 0 stays untouched. dark = 0
+        // writes exactly the pre-feature bandHf.
+        alEffectf(reverbs_[i], AL_EAXREVERB_GAINHF,
+                  std::clamp(bandHf * (1.0f - dark * kMaterialDarkWeight[i]),
+                             0.0f, 1.0f));
         alEffectf(reverbs_[i], AL_EAXREVERB_DECAY_HFRATIO, bandHfRatio);
+        // Room modes (Phase 1): scale the LF decay ratio from the loopback
+        // baseline toward the small-room target by the published mode strength.
+        // mode 0 lands exactly on kLoopbackDecayLfRatio[i] (shipped voicing).
+        const float lfRatio = std::clamp(
+            kLoopbackDecayLfRatio[i] +
+                mode * (kModeLfRatioTarget[i] - kLoopbackDecayLfRatio[i]),
+            AL_EAXREVERB_MIN_DECAY_LFRATIO, AL_EAXREVERB_MAX_DECAY_LFRATIO);
+        alEffectf(reverbs_[i], AL_EAXREVERB_DECAY_LFRATIO, lfRatio);
         if (loopbackVoiced_ && i >= 1) {
             const float longTailLift =
                 1.0f + 0.34f * smoothstep01(4.5f, 30.0f, bandDecay);
@@ -791,6 +838,8 @@ bool OpenAlSoftEfx::applyReverbShape(float decaySeconds, float density,
     roomDecay_ = decay;
     roomDensity_ = dens;
     roomGainHF_ = hf;
+    roomMode_ = mode;
+    roomDark_ = dark;
     return alGetError() == AL_NO_ERROR;
 }
 
@@ -957,6 +1006,8 @@ void OpenAlSoftEfx::shutdown() noexcept {
     roomDecay_ = 0.0f;
     roomDensity_ = 0.0f;
     roomGainHF_ = -1.0f;
+    roomMode_ = -1.0f;
+    roomDark_ = -1.0f;
     committedEchoDelay_ = -1.0f;
     committedEchoLrDelay_ = -1.0f;
     committedEchoDamping_ = -1.0f;

@@ -149,6 +149,12 @@ std::atomic<std::uint64_t> g_failClosedBlocks{0};
 std::atomic<float> g_roomDecay{0.0f};
 std::atomic<float> g_roomDensity{0.0f};
 std::atomic<float> g_roomGainHF{1.0f};
+// Room-mode strength (0..1): raises EAX LF decay ratios for small hard rooms.
+// 0 = shipped loopback voicing exactly (see spr/RoomModes.hpp).
+std::atomic<float> g_roomMode{0.0f};
+// Measured diffuse fraction (0..1): darkens late reverb bands' input HF by
+// material roughness. 0 = shipped per-band HF gains exactly.
+std::atomic<float> g_roomDark{0.0f};
 std::atomic<bool> g_roomShapePending{false};
 // Ray Tracing Audio (beta) reflection shape, published from the room measurement and
 // applied on the mixer thread alongside the room shape.
@@ -384,6 +390,8 @@ void workerLoop() noexcept {
     float deferredDecay = 0.0f;
     float deferredDensity = 0.0f;
     float deferredGainHF = 1.0f;
+    float deferredMode = 0.0f;
+    float deferredDark = 0.0f;
 
     while (g_workerRun.load(std::memory_order_acquire)) {
         Block* in = g_inRing.consumerSlot();
@@ -497,6 +505,8 @@ void workerLoop() noexcept {
             deferredDecay = g_roomDecay.load(std::memory_order_relaxed);
             deferredDensity = g_roomDensity.load(std::memory_order_relaxed);
             deferredGainHF = g_roomGainHF.load(std::memory_order_relaxed);
+            deferredMode = g_roomMode.load(std::memory_order_relaxed);
+            deferredDark = g_roomDark.load(std::memory_order_relaxed);
             pendingShapeDeferred = std::isfinite(deferredDecay) && deferredDecay > 0.0f;
             if (!pendingShapeDeferred) {
                 g_appliedRoomDecay.store(0.0f, std::memory_order_relaxed);
@@ -524,7 +534,8 @@ void workerLoop() noexcept {
             g_portChamberActive.store(efx.portChamberActive(), std::memory_order_relaxed);
         }
         if (pendingShapeDeferred && reverbAllowed) {
-            if (efx.applyReverbShape(deferredDecay, deferredDensity, deferredGainHF)) {
+            if (efx.applyReverbShape(deferredDecay, deferredDensity, deferredGainHF,
+                                     deferredMode, deferredDark)) {
                 g_appliedRoomDecay.store(efx.roomDecay(), std::memory_order_relaxed);
                 g_appliedRoomDensity.store(efx.roomDensity(), std::memory_order_relaxed);
             }
@@ -1034,6 +1045,8 @@ void FmodMasterEfxBridge::clearAcoustics() noexcept {
     g_roomDecay.store(0.0f, std::memory_order_relaxed);
     g_roomDensity.store(0.0f, std::memory_order_relaxed);
     g_roomGainHF.store(1.0f, std::memory_order_relaxed);
+    g_roomMode.store(0.0f, std::memory_order_relaxed);
+    g_roomDark.store(0.0f, std::memory_order_relaxed);
     g_roomShapePending.store(false, std::memory_order_release);
 }
 
@@ -1064,7 +1077,8 @@ void FmodMasterEfxBridge::publishReflectionShape(bool enabled, float earlyVisibi
 }
 
 void FmodMasterEfxBridge::publishRoomShape(float decaySeconds, float density,
-                                           float gainHF) noexcept {
+                                           float gainHF, float modeBoost,
+                                           float materialDarkening) noexcept {
     const bool valid = std::isfinite(decaySeconds) && decaySeconds > 0.0f &&
                        std::isfinite(density) && std::isfinite(gainHF);
     g_roomDecay.store(valid ? std::clamp(decaySeconds, 0.1f, spr::kMaxReverbDecaySeconds) : 0.0f,
@@ -1073,6 +1087,12 @@ void FmodMasterEfxBridge::publishRoomShape(float decaySeconds, float density,
                         std::memory_order_relaxed);
     g_roomGainHF.store(valid ? std::clamp(gainHF, 0.0f, 1.0f) : 1.0f,
                        std::memory_order_relaxed);
+    g_roomMode.store(valid && std::isfinite(modeBoost)
+                         ? std::clamp(modeBoost, 0.0f, 1.0f) : 0.0f,
+                     std::memory_order_relaxed);
+    g_roomDark.store(valid && std::isfinite(materialDarkening)
+                         ? std::clamp(materialDarkening, 0.0f, 1.0f) : 0.0f,
+                     std::memory_order_relaxed);
     g_roomShapePending.store(true, std::memory_order_release);
     if (valid) g_roomShapes.fetch_add(1, std::memory_order_relaxed);
 }

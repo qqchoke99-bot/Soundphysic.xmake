@@ -14,6 +14,7 @@
 #include <mutex>
 
 #include "audio/DopplerMath.hpp"
+#include "spr/AirAbsorption.hpp"
 #include "spr/CornerSoundPath.hpp"
 #include "spr/ReflectionMotionGuard.hpp"
 #include "spr/SourceRayBudget.hpp"
@@ -1424,7 +1425,26 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
                 // A found opening is quieter and duller than clear line-of-sight.
                 if (modes.soundOcclusionEnabled() || modes.volumeEnabled())
                     directGain = std::max(directGain, corner.transmission);
-                if (modes.lowpassEnabled()) directCutoff = std::max(directCutoff, 0.16f);
+                if (modes.lowpassEnabled()) {
+                    directCutoff = std::max(directCutoff, 0.16f);
+                    // Phase 2 aperture model: an opening right beside the
+                    // direct line diffracts more treble than a gap sound
+                    // must swing around to reach. Never below the historical
+                    // 0.16 floor - this can only brighten toward physical
+                    // openness, and corner paths only exist under RT Audio.
+                    directCutoff = std::max(directCutoff, corner.apertureCutoff);
+                }
+            }
+            // ISO 9613-1 air absorption (Phase 1 physics): air itself eats
+            // treble with distance (~5 dB at 8 kHz over 48 m in reference
+            // air), which is why a far-off voice is dull, not just quiet.
+            // Folded into the same per-channel 2-pole lowpass the occlusion
+            // path already owns - no extra DSP instances, no extra casts.
+            // RT Audio only, and it follows the occlusion-lowpass toggle: a
+            // user who turned muffled direct sound off keeps a flat path.
+            if (modes.lowpassEnabled()) {
+                directCutoff = std::min(directCutoff, spr::airAbsorptionCutoff(
+                    static_cast<float>(schedule[n].distance)));
             }
             outputs[outCount++] = EvalOutput{
                 work[w].slotIndex, work[w].channel, work[w].source,

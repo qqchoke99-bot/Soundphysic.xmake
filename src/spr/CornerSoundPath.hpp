@@ -15,6 +15,16 @@ struct CornerSoundPath {
     Vec3 firstBend{};
     std::uint32_t bendCount = 0;
     float transmission = 0.0f;
+    // Phase 2 aperture model: normalized lowpass cutoff (x * 20 kHz) for the
+    // direct path squeezing through the opening this path found. It tracks
+    // opening PROXIMITY, not a wave solution: a bend that clears at 1.25
+    // blocks from the ray's wall-hit point means the gap sits right beside
+    // the direct line (short excess path, treble survives), while a bend
+    // that only clears at 2.5 blocks means the sound had to swing around a
+    // far corner (duller), and two bends lose more. 0.16 is the historical
+    // corner floor, so callers that ignore this field keep today's voicing
+    // exactly, and no value here ever goes below that floor.
+    float apertureCutoff = 0.16f;
     std::uint32_t casts = 0;
 };
 
@@ -71,6 +81,11 @@ inline CornerSoundPath findCornerSoundPath(const IBlockWorld& world, Vec3 source
                 out.bend = out.firstBend = bend;
                 out.bendCount = 1;
                 out.transmission = static_cast<float>(0.30 * std::exp(-(length - direct) / 12.0));
+                // Adjacent opening (1.25) -> 0.26 (~5.2 kHz), offset opening
+                // (2.5) -> 0.21; monotone in how close the gap sits to the
+                // direct line, never below the 0.16 historical floor.
+                out.apertureCutoff = static_cast<float>(
+                    0.16 + 0.10 * (1.25 / distance));
                 continue;
             }
             // The first bend is visible from the source, but its direct leg to
@@ -106,6 +121,9 @@ inline CornerSoundPath findCornerSoundPath(const IBlockWorld& world, Vec3 source
                     out.bendCount = 2;
                     // Extra bend is quieter; never exceed the one-bend gain.
                     out.transmission = static_cast<float>(0.20 * std::exp(-(total-direct)/12.0));
+                    // Two corners lose more treble than one: hold the
+                    // historical floor rather than brightening.
+                    out.apertureCutoff = 0.16f;
                 }
             }
         }

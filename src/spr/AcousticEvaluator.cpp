@@ -529,10 +529,13 @@ DirectOcclusionResult AcousticEvaluator::evaluateDirectOcclusion(
     // Staged conservative integration: a complete thickness estimate may only
     // increase obstruction on an already-blocked centerline. It never creates a
     // new wet path or makes a blocked source louder. If the probe cannot finish
-    // within eight additional casts, retain the existing occlusion unchanged.
-    // The opt-in is internal and remains false in normal launcher configurations.
+    // within sixteen additional casts (Phase 2: up to 16-block-thick terrain
+    // instead of 8; charges the shared SourceRayBudget like every other cast,
+    // and a starved source is deferred whole), retain the existing occlusion
+    // unchanged. The opt-in is internal and remains false in normal launcher
+    // configurations.
     if (c.experimentalPermeation && occlusion > 1.0e-6) {
-        const auto permeation = measureVoxelPermeation(world, in.source, in.listener, 8);
+        const auto permeation = measureVoxelPermeation(world, in.source, in.listener, 16);
         out.rayCount += permeation.casts;
         if (permeation.complete && std::isfinite(permeation.weightedDistance)) {
             occlusion = std::max(occlusion, std::min(permeation.weightedDistance,
