@@ -190,12 +190,13 @@ jobs:
             "newer-support/${ns_zip}" > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
-          python3 - "$ver" "$ns_ver" "$og_pack" "${{ github.repository }}" <<'PY'
+          python3 - "$ver" "$ns_ver" "$og_pack" "$ns_pack" "${{ github.repository }}" <<'PY'
           import base64, json, pathlib, subprocess, sys
-          ver, ns_ver, og_pack, repo = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+          ver, ns_ver, og_pack, ns_pack, repo = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
           items = [
               ("libSPZR.so", pathlib.Path("dist/libSPZR.so")),
               (og_pack, pathlib.Path("dist") / og_pack),
+              (ns_pack, pathlib.Path("dist/newer-support") / ns_pack),
               ("elf-report.txt", pathlib.Path("dist/elf-report.txt")),
               ("SHA256SUMS.txt", pathlib.Path("dist/SHA256SUMS.txt")),
           ]
