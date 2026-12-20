@@ -27,6 +27,7 @@ FeatureSnapshot FeatureState::get() const noexcept {
             hrtf_.load(std::memory_order_relaxed),
             static_cast<ReverbType>(reverbType_.load(std::memory_order_relaxed)),
             soundVisualization_.load(std::memory_order_relaxed),
+            voxelShapes_.load(std::memory_order_relaxed),
             static_cast<spr::RayPreset>(rayPreset_.load(std::memory_order_relaxed)),
             {basicRays_.load(std::memory_order_relaxed), directionalRays_.load(std::memory_order_relaxed), primaryRays_.load(std::memory_order_relaxed), occlusionRays_.load(std::memory_order_relaxed)}};
 }
@@ -57,6 +58,9 @@ void FeatureState::setReverbType(ReverbType value) noexcept {
 }
 void FeatureState::setSoundVisualization(bool value) noexcept {
     soundVisualization_.store(value, std::memory_order_relaxed);
+}
+void FeatureState::setVoxelShapes(bool value) noexcept {
+    voxelShapes_.store(value, std::memory_order_relaxed);
 }
 void FeatureState::setRayPreset(spr::RayPreset preset) noexcept {
     const auto n = static_cast<unsigned>(preset);

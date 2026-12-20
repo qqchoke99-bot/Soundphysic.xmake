@@ -53,9 +53,10 @@ void saveRtAudioSettings() noexcept {
         const auto temporary = g_rtAudioSettingsPath + ".tmp";
         auto* file = std::fopen(temporary.c_str(), "w");
         if (!file) { SPZR_LOGW("RT Audio settings could not be opened for writing"); return; }
-        const int written = std::fprintf(file, "SPZR_RT_AUDIO 2 %u %u\n",
+        const int written = std::fprintf(file, "SPZR_RT_AUDIO 3 %u %u %u\n",
             static_cast<unsigned>(snapshot.reverbType),
-            snapshot.soundVisualization ? 1u : 0u);
+            snapshot.soundVisualization ? 1u : 0u,
+            snapshot.voxelShapes ? 1u : 0u);
         const int closed = std::fclose(file);
         if (written < 0 || closed != 0 ||
             std::rename(temporary.c_str(), g_rtAudioSettingsPath.c_str()) != 0) {
@@ -328,6 +329,23 @@ void applyRtAudioConfig(std::string_view key, std::string_view text) {
                   value != 0 ? "On" : "Off");
         return;
     }
+    if (name == "voxelShapes") {
+        if (numeric) {
+            if (value > 1) return;
+        } else if (text == "On") {
+            value = 1;
+        } else if (text == "Off") {
+            value = 0;
+        } else {
+            SPZR_LOGW("RT Audio config: ignoring unrecognized voxelShapes value '{}'", text);
+            return;
+        }
+        state.setVoxelShapes(value != 0);
+        saveRtAudioSettings();
+        SPZR_LOGI("feature config: {}.voxelShapes = {}", kRtAudioId,
+                  value != 0 ? "On" : "Off");
+        return;
+    }
     if (!key.empty()) {
         SPZR_LOGW("RT Audio config: ignoring unknown key '{}'", key);
     }
@@ -386,29 +404,34 @@ std::string rtAudioSchema() {
     const auto snapshot = sprbedrock::bedrock::FeatureState::instance().get();
     const unsigned type = static_cast<unsigned>(snapshot.reverbType);
     const unsigned viz = snapshot.soundVisualization ? 1u : 0u;
+    const unsigned shapes = snapshot.voxelShapes ? 1u : 0u;
     std::string result =
-        R"json({"version":2,"default_category":"quality","categories":[)"
-        R"json({"id":"quality","title":"RT Audio (Beta)"}],"nodes":[)";
+        R"json({"version":2,"default_category":"quality","categories":[)json"
+        R"json({"id":"quality","title":"RT Audio (Beta)"}],"nodes":[)json";
     result +=
-        R"json({"id":"reverbType","key":"reverbType","title":"Reverb type",)"
-        R"json("description":"Legacy Reverb keeps the baseline SPR room voicing (bit-identical to the shipped mix). ")"
-        R"json("Modern Reverb runs the SPP room probe and shapes the early-reflection cluster, late delay, ")"
-        R"json("gain and size from its measured early/late returns. Applies only while RT Audio (Beta) is on.",)"
+        R"json({"id":"reverbType","key":"reverbType","title":"Reverb type",)json"
+        R"json("description":"Legacy Reverb keeps the baseline SPR room voicing (bit-identical to the shipped mix). )json"
+        R"json(Modern Reverb runs the SPP room probe and shapes the early-reflection cluster, late delay, )json"
+        R"json(gain and size from its measured early/late returns. Applies only while RT Audio (Beta) is on.",)json"
         R"json("category":"quality","type":"choice","style":"dropdown","default_value":"0","current_value":")json";
     result += std::to_string(type);
     result +=
-        R"json(","options":[{"value":"0","label":"Legacy Reverb"},)"
+        R"json(","options":[{"value":"0","label":"Legacy Reverb"},)json"
         R"json({"value":"1","label":"Modern Reverb"}]})json";
     result +=
-        R"json(,{"id":"soundViz","key":"soundViz","title":"Sound visualization",)"
-        R"json("description":"Accessibility: casts rays outward from audible sounds and marks the surfaces they strike. ")"
-        R"json("Dot size scales with loudness; dot class follows the sound name (mob, block, ambient, music). ")"
-        R"json("Dots are written to the diagnostic log; on-screen drawing needs a future render hook.",)"
+        R"json(,{"id":"soundViz","key":"soundViz","title":"Sound visualization",)json"
+        R"json("description":"Accessibility: casts rays outward from audible sounds and marks the surfaces they strike. )json"
+        R"json(Dot size scales with loudness; dot class follows the sound name (mob, block, ambient, music). )json"
+        R"json(Dots are written to the diagnostic log; on-screen drawing needs a future render hook.",)json"
         R"json("category":"quality","type":"choice","style":"dropdown","default_value":"0","current_value":")json";
     result += std::to_string(viz);
     result +=
-        R"json(","options":[{"value":"0","label":"Off"},)"
+        R"json(","options":[{"value":"0","label":"Off"},)json"
         R"json({"value":"1","label":"On"}]})json";
+    result +=
+        R"json(,{"id":"voxelShapes","key":"voxelShapes","title":"Voxel shapes","description":"Precise per-block collision shapes (doors, slabs, stairs, fences) for occlusion and room probes. Off skips the game's shape collector for speed; blocks then use the simple solid check (doors count as open, partial blocks lose their precise outline).","category":"quality","type":"choice","style":"dropdown","default_value":"1","current_value":")json";
+    result += std::to_string(shapes);
+    result += R"json(","options":[{"value":"0","label":"Off"},{"value":"1","label":"On"}]})json";
     result += "]}";
     return result;
 }
@@ -573,6 +596,7 @@ abi::ModuleInfo buildCard(const CardSpec& spec) {
         const std::string savedType =
             std::to_string(static_cast<unsigned>(saved.reverbType));
         const std::string savedViz = saved.soundVisualization ? "1" : "0";
+        const std::string savedShapes = saved.voxelShapes ? "1" : "0";
         abi::ConfigEntry e;
         e.key = "reverbType";
         e.displayName = "Reverb type: 0 Legacy Reverb / 1 Modern Reverb";
@@ -589,6 +613,14 @@ abi::ModuleInfo buildCard(const CardSpec& spec) {
         viz.minValue = "0";
         viz.maxValue = "1";
         info.configs.push_back(std::move(viz));
+        abi::ConfigEntry shapes;
+        shapes.key = "voxelShapes";
+        shapes.displayName = "Voxel shapes: 0 Off / 1 On (precise doors, slabs, stairs)";
+        shapes.type = abi::ConfigType::SliderInt;
+        shapes.defaultValue = savedShapes;
+        shapes.minValue = "0";
+        shapes.maxValue = "1";
+        info.configs.push_back(std::move(shapes));
         info.onConfigChanged = [](std::string_view, std::string_view key,
                                   std::string_view value) {
             applyRtAudioConfig(key, value);
@@ -631,12 +663,25 @@ void setRayMasterDirectory(std::string_view directory) noexcept {
                               g_rtAudioSettingsPath);
                 }
                 if (rtFile) {
-                    unsigned version = 0, reverbType = 0, soundViz = 0;
+                    unsigned version = 0, reverbType = 0, soundViz = 0, shapes = 1;
                     const int rtFields = std::fscanf(
-                        rtFile, "SPZR_RT_AUDIO %u %u %u", &version, &reverbType, &soundViz);
+                        rtFile, "SPZR_RT_AUDIO %u %u %u %u", &version, &reverbType,
+                        &soundViz, &shapes);
                     std::fclose(rtFile);
                     auto& state = sprbedrock::bedrock::FeatureState::instance();
-                    if (rtFields == 3 && version == 2 && reverbType <= 1 && soundViz <= 1) {
+                    if (rtFields == 4 && version == 3 && reverbType <= 1 &&
+                        soundViz <= 1 && shapes <= 1) {
+                        state.setReverbType(
+                            static_cast<sprbedrock::bedrock::ReverbType>(reverbType));
+                        state.setSoundVisualization(soundViz != 0);
+                        state.setVoxelShapes(shapes != 0);
+                        SPZR_LOGI(
+                            "RT Audio settings restored: reverbType={} ({}) soundViz={} voxelShapes={}",
+                            reverbType, reverbType == 0 ? "Legacy" : "Modern",
+                            soundViz != 0 ? "On" : "Off",
+                            shapes != 0 ? "On" : "Off");
+                    } else if (rtFields == 3 && version == 2 && reverbType <= 1 && soundViz <= 1) {
+                        // Version 2 files predate the voxel-shapes bit (default On).
                         state.setReverbType(
                             static_cast<sprbedrock::bedrock::ReverbType>(reverbType));
                         state.setSoundVisualization(soundViz != 0);

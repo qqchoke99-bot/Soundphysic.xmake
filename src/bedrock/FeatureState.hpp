@@ -36,6 +36,12 @@ struct FeatureSnapshot {
     // Accessibility sound visualization: ray-traced dots where audible sounds
     // strike surfaces (size = loudness, class = sound type). Off by default.
     bool soundVisualization = false;
+    // Precise per-block collision shapes (doors, slabs, stairs, fences) for
+    // occlusion and room probes. On = query the game's shape collector; Off =
+    // skip the collector entirely and fall back to the simple solid check -
+    // faster, but partial blocks are approximated (doors read as open,
+    // slabs/stairs as full blocks). Persisted with the RT Audio settings.
+    bool voxelShapes = true;
     spr::RayPreset rayPreset = spr::RayPreset::Default;
     spr::RayCounts customRayCounts{};
     spr::RayCounts effectiveRayCounts() const noexcept { return spr::rayCountsForPreset(rayPreset, customRayCounts); }
@@ -63,6 +69,13 @@ public:
     void setHrtf(bool value) noexcept;
     void setReverbType(ReverbType value) noexcept;
     void setSoundVisualization(bool value) noexcept;
+    void setVoxelShapes(bool value) noexcept;
+    // Single-field read for the per-cell shape query path: building a full
+    // snapshot there would load every feature atomic thousands of times per
+    // frame for one boolean.
+    bool voxelShapesEnabled() const noexcept {
+        return voxelShapes_.load(std::memory_order_relaxed);
+    }
     void setRayPreset(spr::RayPreset preset) noexcept;
     void setCustomRayCounts(spr::RayCounts counts) noexcept;
 
@@ -78,6 +91,7 @@ private:
     std::atomic<bool> hrtf_{false};
     std::atomic<unsigned> reverbType_{0}; // ReverbType, 0 = Legacy
     std::atomic<bool> soundVisualization_{false};
+    std::atomic<bool> voxelShapes_{true};
     std::atomic<unsigned> rayPreset_{0};
     std::atomic<unsigned> basicRays_{32};
     std::atomic<unsigned> directionalRays_{90};

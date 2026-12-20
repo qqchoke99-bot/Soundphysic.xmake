@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only AND MIT
 #include "bedrock/BedrockBlockWorld.hpp"
+#include "bedrock/FeatureState.hpp"
 #include "bedrock/ShapeProviderStats.hpp"
 
 #include "spr/BlockMaterials.hpp"
@@ -267,7 +268,13 @@ bool BedrockBlockWorld::fetchShapeBoxes(void* region, const std::int32_t* pos,
                                         std::size_t* count) const noexcept {
     if (count) *count = 0;
     if (!region || !pos || !out || !count || cap == 0) return false;
-    const auto fn = shapeFunction_.load(std::memory_order_acquire);
+    // Voxel-shapes switch (RT Audio card): Off makes every query behave as if
+    // no shape provider were bound - the game's collector is never entered and
+    // the DDA falls back to the cheap solid check (doors read as open,
+    // slabs/stairs as full blocks).
+    const auto fn = FeatureState::instance().voxelShapesEnabled()
+        ? shapeFunction_.load(std::memory_order_acquire)
+        : nullptr;
     if (!fn || !onGameThread()) return false;
     // Direct-mapped shape-box cache in front of the game collector. Rays
     // re-cross the same cells constantly - 400 room rays share their first
@@ -386,7 +393,11 @@ spr::RayHit BedrockBlockWorld::raycast(spr::Vec3 from, spr::Vec3 to,
         }
         bool shapeKnown = false;
         if ((!ignore || !same(cell, *ignore)) && validBlockPosition(cell)) {
-            const auto shapeFn = shapeFunction_.load(std::memory_order_acquire);
+            // Gated like fetchShapeBoxes: voxel-shapes Off makes the provider
+            // read as unbound, so cells count as noProvider and use solidAt.
+            const auto shapeFn = FeatureState::instance().voxelShapesEnabled()
+                ? shapeFunction_.load(std::memory_order_acquire)
+                : nullptr;
             void* region = region_.load(std::memory_order_acquire);
             if (shapeFn && region) {
                 std::array<spr::VoxelBox, 8> boxes{};
