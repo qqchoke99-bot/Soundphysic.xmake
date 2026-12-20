@@ -25,9 +25,7 @@
 #include "spr/EnvironmentRaycaster.hpp"
 #include "spr/SoundPhysicsConfig.hpp"
 #include "spr/ChordMeanFreePath.hpp"
-#ifdef SPZR_HOST_TEST
-#include <cstdio>
-#endif
+#include "spzr/Log.hpp"
 #include "spr/SppRoomMeasurement.hpp"
 
 #include <algorithm>
@@ -239,17 +237,19 @@ private:
         out.directionalPrimaryRays = directional;
         out.reflectionPrimaryRays = primary;
 
-#ifdef SPZR_HOST_TEST
-        // Host-only: name the withdraw reason so budget-vs-sanity regressions
-        // are visible in test logs (never compiled into the device build).
+        // Rate-limited withdraw reason: a room that never publishes must
+        // name why - on device and in host test logs alike. Every 8th
+        // withdraw (4 s at the 500 ms cadence) keeps a dead room visible
+        // without flooding logcat.
         const auto dbgWithdraw = [&](const char* stage) {
-            std::printf("[room-ctrl] withdraw@%s casts=%u exhausted=%d basic=%u dir=%u\n",
-                        stage, budget.casts(), budget.exhausted() ? 1 : 0,
-                        basic, directional);
+            static std::uint32_t s_withdrawLogs = 0;
+            if ((s_withdrawLogs++ % 8u) == 0u) {
+                SPZR_LOGW("room withdraw: {} casts={} exhausted={} level={}",
+                          stage, budget.casts(),
+                          budget.exhausted() ? 1 : 0,
+                          adaptiveRayBudget_.level());
+            }
         };
-#else
-        const auto dbgWithdraw = [](const char*) {};
-#endif
 
         // 1. Spherical environment probe, capped to reserve rays for other stages.
         RaycastSettings raySettings{};

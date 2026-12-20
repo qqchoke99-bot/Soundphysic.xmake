@@ -1501,6 +1501,14 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
                 // untouched and promote it in the next update's priority order
                 // (bounded boost, so audibility reasserts afterwards).
                 if (slot.budgetDeferrals < 8) ++slot.budgetDeferrals;
+                if (slot.budgetDeferrals == 8) {
+                    static double s_lastDeferLog = -1.0;
+                    if (nowSec - s_lastDeferLog >= 5.0) {
+                        SPZR_LOGW("occlusion: a source deferred 8x straight - "
+                                  "budget is starving sources before they update");
+                        s_lastDeferLog = nowSec;
+                    }
+                }
                 continue;
             }
             slot.budgetDeferrals = 0;

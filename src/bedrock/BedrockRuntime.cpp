@@ -2146,6 +2146,21 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                 audio::FmodMasterEfxBridge::clearAcoustics();
                 audio::FmodMasterEfxBridge::tick(
                     fmodSystem, features.reverb, features.echo, 0.0f);
+                // A room that never establishes is silent reverb+echo; name
+                // the consumer switches and world state every 5 s so a dead
+                // room comes with its reason instead of a shrug.
+                static double s_lastNoRoomLog = -1.0;
+                if (nowSeconds - s_lastNoRoomLog >= 5.0) {
+                    SPZR_LOGW(
+                        "room: no valid measurement yet (reverb={} echo={} "
+                        "rtAudio={} reverbType={} worldAvail={} pos={})",
+                        features.reverb ? 1 : 0, features.echo ? 1 : 0,
+                        roomFeatures.rtAudio ? 1 : 0,
+                        roomFeatures.reverbType == ReverbType::Modern ? "Modern"
+                                                                      : "Legacy",
+                        world_.available() ? 1 : 0, havePosition ? 1 : 0);
+                    s_lastNoRoomLog = nowSeconds;
+                }
             }
         } else {
             // Reverb type (RT Audio card): Modern drives the EAX early-reflection
@@ -2201,6 +2216,18 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
             g_publishedRoomAcoustics = snap.acoustics;
             havePublishedRoom_ = true;
             lastPublishedWet_ = snap.environmentWet;
+            // Periodic publish proof: Modern reverb needs rtAudio+Modern,
+            // authorization and a positive decay; this line shows all of it.
+            static double s_lastRoomLog = -1.0;
+            if (nowSeconds - s_lastRoomLog >= 10.0) {
+                SPZR_LOGW(
+                    "room publish: wet={:.2f} decay={:.2f} auth={} modern={} "
+                    "rtAudio={} sppValid={}",
+                    snap.environmentWet, snap.decaySeconds,
+                    snap.reverbAuthorized ? 1 : 0, modernReverb ? 1 : 0,
+                    roomFeatures.rtAudio ? 1 : 0, snap.spp.valid ? 1 : 0);
+                s_lastRoomLog = nowSeconds;
+            }
             audio::FmodChannelTap::forEachActiveChannel(&publishRoomToChannel);
             audio::FmodMasterEfxBridge::tick(
                 fmodSystem, features.reverb, features.echo, snap.environmentWet);
