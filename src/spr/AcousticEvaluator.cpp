@@ -63,7 +63,7 @@ double runOcclusion(const IBlockWorld& world, const SoundPhysicsConfig& c,
         last = hit.block;
         origin = hit.point + rayStep;
         float material = std::max(0.0f, profile.absorption);
-        if (!world.sturdyFace(hit.block, hit.normal)) {
+        if (!world.sturdyFace(hit.block, hit.normal) && !profile.sealed) {
             material *= c.nonFullBlockOcclusionFactor;
         }
         accumulated += material;
@@ -496,7 +496,7 @@ DirectOcclusionResult AcousticEvaluator::evaluateDirectOcclusion(
                     (to - hit.point).lengthSquared() <= 1.25;
                 if (isListenerCell) continue;
                 float material = std::max(0.0f, profile.absorption);
-                if (!world.sturdyFace(hit.block, hit.normal)) {
+                if (!world.sturdyFace(hit.block, hit.normal) && !profile.sealed) {
                     material *= c.nonFullBlockOcclusionFactor;
                 }
                 accumulated += material;

@@ -43,6 +43,11 @@ struct MaterialAcoustics {
     bool diffuse = false;
     // Fluid or fluid-like: used for the underwater filter and for skipping occlusion.
     bool fluid = false;
+    // Direct-occlusion ray hits only: the struck face fully fills the cell
+    // cross-section (e.g. a closed door panel), so the non-full-block leak
+    // factor must not shrink this absorption. Reverb probes never set it -
+    // they query through acousticsAt(), which keeps the plain profile.
+    bool sealed = false;
 };
 
 // Upstream's defaults, used when a material cannot be identified.
@@ -213,6 +218,27 @@ inline bool blockAcoustics(std::string_view identifier, MaterialAcoustics* out) 
     }
     *out = MaterialAcoustics{kDefaultReflectivity, kDefaultAbsorption, false, false};
     return false;
+}
+
+// Door/trapdoor block IDs, vanilla namespace only. Doors are non-solid voxels
+// with a thin collision panel: they match no BAR row, and the solid fallback
+// rejects them too, so a direct-occlusion ray that hits a closed panel would
+// otherwise read absorption 0 and pass sound straight through (device log:
+// wooden_door -> unknown-nonsolid, absorption=0.00). Callers build the ray-hit
+// seal profile from this gate; foreign namespaces keep the generic path.
+inline bool doorBlockId(std::string_view identifier) noexcept {
+    constexpr std::string_view vanilla = "minecraft:";
+    if (identifier.starts_with(vanilla)) {
+        identifier.remove_prefix(vanilla.size());
+    } else if (identifier.find(':') != std::string_view::npos) {
+        return false;
+    }
+    constexpr std::string_view doorSuffix = "_door";
+    constexpr std::string_view trapdoorSuffix = "_trapdoor";
+    return (identifier.size() > doorSuffix.size() &&
+            identifier.ends_with(doorSuffix)) ||
+           (identifier.size() > trapdoorSuffix.size() &&
+            identifier.ends_with(trapdoorSuffix));
 }
 
 // Looks up a material by sound-type name (upstream's key). The reflectivity table is

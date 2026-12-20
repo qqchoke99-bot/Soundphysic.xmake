@@ -14,6 +14,7 @@ using sprbedrock::spr::kDefaultAbsorption;
 using sprbedrock::spr::kDefaultReflectivity;
 using sprbedrock::spr::materialAcoustics;
 using sprbedrock::spr::blockAcoustics;
+using sprbedrock::spr::doorBlockId;
 
 namespace {
 
@@ -124,6 +125,18 @@ int main() {
     // "unknown" rather than silently matching the wrong row.
     MaterialAcoustics upper;
     expect(!materialAcoustics("STONE", &upper), "lookup is exact, not case-folded");
+
+    // Doors are non-solid voxels: the occlusion ray gates their seal profile
+    // on this id check, so vanilla doors/trapdoors must match while foreign
+    // namespaces and ordinary blocks must not.
+    expect(doorBlockId("minecraft:wooden_door"), "wooden_door is a door id");
+    expect(doorBlockId("minecraft:iron_door"), "iron_door is a door id");
+    expect(doorBlockId("minecraft:spruce_trapdoor"), "spruce_trapdoor is a door id");
+    expect(!doorBlockId("example:wooden_door"),
+           "foreign-namespace doors do not match the vanilla gate");
+    expect(!doorBlockId("minecraft:stone"), "stone is not a door id");
+    expect(!MaterialAcoustics{}.sealed,
+           "profiles are not sealed unless the struck face fills the cell");
 
     if (failures == 0) std::printf("[materials] upstream tables ported faithfully\n");
     return failures == 0 ? 0 : 1;

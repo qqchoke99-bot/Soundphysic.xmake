@@ -37,6 +37,61 @@ bool validBlockPosition(spr::BlockPos block) noexcept {
            std::abs(static_cast<long long>(block.z)) <= 30'000'000LL;
 }
 
+// Door seal probe for a ray that already hit the door's collision panel:
+// re-fetch the cell's shape boxes (the same query the raycast used), reproduce
+// the hit, and report whether the struck face fills the cell cross-section. A
+// closed panel's broad face fills it (full seal, no leak factor); an open
+// panel's thin edge does not (the non-full-block leak factor applies). Anything
+// unreadable fails closed to a full seal - an unknown shape must not become a
+// transparent door.
+bool doorFaceSeals(BedrockBlockWorld::ShapeFn shapeFn, void* region,
+                   spr::BlockPos block, spr::Vec3 rayFrom, spr::Vec3 rayTo) noexcept {
+    if (!shapeFn || !region) return true;
+    std::array<spr::VoxelBox, 8> boxes{};
+    std::size_t count = 0;
+    const std::int32_t pos[3] = {block.x, block.y, block.z};
+    if (!shapeFn(region, pos, boxes.data(), boxes.size(), &count) ||
+        count == 0 || count > boxes.size()) {
+        return true;
+    }
+    const spr::Vec3 offset{static_cast<double>(block.x), static_cast<double>(block.y),
+                           static_cast<double>(block.z)};
+    double nearest = 2.0;
+    std::size_t nearestIdx = 0;
+    spr::Vec3 nearestNormal{};
+    bool found = false;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& b = boxes[i];
+        const auto axis = [](double lo, double hi) noexcept {
+            return std::isfinite(lo) && std::isfinite(hi) && lo >= 0 && hi <= 1 && lo < hi;
+        };
+        if (!axis(b.min.x, b.max.x) || !axis(b.min.y, b.max.y) ||
+            !axis(b.min.z, b.max.z)) {
+            return true; // corrupt collector output -> fail closed
+        }
+        const spr::VoxelBox worldBox{b.min + offset, b.max + offset};
+        const auto hit = spr::intersectVoxelBox(rayFrom, rayTo, worldBox);
+        if (hit.hit && hit.fraction < nearest) {
+            nearest = hit.fraction;
+            nearestIdx = i;
+            nearestNormal = hit.normal;
+            found = true;
+        }
+    }
+    if (!found || nearestNormal.lengthSquared() < 0.25) return true;
+    const auto fills = [](double lo, double hi) noexcept {
+        return lo <= 1.0e-4 && hi >= 1.0 - 1.0e-4;
+    };
+    const auto& b = boxes[nearestIdx];
+    if (std::abs(nearestNormal.x) > 0.5) {
+        return fills(b.min.y, b.max.y) && fills(b.min.z, b.max.z);
+    }
+    if (std::abs(nearestNormal.y) > 0.5) {
+        return fills(b.min.x, b.max.x) && fills(b.min.z, b.max.z);
+    }
+    return fills(b.min.x, b.max.x) && fills(b.min.y, b.max.y);
+}
+
 } // namespace
 
 void BedrockBlockWorld::bind(void* region, SolidFn solidFunction,
@@ -388,6 +443,25 @@ spr::MaterialAcoustics BedrockBlockWorld::acousticsAtImpl(
                     identifier.data(), static_cast<std::size_t>(terminator - identifier.data()));
                 spr::MaterialAcoustics profile{};
                 if (spr::blockAcoustics(resolvedId, &profile)) {
+                    logRay("matched", resolvedId, profile);
+                    return profile;
+                }
+                // Direct-occlusion ray hits on doors: doors are non-solid
+                // voxels, so the material table above misses and the solid
+                // fallback below returns an empty profile - a closed panel
+                // would pass sound straight through (device log: wooden_door
+                // -> unknown-nonsolid, absorption=0.00). Give the hit the full
+                // door absorption; `sealed` records whether the struck face
+                // fills the cell so a clipped open-panel edge keeps the
+                // non-full-block leak factor. rayHit-only: reverb probes query
+                // through acousticsAt() and must keep the empty profile, and
+                // reflectivity stays 0 so echo/reverb energy is untouched.
+                if (rayHit && spr::doorBlockId(resolvedId)) {
+                    profile = spr::MaterialAcoustics{
+                        0.0f, spr::kDefaultAbsorption, false, false};
+                    profile.sealed = doorFaceSeals(
+                        shapeFunction_.load(std::memory_order_acquire), region,
+                        block, rayFrom, rayTo);
                     logRay("matched", resolvedId, profile);
                     return profile;
                 }

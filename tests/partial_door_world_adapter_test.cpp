@@ -4,6 +4,7 @@
 #include "spr/WetOcclusion.hpp"
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <thread>
 using namespace sprbedrock;
 namespace {
@@ -11,6 +12,14 @@ struct World { bool open = false; bool invalid = false; };
 bool solid(void*, const std::int32_t* p) {
     // Wall at x=0, with a two-block door at z=0, y=0..1.
     return p[0] == 0 && p[1] >= 0 && p[1] <= 2 && p[2] >= -1 && p[2] <= 1;
+}
+bool identity(void*, const std::int32_t* p, char* out, std::size_t n) {
+    // Door cells report a vanilla wooden-door id; everything else stays unknown.
+    if (!(p[0] == 0 && p[2] == 0 && p[1] >= 0 && p[1] <= 1)) return false;
+    constexpr char kDoor[] = "minecraft:wooden_door";
+    if (n <= sizeof(kDoor)) return false;
+    std::memcpy(out, kDoor, sizeof(kDoor));
+    return true;
 }
 bool shape(void* raw, const std::int32_t* p, spr::VoxelBox* boxes,
            std::size_t capacity, std::size_t* count) {
@@ -26,7 +35,7 @@ bool shape(void* raw, const std::int32_t* p, spr::VoxelBox* boxes,
 }
 int main() {
     World region; bedrock::BedrockBlockWorld world;
-    world.bind(&region, solid, std::this_thread::get_id(), 0.75f);
+    world.bind(&region, solid, std::this_thread::get_id(), 0.75f, identity);
     world.setVerifiedShapeProvider(shape);
     int failures = 0;
     auto check = [&](bool b, const char* msg) { if (!b) { ++failures; std::fprintf(stderr,"FAIL: %s\n",msg); } };
@@ -42,6 +51,22 @@ int main() {
     check(world.raycast({-1,0.5,1.5},{2,0.5,1.5},nullptr).hit, "adjacent wall remains solid");
     region.invalid = true; world.beginQueryFrame();
     check(world.raycast({-1,0.5,0.5},{2,0.5,0.5},nullptr).hit, "bad shape falls back to full cube");
+
+    // Door seal material: a ray hit on the door panel must read full absorption,
+    // the struck face decides `sealed` (broad face seals so the leak factor is
+    // skipped; a clipped thin edge keeps it), and the reverb query path
+    // acousticsAt() must keep the pre-existing empty profile.
+    region.invalid = false; region.open = false; world.beginQueryFrame();
+    const auto closedDoor = world.acousticsAtRayHit({0,0,0}, {-1,0.5,0.5}, {2,0.5,0.5});
+    check(closedDoor.absorption == 1.0f && closedDoor.sealed,
+          "closed door ray hit reads full sealed absorption");
+    const auto reverbSide = world.acousticsAt({0,0,0});
+    check(!reverbSide.sealed,
+          "reverb query never takes the ray-hit seal branch");
+    region.open = true; world.beginQueryFrame();
+    const auto edgeDoor = world.acousticsAtRayHit({0,0,0}, {-1,0.5,0.05}, {2,0.5,0.05});
+    check(edgeDoor.absorption == 1.0f && !edgeDoor.sealed,
+          "open door edge hit keeps the non-full-block leak factor");
     spr::AcousticResult room{}; room.evaluated = true; room.sendGain = {0.8f,0.6f,0.4f,0.2f};
     room.echoSendGain = 0.4f; room.rtEarlySendGain = 0.1f;
     auto muted = spr::occludeWetSends(room,0,0);
