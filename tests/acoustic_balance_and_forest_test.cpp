@@ -431,8 +431,10 @@ void testReverbVsEchoBalance24kHz() {
         alFilterf(mute, AL_LOWPASS_GAINHF, 0.0f);
 
         AcousticResult a = snap.acoustics;
+        // Mirrors FmodMasterEfxBridge's reverbMix (0.38 + 0.45 * wet): the raw
+        // wet path must stay strictly passive (Ewet/Edry < 1.00) in the big cave.
         const float revMix = (revOn && snap.environmentWet > 0.0f)
-            ? std::clamp(0.38f + 0.50f * snap.environmentWet, 0.0f, 0.88f)
+            ? std::clamp(0.38f + 0.45f * snap.environmentWet, 0.0f, 0.88f)
             : 0.0f;
         for (float& g : a.sendGain) g = revOn ? std::clamp(g * revMix, 0.0f, 1.0f) : 0.0f;
         a.echoSendGain = echoOn ? a.echoSendGain : 0.0f;

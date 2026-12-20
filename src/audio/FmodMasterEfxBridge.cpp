@@ -440,8 +440,11 @@ void workerLoop() noexcept {
         const float baseWet = std::isfinite(rawWet) ? std::clamp(rawWet, 0.0f, 0.85f) : 0.0f;
         // Balanced wet scaling: audible, natural spatial bloom across houses and caves
         // without pushing overall game audio volume up inside large resonant caverns.
+        // The 0.45 slope keeps the raw wet path strictly passive (wet burst energy
+        // stays below the dry burst: the big-cave Ewet/Edry check sits under 1.00
+        // with margin instead of riding the unity line).
         const float reverbMix =
-            baseWet > 1.0e-5f ? std::clamp(0.38f + 0.50f * baseWet, 0.0f, 0.88f) : 0.0f;
+            baseWet > 1.0e-5f ? std::clamp(0.38f + 0.45f * baseWet, 0.0f, 0.88f) : 0.0f;
 
         const bool reverbAllowed =
             !uiGated && valid && reverbOn && baseWet > 1.0e-5f && reverbEnergy > 1.0e-5f;
