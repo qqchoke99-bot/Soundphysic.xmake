@@ -123,10 +123,11 @@ void BedrockBlockWorld::beginQueryFrame() noexcept {
         const auto calls = stats::calls.load(std::memory_order_relaxed);
         const auto ok = stats::ok.load(std::memory_order_relaxed);
         SPZR_LOGI(
-            "shape provider: calls={} ok={} empty={} partial={} fail={} noProvider={} "
+            "shape provider: calls={} ok={} empty={} full={} partial={} fail={} noProvider={} "
             "hits shape={} solid={} failStages[gate={} getter={} legacy={} vtable={} "
             "collector={} vector={} clip={}]",
             calls, ok, stats::empty.load(std::memory_order_relaxed),
+            stats::full.load(std::memory_order_relaxed),
             stats::partial.load(std::memory_order_relaxed), calls - ok,
             stats::noProvider.load(std::memory_order_relaxed),
             stats::shapeHits.load(std::memory_order_relaxed),

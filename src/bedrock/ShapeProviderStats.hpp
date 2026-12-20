@@ -42,7 +42,8 @@ inline constexpr std::size_t kStageCount =
 inline std::atomic<std::uint64_t> calls{0};    // provider invocations
 inline std::atomic<std::uint64_t> ok{0};       // returned true (shape known)
 inline std::atomic<std::uint64_t> empty{0};    // true with count==0 (air)
-inline std::atomic<std::uint64_t> partial{0};  // true with 1..7 boxes (doors/slabs)
+inline std::atomic<std::uint64_t> full{0};     // one [0,1]^3 box (solid voxel)
+inline std::atomic<std::uint64_t> partial{0};  // true with non-full boxes (doors/slabs)
 // Per-stage rejection counts (index = Stage).
 inline std::atomic<std::uint64_t> stageFails[kStageCount] = {};
 // Bitmask of stages that have already logged their first failure (once each).

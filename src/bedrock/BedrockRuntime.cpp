@@ -551,13 +551,29 @@ bool copyBlockShape2662(void* region, const std::int32_t* position,
     if (boxesFound == 0) {
         stats::empty.fetch_add(1, std::memory_order_relaxed);
     } else if (boxesFound < capacity) {
-        // Fewer boxes than the query capacity means partial-block geometry
-        // (doors, slabs, stairs) actually flowed through the collector.
-        stats::partial.fetch_add(1, std::memory_order_relaxed);
-        if (stats::partial.load(std::memory_order_relaxed) <= 3) {
-            SPZR_LOGI("collision-shape provider: partial shape at pos=({},{},{}) "
-                      "boxes={} (door/slab/stair geometry flowing)",
-                      position[0], position[1], position[2], boxesFound);
+        // Every solid voxel also returns a single box (the full cube), so count
+        // those separately: the partial log must carry only real door/slab/stair
+        // geometry or it drowns in stone. Bounds are cell-local [0,1]: a closed
+        // door is thin across the passage, an open door is thin along the hinge
+        // edge - printing them makes open vs closed shape state visible on device.
+        const spr::VoxelBox& first = boxes[0];
+        const bool fullCube = boxesFound == 1 &&
+            first.min.x <= 1.0e-4f && first.min.y <= 1.0e-4f &&
+            first.min.z <= 1.0e-4f &&
+            first.max.x >= 1.0f - 1.0e-4f && first.max.y >= 1.0f - 1.0e-4f &&
+            first.max.z >= 1.0f - 1.0e-4f;
+        if (fullCube) {
+            stats::full.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            stats::partial.fetch_add(1, std::memory_order_relaxed);
+            if (stats::partial.load(std::memory_order_relaxed) <= 12) {
+                SPZR_LOGI("collision-shape provider: partial shape at pos=({},{},{}) "
+                          "boxes={} bounds=({:.2f},{:.2f},{:.2f})..({:.2f},{:.2f},{:.2f}) "
+                          "(door/slab/stair geometry flowing)",
+                          position[0], position[1], position[2], boxesFound,
+                          first.min.x, first.min.y, first.min.z,
+                          first.max.x, first.max.y, first.max.z);
+            }
         }
     }
     return true;
