@@ -65,6 +65,15 @@ public:
     // identity is unavailable; the value comes from spr/BlockMaterials.hpp otherwise.
     float materialOcclusion(spr::BlockPos block) const noexcept;
 
+    // Collision-shape box query with a direct-mapped per-frame cache in front of
+    // the provider. Game-thread only (same contract as solidAt); beginQueryFrame()
+    // bumps the epoch so no cached shape outlives the frame that produced it.
+    // Returns false when no provider is bound, the provider rejects the cell, or
+    // the caller is off the game thread - never a stale hit.
+    bool fetchShapeBoxes(void* region, const std::int32_t* pos,
+                         spr::VoxelBox* out, std::size_t cap,
+                         std::size_t* count) const noexcept;
+
 private:
     spr::MaterialAcoustics acousticsAtImpl(spr::BlockPos block, bool rayHit,
                                            spr::Vec3 rayFrom, spr::Vec3 rayTo) const noexcept;
@@ -81,6 +90,19 @@ private:
     static constexpr std::size_t kSolidCacheSize = 4096;
     mutable std::array<SolidCacheEntry, kSolidCacheSize> solidCache_{};
     std::uint64_t cacheEpoch_ = 0; // accessed exclusively by the game thread
+
+    struct ShapeCacheEntry {
+        spr::BlockPos position{};
+        void* region = nullptr;
+        ShapeFn function = nullptr;
+        std::uint64_t epoch = 0;
+        std::uint32_t count = 0;
+        spr::VoxelBox boxes[8]{};
+    };
+    // 1024 direct-mapped slots (~430 KB): collisions are misses, never false
+    // hits, and one frame's ray set only needs its active cells resident.
+    static constexpr std::size_t kShapeCacheSize = 1024;
+    mutable std::array<ShapeCacheEntry, kShapeCacheSize> shapeCache_{};
     std::atomic<void*> region_{nullptr};
     std::atomic<SolidFn> solidFunction_{nullptr};
     std::atomic<BlockIdentityFn> identityFunction_{nullptr};

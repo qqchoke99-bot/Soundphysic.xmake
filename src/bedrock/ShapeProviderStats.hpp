@@ -53,5 +53,8 @@ inline std::atomic<std::uint32_t> loggedStages{0};
 inline std::atomic<std::uint64_t> noProvider{0};  // cells traversed with no provider bound
 inline std::atomic<std::uint64_t> shapeHits{0};  // hits resolved from collector boxes
 inline std::atomic<std::uint64_t> solidHits{0};  // hits from the full-cube fallback
+// Per-frame shape-box cache hits (fetchShapeBoxes); provider `calls` counts
+// only real collector invocations, so calls+cache = cells actually examined.
+inline std::atomic<std::uint64_t> cacheHits{0};
 
 } // namespace sprbedrock::bedrock::shapestats

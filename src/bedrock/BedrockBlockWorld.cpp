@@ -44,13 +44,13 @@ bool validBlockPosition(spr::BlockPos block) noexcept {
 // panel's thin edge does not (the non-full-block leak factor applies). Anything
 // unreadable fails closed to a full seal - an unknown shape must not become a
 // transparent door.
-bool doorFaceSeals(BedrockBlockWorld::ShapeFn shapeFn, void* region,
+bool doorFaceSeals(const BedrockBlockWorld& world, void* region,
                    spr::BlockPos block, spr::Vec3 rayFrom, spr::Vec3 rayTo) noexcept {
-    if (!shapeFn || !region) return true;
+    if (!region) return true;
     std::array<spr::VoxelBox, 8> boxes{};
     std::size_t count = 0;
     const std::int32_t pos[3] = {block.x, block.y, block.z};
-    if (!shapeFn(region, pos, boxes.data(), boxes.size(), &count) ||
+    if (!world.fetchShapeBoxes(region, pos, boxes.data(), boxes.size(), &count) ||
         count == 0 || count > boxes.size()) {
         return true;
     }
@@ -179,7 +179,7 @@ void BedrockBlockWorld::beginQueryFrame() noexcept {
         const auto ok = stats::ok.load(std::memory_order_relaxed);
         SPZR_LOGI(
             "shape provider: calls={} ok={} empty={} full={} partial={} fail={} noProvider={} "
-            "hits shape={} solid={} failStages[gate={} getter={} legacy={} vtable={} "
+            "hits shape={} solid={} cache={} failStages[gate={} getter={} legacy={} vtable={} "
             "collector={} vector={} clip={}]",
             calls, ok, stats::empty.load(std::memory_order_relaxed),
             stats::full.load(std::memory_order_relaxed),
@@ -187,6 +187,7 @@ void BedrockBlockWorld::beginQueryFrame() noexcept {
             stats::noProvider.load(std::memory_order_relaxed),
             stats::shapeHits.load(std::memory_order_relaxed),
             stats::solidHits.load(std::memory_order_relaxed),
+            stats::cacheHits.load(std::memory_order_relaxed),
             stageFail(stats::Stage::Gate), stageFail(stats::Stage::Getter),
             stageFail(stats::Stage::Legacy), stageFail(stats::Stage::Vtable),
             stageFail(stats::Stage::Collector), stageFail(stats::Stage::Vector),
@@ -251,6 +252,53 @@ bool BedrockBlockWorld::solidAt(spr::BlockPos block) const noexcept {
     return solid;
 }
 
+bool BedrockBlockWorld::fetchShapeBoxes(void* region, const std::int32_t* pos,
+                                        spr::VoxelBox* out, std::size_t cap,
+                                        std::size_t* count) const noexcept {
+    if (count) *count = 0;
+    if (!region || !pos || !out || !count || cap == 0) return false;
+    const auto fn = shapeFunction_.load(std::memory_order_acquire);
+    if (!fn || !onGameThread()) return false;
+    // Direct-mapped per-frame box cache in front of the game collector. Rays
+    // inside one frame re-cross the same cells constantly - 400 room rays
+    // share their first steps, the 20 offset occlusion rays are near-parallel
+    // - and every provider call runs the full collector chain (getter, vtable,
+    // vector alloc/free, clip). On device that is microseconds per cell and
+    // the dominant game-thread cost behind the per-update ray budget.
+    // Collisions are misses, never false hits; beginQueryFrame() bumps
+    // cacheEpoch_ so no shape outlives the frame that produced it (the same
+    // staleness contract as solidCache_). Provider failures are not cached so
+    // the per-stage failure stats stay exact.
+    const auto hash = (static_cast<std::uint32_t>(pos[0]) * 73856093u) ^
+                      (static_cast<std::uint32_t>(pos[1]) * 19349663u) ^
+                      (static_cast<std::uint32_t>(pos[2]) * 83492791u);
+    auto& entry = shapeCache_[hash % kShapeCacheSize];
+    const spr::BlockPos cell{pos[0], pos[1], pos[2]};
+    if (cacheEpoch_ != 0 && entry.epoch == cacheEpoch_ && entry.region == region &&
+        entry.function == fn && same(entry.position, cell)) {
+        if (entry.count <= cap) {
+            for (std::uint32_t i = 0; i < entry.count; ++i) out[i] = entry.boxes[i];
+            *count = entry.count;
+            shapestats::cacheHits.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        // Stored count exceeds this caller's cap: fall through to the provider.
+    }
+    if (!fn(region, pos, out, cap, count) || *count > cap) {
+        *count = 0;
+        return false;
+    }
+    if (cacheEpoch_ != 0 && *count <= 8) {
+        entry.epoch = cacheEpoch_;
+        entry.region = region;
+        entry.function = fn;
+        entry.position = cell;
+        entry.count = static_cast<std::uint32_t>(*count);
+        for (std::uint32_t i = 0; i < entry.count; ++i) entry.boxes[i] = out[i];
+    }
+    return true;
+}
+
 spr::RayHit BedrockBlockWorld::raycast(spr::Vec3 from, spr::Vec3 to,
                                        const spr::BlockPos* ignore) const noexcept {
     spr::RayHit miss{};
@@ -300,7 +348,8 @@ spr::RayHit BedrockBlockWorld::raycast(spr::Vec3 from, spr::Vec3 to,
                 std::array<spr::VoxelBox, 8> boxes{};
                 std::size_t count = 0;
                 const std::int32_t pos[3] = {cell.x, cell.y, cell.z};
-                if (shapeFn(region, pos, boxes.data(), boxes.size(), &count) && count <= boxes.size()) {
+                if (fetchShapeBoxes(region, pos, boxes.data(), boxes.size(), &count) &&
+                    count <= boxes.size()) {
                     bool valid = true, found = false;
                     double nearest = 2.0;
                     spr::Vec3 hitNormal{};
@@ -460,8 +509,7 @@ spr::MaterialAcoustics BedrockBlockWorld::acousticsAtImpl(
                     profile = spr::MaterialAcoustics{
                         0.0f, spr::kDefaultAbsorption, false, false};
                     profile.sealed = doorFaceSeals(
-                        shapeFunction_.load(std::memory_order_acquire), region,
-                        block, rayFrom, rayTo);
+                        *this, region, block, rayFrom, rayTo);
                     logRay("matched", resolvedId, profile);
                     return profile;
                 }

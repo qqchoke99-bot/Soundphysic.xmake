@@ -1855,7 +1855,11 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
     // touches the room's 400-cast ceiling or the source ray budget. Dots are
     // written to the teed diagnostic log; on-screen drawing needs a future
     // verified render hook.
-    if (inputsValid && features.soundVisualization && (frame % 12U) == 0U) {
+    // The dot pass casts up to its own 96-ray budget and its only consumer is
+    // the diagnostic line below (no renderer reads the dots yet), so run it
+    // every ~600 frames instead of every 12: same output cadence class as the
+    // other 5 s diagnostics, a fraction of the game-thread ray cost.
+    if (inputsValid && features.soundVisualization && (frame % 600U) == 0U) {
         g_vizGather.listener = position;
         g_vizGather.count = 0;
         audio::FmodChannelTap::forEachActiveChannel(&collectVizChannel);
@@ -1957,9 +1961,19 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
             roomFeatures.rtAudio &&
             roomFeatures.reverbType == ReverbType::Modern);
         roomController_.setRayCounts(roomFeatures.effectiveRayCounts());
-        const auto snap = roomController_.step(
-            world_, position, reinterpret_cast<std::uintptr_t>(region),
-            nowSeconds, spr::RoomAcousticController::kDefaultIntervalSeconds);
+        // The measurement casts up to 400 game-thread rays every 500 ms. With
+        // reverb, echo and RT Audio all off nothing consumes the result (the
+        // EFX bridge is muted by its feature flags, per-source wet sends are
+        // reverb-only, and the SPP probe is gated on RT Audio), so skip the
+        // casts entirely: an invalid snapshot takes the existing standby path
+        // above and the cadence re-measures within 500 ms of the first toggle.
+        const bool roomConsumers = features.reverb || features.echo ||
+                                   roomFeatures.rtAudio;
+        const auto snap = roomConsumers
+            ? roomController_.step(
+                  world_, position, reinterpret_cast<std::uintptr_t>(region),
+                  nowSeconds, spr::RoomAcousticController::kDefaultIntervalSeconds)
+            : spr::RoomAcousticSnapshot{};
 
         if (!snap.valid) {
             // The controller invalidates a measurement when it has no world yet. If a
