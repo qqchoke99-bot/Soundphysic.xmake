@@ -111,17 +111,21 @@ inline CornerSoundPath findCornerSoundPath(const IBlockWorld& world, Vec3 source
         cands[j] = key;
     }
 
-    // Pending one-bend failures: their second leg was blocked, so they become
-    // bend-1 candidates for the two-bend stage (the blocking hit supplies the
-    // second face). leg1 stays the lower bound for their sub-paths.
     struct Pending {
         Vec3 bend{};
         Vec3 hit{};
         Vec3 normal{};
         double leg1 = 0.0;
     };
-    std::array<Pending, 8> pending{};
-    unsigned pendingCount = 0;
+    // Two-bend sub-candidates: ranked by exact total length, tested
+    // cheapest-first, stopping when the remaining candidates cannot beat
+    // the best path found anywhere.
+    struct Sub {
+        Vec3 bend2{};
+        double total = 0.0;
+        unsigned order = 0;
+    };
+    std::array<Sub, 8> subs{};
 
     double bestLen = direct * 2.5 + 2.0;
     for (unsigned ci = 0; ci < candCount; ++ci) {
@@ -129,6 +133,10 @@ inline CornerSoundPath findCornerSoundPath(const IBlockWorld& world, Vec3 source
         // Sorted by leg1: every remaining path (one- or two-bend) is at
         // least this long, so nothing left can beat the current best.
         if (c.leg1 >= bestLen) break;
+        // Any sub-path through this bend is at least the bend's own one-bend
+        // length (triangle inequality), so a candidate that cannot beat the
+        // current best is skipped before spending a cast on it.
+        if (c.len >= bestLen) continue;
         if (out.casts + 2 > maxCasts) return out;
         const RayHit first = world.raycast(source, c.bend, &sourceBlock);
         ++out.casts;
@@ -154,29 +162,23 @@ inline CornerSoundPath findCornerSoundPath(const IBlockWorld& world, Vec3 source
             continue;
         }
         // The first bend is visible from the source, but its direct leg to
-        // the listener hit another surface. Keep it (and that face) for the
-        // two-bend stage; a clear second leg already proved this bend cannot
-        // lead to a shorter path than its own one-bend length.
-        if (finite(second.point) && finite(second.normal) && pendingCount < pending.size()) {
-            const Vec3 n2 = second.normal.normalized();
-            if (n2.lengthSquared() >= 0.5) {
-                pending[pendingCount] = Pending{c.bend, second.point, n2, c.leg1};
-                ++pendingCount;
-            }
-        }
-    }
-
-    // Two-bend stage: for each pending bend, rank its second-bend candidates
-    // by exact total length and test cheapest-first, stopping when the
-    // remaining candidates cannot beat the best path found anywhere.
-    struct Sub {
-        Vec3 bend2{};
-        double total = 0.0;
-        unsigned order = 0;
-    };
-    std::array<Sub, 8> subs{};
-    for (unsigned pi = 0; pi < pendingCount; ++pi) {
-        const Pending& p = pending[pi];
+        // the listener hit another surface. Run the two-bend sub-stage for
+        // this bend NOW (eager): the blocking hit supplies the second face,
+        // and testing while the candidate is hot keeps a fixed cast budget
+        // on the cheapest sub-paths instead of draining it on later
+        // one-bend candidates whose pendings would only be processed after
+        // every one-bend candidate has already spent the budget.
+        if (!finite(second.point) || !finite(second.normal)) continue;
+        const Vec3 n2 = second.normal.normalized();
+        if (n2.lengthSquared() < 0.5) continue;
+        // No progress: the second leg is blocked by the FIRST wall's plane
+        // again, so the bend never cleared it. Sub-candidates placed against
+        // that same face cannot make progress either - their middle leg
+        // never crosses the wall, and their last leg would have to clear
+        // the entire gap sequence in one straight line.
+        if (wall.normal.lengthSquared() >= 0.5 &&
+            std::abs((second.point - wall.point).dot(wall.normal)) < 0.25) continue;
+        const Pending p{c.bend, second.point, n2, c.leg1};
         if (p.leg1 >= bestLen) continue;
         const Vec3 side2 = std::abs(p.normal.y) > 0.5 ? Vec3{1, 0, 0}
                                                       : Vec3{-p.normal.z, 0, p.normal.x};
