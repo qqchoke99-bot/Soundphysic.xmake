@@ -62,6 +62,46 @@ bool identity(void* raw, const std::int32_t* p, char* out, std::size_t capacity)
     std::memcpy(out, c->id, length + 1);
     return true;
 }
+// Air short-circuit fixtures: a dedicated air cell (7,0,0) and stone cell
+// (8,0,0) outside the wall's coordinates, with call counters so the test can
+// prove the collector never runs for air.
+char kAirTypeTag =0;
+char kStoneTypeTag =0;
+unsigned typeReaderCalls = 0;
+unsigned airSectionShapeCalls = 0;
+bool typeReader(void*, const std::int32_t* p, void** out) {
+    ++typeReaderCalls;
+    if (p[0] ==7 && p[1] ==0 && p[2] ==0) {
+        *out = const_cast<void*>(static_cast<const void*>(&kAirTypeTag));
+        return true;
+    }
+    if (p[0] ==8 && p[1] ==0 && p[2] ==0) {
+        *out = const_cast<void*>(static_cast<const void*>(&kStoneTypeTag));
+        return true;
+    }
+    return false;
+}
+bool airIdentity(void*, const std::int32_t* p, char* out, std::size_t capacity) {
+    if (p[0] ==7 && p[1] ==0 && p[2] ==0 && capacity >=14) {
+        std::memcpy(out, "minecraft:air",14);
+        return true;
+    }
+    if (p[0] ==8 && p[1] ==0 && p[2] ==0 && capacity >=15) {
+        std::memcpy(out, "minecraft:stone",15);
+        return true;
+    }
+    return false;
+}
+bool countingShape(void*, const std::int32_t* p, sprbedrock::spr::VoxelBox* boxes,
+                   std::size_t capacity, std::size_t* count) {
+    ++airSectionShapeCalls;
+    if (p[0] ==8 && p[1] ==0 && p[2] ==0 && capacity >=1) {
+        *count =1;
+        boxes[0] = {{0,0,0}, {1,1,1}};
+        return true;
+    }
+    return false;
+}
 }
 
 int main() {
@@ -169,6 +209,39 @@ int main() {
     const spr::BlockPos ignored{3, 0, 0};
     check(!world.raycast({0.5, 0.5, 0.5}, {5.5, 0.5, 0.5}, &ignored).hit,
           "ignored collision block does not terminate ray");
+
+    // Air short-circuit: the type reader + identity memo answer air cells
+    // without ever entering the shape collector; non-air cells still fall
+    // through to it (conservative). Position cache must serve repeat visits.
+    world.bind(&wall, &solid, std::this_thread::get_id(), 0.7f, &airIdentity);
+    world.setVerifiedShapeProvider(&countingShape);
+    world.setVerifiedTypePtrProvider(&typeReader);
+    world.beginQueryFrame();
+    airSectionShapeCalls =0;
+    typeReaderCalls =0;
+    spr::VoxelBox typeBoxes[8];
+    std::size_t typeCount =99;
+    const std::int32_t airPos[3] = {7,0,0};
+    check(world.fetchShapeBoxes(&wall, airPos, typeBoxes,8, &typeCount) &&
+ typeCount ==0,
+          "air cell answers verified-empty through the type reader");
+    check(airSectionShapeCalls ==0,
+          "air cell never reaches the shape collector");
+    typeCount =99;
+    check(world.fetchShapeBoxes(&wall, airPos, typeBoxes,8, &typeCount) &&
+ typeCount ==0,
+          "second air visit stays verified-empty");
+    check(airSectionShapeCalls ==0 && typeReaderCalls ==1,
+          "second air visit served from the position cache without a type read");
+    const std::int32_t stonePos[3] = {8,0,0};
+    typeCount =99;
+    check(world.fetchShapeBoxes(&wall, stonePos, typeBoxes,8, &typeCount) &&
+ typeCount ==1 && typeBoxes[0].max.y ==1.0,
+          "non-air cell falls through to the collector");
+    check(airSectionShapeCalls ==1,
+          "collector ran exactly once for the non-air cell");
+    world.setVerifiedTypePtrProvider(nullptr);
+    world.setVerifiedShapeProvider(nullptr);
 
     bool offThreadHit = true;
     bool offThreadAvailable = true;

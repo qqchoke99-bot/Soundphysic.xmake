@@ -432,6 +432,27 @@ bool copyBlockIdentity2662(void* region, const std::int32_t* position,
     return true;
 }
 
+// Cheap Block::mBlockType reader for the air short-circuit: one getBlock plus
+// one audited field load - no collector, no string. Shares the exact-1.26.62
+// gate, getBlock pointer and +0x68 offset with the identity reader above.
+bool copyBlockTypePtr2662(void* region, const std::int32_t* position,
+                          void** outType) noexcept {
+    if (!outType) return false;
+    *outType = nullptr;
+    if (!g_blockIdentityEnabled.load(std::memory_order_acquire)) return false;
+    const BlockGetterFn getter = g_blockGetterFn.load(std::memory_order_acquire);
+    if (!getter || !region || !position) return false;
+    const void* block = getter(region, position);
+    if (!spzr::mem::plausibleUserRange(
+            block, kBlockTypePointerOffset2662 + sizeof(void*), alignof(void*))) {
+        return false;
+    }
+    const void* type = nullptr;
+    if (!safeField(block, kBlockTypePointerOffset2662, type) || !type) return false;
+    *outType = const_cast<void*>(type);
+    return true;
+}
+
 // Collision-shape provider for the audited 1.26.62 build. Static derivation:
 // the BlockSource shape gatherer (vtable slot 22 impl at RVA 0x1037767c)
 // dispatches its per-block collector through the audited shim at 0x109f6524,
@@ -1548,6 +1569,13 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                     g_blockGetterFn.load(std::memory_order_acquire) != nullptr &&
                     g_shapesBufferFreeFn.load(std::memory_order_acquire) != nullptr
                 ? &copyBlockShape2662
+                : nullptr);
+        // Air short-circuit: same identity gate as the BAR reader; without it
+        // the collector keeps answering air (slower, identical verdicts).
+        world_.setVerifiedTypePtrProvider(
+            g_blockIdentityEnabled.load(std::memory_order_acquire) &&
+                    g_blockGetterFn.load(std::memory_order_acquire) != nullptr
+                ? &copyBlockTypePtr2662
                 : nullptr);
 #endif
         world_.beginQueryFrame();

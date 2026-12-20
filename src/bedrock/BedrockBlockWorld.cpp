@@ -132,12 +132,43 @@ void BedrockBlockWorld::setVerifiedShapeProvider(ShapeFn fn) noexcept {
     }
 }
 
+void BedrockBlockWorld::setVerifiedTypePtrProvider(BlockTypePtrFn fn) noexcept {
+    // Call only from the bound game thread (same contract as the shape
+    // provider). Null clears the air short-circuit back to collector-only.
+    if (!onGameThread()) return;
+    typePtrFunction_.store(fn, std::memory_order_release);
+}
+
+bool BedrockBlockWorld::isAirType(void* region, const std::int32_t* pos,
+                                  const void* type) const noexcept {
+    if (!type) return false;
+    auto& slot =
+        typeKinds_[reinterpret_cast<std::uintptr_t>(type) % kTypeKindCacheSize];
+    if (slot.type == type && slot.kind != 0) return slot.kind == 1;
+    const auto identity = identityFunction_.load(std::memory_order_acquire);
+    bool isAir = false;
+    if (identity) {
+        char name[64] = {};
+        if (identity(region, pos, name, sizeof(name))) {
+            isAir = std::strcmp(name, "minecraft:air") == 0;
+        }
+    }
+    // A failed classification stores "other": that type then always takes the
+    // collector path (slower, never wrong). Air itself is stateless, so a
+    // successful classification can never go stale.
+    slot.type = type;
+    slot.kind = isAir ? 1 : 2;
+    return isAir;
+}
+
 void BedrockBlockWorld::clear() noexcept {
     shapeFunction_.store(nullptr, std::memory_order_release);
+    typePtrFunction_.store(nullptr, std::memory_order_release);
     region_.store(nullptr, std::memory_order_release);
     solidFunction_.store(nullptr, std::memory_order_release);
     identityFunction_.store(nullptr, std::memory_order_release);
     gameThread_.store(std::thread::id{}, std::memory_order_release);
+    for (auto& slot : typeKinds_) slot = {};
 }
 
 bool BedrockBlockWorld::available() const noexcept {
@@ -185,7 +216,7 @@ void BedrockBlockWorld::beginQueryFrame() noexcept {
         const auto ok = stats::ok.load(std::memory_order_relaxed);
         SPZR_LOGI(
             "shape provider: calls={} ok={} empty={} full={} partial={} fail={} noProvider={} "
-            "hits shape={} solid={} cache={} failStages[gate={} getter={} legacy={} vtable={} "
+            "hits shape={} solid={} cache={} air={} failStages[gate={} getter={} legacy={} vtable={} "
             "collector={} vector={} clip={}]",
             calls, ok, stats::empty.load(std::memory_order_relaxed),
             stats::full.load(std::memory_order_relaxed),
@@ -194,6 +225,7 @@ void BedrockBlockWorld::beginQueryFrame() noexcept {
             stats::shapeHits.load(std::memory_order_relaxed),
             stats::solidHits.load(std::memory_order_relaxed),
             stats::cacheHits.load(std::memory_order_relaxed),
+            stats::airShortCircuits.load(std::memory_order_relaxed),
             stageFail(stats::Stage::Gate), stageFail(stats::Stage::Getter),
             stageFail(stats::Stage::Legacy), stageFail(stats::Stage::Vtable),
             stageFail(stats::Stage::Collector), stageFail(stats::Stage::Vector),
@@ -327,7 +359,25 @@ bool BedrockBlockWorld::fetchShapeBoxesWithProvider(
         // Stored count exceeds this caller's cap, or the entry aged out:
         // fall through to the provider.
     }
-    if (!fn(region, pos, out, cap, count) || *count > cap) {
+    // Air short-circuit (heavy optimize): open-field rays cross dozens of
+    // never-before-seen positions per ray and ~97% of logged collector calls
+    // were air. Read the BlockType singleton (one getBlock + one field load)
+    // and compare against the air type learned once through the identity
+    // reader - air has no state, so the classification cannot go stale. The
+    // verified-empty answer is stored in the position cache below exactly
+    // like a collector answer, so the next visit skips the type read too.
+    bool verifiedByType = false;
+    if (const auto typeFn = typePtrFunction_.load(std::memory_order_acquire);
+        typeFn != nullptr) {
+        void* type = nullptr;
+        if (typeFn(region, pos, &type) && isAirType(region, pos, type)) {
+            *count = 0;
+            verifiedByType = true;
+            shapestats::airShortCircuits.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    if (!verifiedByType &&
+        (!fn(region, pos, out, cap, count) || *count > cap)) {
         *count = 0;
         return false;
     }

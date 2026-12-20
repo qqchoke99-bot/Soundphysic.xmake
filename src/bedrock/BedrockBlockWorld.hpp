@@ -33,6 +33,15 @@ public:
                              spr::VoxelBox* boxes, std::size_t capacity, std::size_t* count);
     void setVerifiedShapeProvider(ShapeFn fn) noexcept;
 
+    // Cheap block-type reader: writes the Block::mBlockType singleton pointer
+    // for the cell (one getBlock + one audited field load, no collector). The
+    // air short-circuit answers open-field cells through this before the
+    // shape collector is considered; classification runs through the identity
+    // callback once per distinct type and is then memoized.
+    using BlockTypePtrFn = bool (*)(void* region, const std::int32_t* position,
+                                    void** outType);
+    void setVerifiedTypePtrProvider(BlockTypePtrFn fn) noexcept;
+
     void bind(void* region, SolidFn solidFunction, std::thread::id gameThread,
               float defaultReflectivity,
               BlockIdentityFn identityFunction = nullptr) noexcept;
@@ -82,6 +91,11 @@ private:
                                      std::size_t* count, ShapeFn fn) const noexcept;
     bool solidAt(spr::BlockPos block) const noexcept;
     bool onGameThread() const noexcept;
+    // Classifies a BlockType singleton as air via the identity callback,
+    // memoized per type (identity's string path then runs once per type).
+    // Conservative: any failure classifies as "other" and the caller uses the
+    // collector. Game-thread only.
+    bool isAirType(void* region, const std::int32_t* pos, const void* type) const noexcept;
 
     struct SolidCacheEntry {
         spr::BlockPos position{};
@@ -123,6 +137,16 @@ private:
     std::atomic<SolidFn> solidFunction_{nullptr};
     std::atomic<BlockIdentityFn> identityFunction_{nullptr};
     std::atomic<ShapeFn> shapeFunction_{nullptr};
+    std::atomic<BlockTypePtrFn> typePtrFunction_{nullptr};
+    // Air-classification memo for the type short-circuit: BlockType singleton
+    // -> kind. Game-thread only (same contract as the shape cache); cleared
+    // with the binding.
+    struct TypeKindEntry {
+        const void* type = nullptr;
+        std::uint8_t kind = 0; // 0 unknown, 1 air, 2 other
+    };
+    static constexpr std::size_t kTypeKindCacheSize = 64;
+    mutable std::array<TypeKindEntry, kTypeKindCacheSize> typeKinds_{};
     std::atomic<std::thread::id> gameThread_{};
     std::atomic<float> defaultReflectivity_{0.5f};
 };

@@ -56,5 +56,8 @@ inline std::atomic<std::uint64_t> solidHits{0};  // hits from the full-cube fall
 // Per-frame shape-box cache hits (fetchShapeBoxes); provider `calls` counts
 // only real collector invocations, so calls+cache = cells actually examined.
 inline std::atomic<std::uint64_t> cacheHits{0};
+// Air short-circuit: cells answered from the type reader + identity memo
+// without ever entering the shape collector (the open-field fast path).
+inline std::atomic<std::uint64_t> airShortCircuits{0};
 
 } // namespace sprbedrock::bedrock::shapestats
