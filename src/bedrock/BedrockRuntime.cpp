@@ -2081,6 +2081,63 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                     snap.totalRaysCast, snap.adaptiveRayLevel, snap.base.raysCast,
                     snap.directionalPrimaryRays, snap.reflectionPrimaryRays);
             }
+
+            // SPP (Sound Physics Perfected) probe watch: what the Modern
+            // Reverb room probe measured and what it feeds the sound path -
+            // the send gain modulation, the mean visible return distance used
+            // for the size blend, the diffuse fraction darkening the late
+            // bands, and whether the EAX reflection shape is being published.
+            // Change-triggered with a 5 s fallback (same cadence as the shape
+            // provider stats), so one device log shows how SPP handles the
+            // sound without flooding logcat.
+            const auto& spp = snap.spp;
+            const bool sppBlend = modernReverb && spp.valid;
+            const float sppVis = std::clamp(
+                0.65f * spp.earlyVisibility + 0.35f * spp.lateVisibility, 0.0f, 1.0f);
+            // Same formula the room controller applies to the sends.
+            const float sppGainMod =
+                (sppBlend && spp.hits > 0) ? (0.85f + 0.22f * sppVis) : 1.0f;
+            static bool shownSppBlend = false;
+            static unsigned shownSppHits = ~0u;
+            static float shownSppEarly = -1.0f;
+            static float shownSppLate = -1.0f;
+            static float shownSppDecay = -1.0f;
+            static float shownSppDiffuse = -1.0f;
+            static float shownSppVisDist = -1.0f;
+            static float shownSppPortD = -1.0f;
+            static std::uint32_t sppReportCounter = 0;
+            ++sppReportCounter;
+            const bool sppChanged =
+                sppBlend != shownSppBlend ||
+                spp.hits != shownSppHits ||
+                std::abs(spp.earlyVisibility - shownSppEarly) > 0.05f ||
+                std::abs(spp.lateVisibility - shownSppLate) > 0.05f ||
+                std::abs(spp.decaySeconds - shownSppDecay) > 0.08f ||
+                std::abs(spp.diffuseFraction - shownSppDiffuse) > 0.05f ||
+                std::abs(spp.meanVisibleDistance - shownSppVisDist) > 1.0f ||
+                std::abs(spp.portDistanceMeters - shownSppPortD) > 1.0f ||
+                (sppReportCounter % 10U) == 0U;
+            if (sppChanged) {
+                shownSppBlend = sppBlend;
+                shownSppHits = spp.hits;
+                shownSppEarly = spp.earlyVisibility;
+                shownSppLate = spp.lateVisibility;
+                shownSppDecay = spp.decaySeconds;
+                shownSppDiffuse = spp.diffuseFraction;
+                shownSppVisDist = spp.meanVisibleDistance;
+                shownSppPortD = spp.portDistanceMeters;
+                SPZR_LOGI(
+                    "SPZR SPP: probe={} valid={} rays={} hits={} returns={} "
+                    "vis(e={:.2f},l={:.2f},mix={:.2f}) gainMod={:.3f} "
+                    "arr(e={:.1f}m,l={:.1f}m,vis={:.1f}m) diffuse={:.2f} "
+                    "port(d={:.1f}m,vis={:.2f}) sppT60={:.2f}s reflShape={}",
+                    modernReverb ? "on" : "off", spp.valid, spp.rays, spp.hits,
+                    spp.visibleReturns, spp.earlyVisibility, spp.lateVisibility,
+                    sppVis, sppGainMod, spp.meanEarlyArrivalMeters,
+                    spp.meanLateArrivalMeters, spp.meanVisibleDistance,
+                    spp.diffuseFraction, spp.portDistanceMeters, spp.portVisibility,
+                    spp.decaySeconds, sppBlend ? "on" : "off");
+            }
         }
 
         if (firstWorldMeasurement) {
