@@ -279,27 +279,57 @@ void applyRtAudio(bool on) {
 // Bounded unsigned values only; labels are fixed, so no untrusted input is
 // interpolated into logs or JSON.
 void applyRtAudioConfig(std::string_view key, std::string_view text) {
+    // The launcher may replay stored config under a type-prefixed key
+    // ("slider_int_reverbType") and with the visible choice label instead of
+    // the numeric value. Accept both spellings so a startup replay can never
+    // silently miss and leave a stale value, and log anything unrecognized
+    // instead of dropping it without a trace.
+    std::string_view name = key;
+    if (const auto underscore = name.rfind('_');
+        underscore != std::string_view::npos && underscore + 1 < name.size()) {
+        name = name.substr(underscore + 1);
+    }
     unsigned value = 0;
     const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
-    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) return;
+    const bool numeric =
+        parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size();
     auto& state = sprbedrock::bedrock::FeatureState::instance();
-    if (key == "reverbType") {
-        if (value <= 1) {
-            state.setReverbType(static_cast<sprbedrock::bedrock::ReverbType>(value));
-            saveRtAudioSettings();
-            SPZR_LOGI("feature config: {}.reverbType = {}", kRtAudioId,
-                      value == 0 ? "Legacy Reverb" : "Modern Reverb");
+    if (name == "reverbType") {
+        if (numeric) {
+            if (value > 1) return;
+        } else if (text == "Legacy Reverb" || text == "Legacy") {
+            value = 0;
+        } else if (text == "Modern Reverb" || text == "Modern") {
+            value = 1;
+        } else {
+            SPZR_LOGW("RT Audio config: ignoring unrecognized reverbType value '{}'", text);
+            return;
         }
+        state.setReverbType(static_cast<sprbedrock::bedrock::ReverbType>(value));
+        saveRtAudioSettings();
+        SPZR_LOGI("feature config: {}.reverbType = {}", kRtAudioId,
+                  value == 0 ? "Legacy Reverb" : "Modern Reverb");
         return;
     }
-    if (key == "soundViz") {
-        if (value <= 1) {
-            state.setSoundVisualization(value != 0);
-            saveRtAudioSettings();
-            SPZR_LOGI("feature config: {}.soundViz = {}", kRtAudioId,
-                      value != 0 ? "On" : "Off");
+    if (name == "soundViz") {
+        if (numeric) {
+            if (value > 1) return;
+        } else if (text == "On") {
+            value = 1;
+        } else if (text == "Off") {
+            value = 0;
+        } else {
+            SPZR_LOGW("RT Audio config: ignoring unrecognized soundViz value '{}'", text);
+            return;
         }
+        state.setSoundVisualization(value != 0);
+        saveRtAudioSettings();
+        SPZR_LOGI("feature config: {}.soundViz = {}", kRtAudioId,
+                  value != 0 ? "On" : "Off");
         return;
+    }
+    if (!key.empty()) {
+        SPZR_LOGW("RT Audio config: ignoring unknown key '{}'", key);
     }
 }
 // The launcher consumes JSON synchronously. Values are bounded unsigned integers;
@@ -536,11 +566,18 @@ abi::ModuleInfo buildCard(const CardSpec& spec) {
         // Legacy fallback for preloaders without the V2 schema: a 0/1 slider,
         // the same pattern as Ray Master's preset slider. The V2 schema choice
         // (Legacy Reverb / Modern Reverb) supersedes it when available.
+        // The defaults carry the values restored from rt-audio.settings, so a
+        // launcher that replays defaults on startup re-applies the saved choice
+        // instead of clobbering it back to Legacy/Off after every relaunch.
+        const auto saved = sprbedrock::bedrock::FeatureState::instance().get();
+        const std::string savedType =
+            std::to_string(static_cast<unsigned>(saved.reverbType));
+        const std::string savedViz = saved.soundVisualization ? "1" : "0";
         abi::ConfigEntry e;
         e.key = "reverbType";
         e.displayName = "Reverb type: 0 Legacy Reverb / 1 Modern Reverb";
         e.type = abi::ConfigType::SliderInt;
-        e.defaultValue = "0";
+        e.defaultValue = savedType;
         e.minValue = "0";
         e.maxValue = "1";
         info.configs.push_back(std::move(e));
@@ -548,7 +585,7 @@ abi::ModuleInfo buildCard(const CardSpec& spec) {
         viz.key = "soundViz";
         viz.displayName = "Sound visualization: 0 Off / 1 On (accessibility)";
         viz.type = abi::ConfigType::SliderInt;
-        viz.defaultValue = "0";
+        viz.defaultValue = savedViz;
         viz.minValue = "0";
         viz.maxValue = "1";
         info.configs.push_back(std::move(viz));
@@ -589,6 +626,10 @@ void setRayMasterDirectory(std::string_view directory) noexcept {
                 if (g_rtAudioSettingsPath.back() != '/') g_rtAudioSettingsPath += '/';
                 g_rtAudioSettingsPath += "rt-audio.settings";
                 auto* rtFile = std::fopen(g_rtAudioSettingsPath.c_str(), "r");
+                if (!rtFile) {
+                    SPZR_LOGI("RT Audio settings not present yet ({}); using defaults",
+                              g_rtAudioSettingsPath);
+                }
                 if (rtFile) {
                     unsigned version = 0, reverbType = 0, soundViz = 0;
                     const int rtFields = std::fscanf(
