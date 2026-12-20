@@ -374,6 +374,21 @@ private:
                 detail::smoothstep01(0.45f, 0.86f, dir.lateralEnclosure) *
                 (0.55f + 0.45f * surfaceHardness);
             revAuth = std::max(revAuth, std::clamp(caveFloorAuth, 0.0f, 0.92f));
+            // Doorway transition: standing just inside a small door, the
+            // directional ray statistics see the opening as a listener-
+            // relative leak (its solid angle from the jamb), so authority
+            // collapses even though the room's diffuse field is already
+            // established - a 3x2 door is under 1% of a 15x15 room's
+            // surface, and the whole-sphere probe still reads the space as
+            // enclosed. Lift authority only in that signature (structural
+            // walls + roof from verified3dCave, probe enclosed, directional
+            // aperture wide open), capped below what a fully-enclosed room's
+            // directional analysis already reports, so deep-room behaviour
+            // and every outdoor scene stay unchanged.
+            const float doorwayAuth =
+                0.72f * detail::smoothstep01(0.84f, 0.97f, out.base.probe.enclosure) *
+                detail::smoothstep01(0.15f, 0.40f, dir.openApertureFraction);
+            revAuth = std::max(revAuth, std::clamp(doorwayAuth, 0.0f, 0.72f));
         }
         const float echoAuth = std::clamp(dir.echoAuthority, 0.0f, 1.0f);
 
@@ -438,7 +453,26 @@ private:
                 }
             }
 
-            if (chordDecayAvailable) {
+            if (effectiveKind == AcousticSpaceKind::LargeCavern &&
+                out.base.probe.enclosure < 0.55f) {
+                // Large cavern beyond 48 m: the listener-anchored spherical probe
+                // under-reads the cavity span (it mostly sees the near corner),
+                // while the long-range directional Sabine (96 m walls + 128 m
+                // roof) captures the full 3D cavity up to 30.0 s. When the RT
+                // Audio chord walk has a span estimate, blend it with the
+                // directional value; otherwise the directional estimate stands
+                // alone. SPP decay never feeds this blend (Legacy must not
+                // inherit the SPP probe's single-sided radius estimate).
+                float span = 0.0f;
+                if (chordDecayAvailable && chordDecay > 0.02f) {
+                    span = std::clamp(2.0f * chordDecay, 0.0f, kMaxReverbDecaySeconds);
+                }
+                if (span > 0.02f && dirDecay > 0.02f) {
+                    targetDecay = 0.72f * dirDecay + 0.28f * std::max(span, dirDecay);
+                } else {
+                    targetDecay = std::max(dirDecay, baseDecay);
+                }
+            } else if (chordDecayAvailable) {
                 targetDecay = chordDecay;
                 // An open-sided Shelter/ Canyon has no enclosing surfaces to sustain a tail,
                 // and EFX is modal density - the decay is an artifact there, not a
