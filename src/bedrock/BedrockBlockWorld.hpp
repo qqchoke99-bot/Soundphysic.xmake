@@ -99,9 +99,11 @@ private:
         std::uint32_t count = 0;
         spr::VoxelBox boxes[8]{};
     };
-    // 1024 direct-mapped slots (~430 KB): collisions are misses, never false
-    // hits, and one frame's ray set only needs its active cells resident.
-    static constexpr std::size_t kShapeCacheSize = 1024;
+    // 4096 direct-mapped slots (~1.8 MB of zero-mapped BSS, only touched slots
+    // commit): one busy frame's ray set is 2-4k unique cells, and at 1024 slots
+    // they evicted each other inside a single pass (device hit rate stalled at
+    // 15-24%). Collisions are misses, never false hits.
+    static constexpr std::size_t kShapeCacheSize = 4096;
     mutable std::array<ShapeCacheEntry, kShapeCacheSize> shapeCache_{};
     std::atomic<void*> region_{nullptr};
     std::atomic<SolidFn> solidFunction_{nullptr};

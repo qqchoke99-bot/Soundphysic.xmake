@@ -403,6 +403,18 @@ private:
             effectiveKind = isBigCave ? AcousticSpaceKind::LargeCavern
                                       : AcousticSpaceKind::EnclosedRoom;
         }
+        // Sky-open terrain stays dry. Without this, sub-threshold structure
+        // leftovers (canopy/terrain entranceBlend, partial cavity terms) slipped
+        // past the 0.03 authority floor and the wet floor below then voiced open
+        // fields at wet 0.25-0.46 - reverb where there is no room. Roofed
+        // structures that classify as OpenField (a tall open-plan house reads
+        // ceilingCoverage 0.43) keep their authority through the >= 0.40 roof
+        // evidence check, and verified caves reclassify to an enclosed kind
+        // above, so only genuinely sky-open spaces are affected.
+        if (effectiveKind == AcousticSpaceKind::OpenField &&
+            dir.ceilingCoverage < 0.40f) {
+            revAuth = 0.0f;
+        }
 
         // Use only the original spherical and directional room estimates.
         float targetDecay = 0.0f;

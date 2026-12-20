@@ -1788,9 +1788,18 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
             // RT Audio (Beta) traces real per-source reflection paths and publishes the
             // reflected source position to FMOD's normal 3D spatializer. Update at ~20 Hz,
             // on toggles, and immediately for newly attached positioned channels.
+            // The cadence is time-based: `frame % 3` only equals 20 Hz at 60 FPS and
+            // silently became ~35 passes/second once the shape-box cache let devices
+            // reach 100+ FPS - every pass re-spends the full 448-ray budget on the
+            // game thread, so the old frame expression re-accelerated itself as the
+            // device got faster. 50 ms holds the documented ~20 Hz at any frame rate.
+            static double s_lastSourceUpdateSec = -1.0;
+            const bool sourceUpdateDue =
+                (nowSeconds - s_lastSourceUpdateSec) >= 0.05;
             if (modesChanged || reenabledPerSource || rtAudioChanged ||
                 audio::FmodSourceOcclusion::hasPendingInitialOcclusion() ||
-                (frame % 3U) == 0U) {
+                sourceUpdateDue) {
+                s_lastSourceUpdateSec = nowSeconds;
                 auto config =
                     FeatureState::instance().applyTo(spr::SoundPhysicsConfig{});
                 // Modern Reverb permeation stage (the video's orange rays): rays
