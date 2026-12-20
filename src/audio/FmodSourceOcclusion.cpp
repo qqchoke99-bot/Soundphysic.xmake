@@ -1364,7 +1364,15 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
             float directCutoff = 1.0f;
             double directOcclusion = 0.0;
             if (modes.anyEnabled()) {
-                if (budget.primaryAllowance() == 0) { deferSource(w); continue; }
+                // Never evaluate with a partial ray set: crumbs produce racy
+                // occlusion (a missed wall reads as clear) and, because a
+                // partial draw is not a denial, the source would keep winning
+                // those crumbs forever. Defer instead; bounded fairness
+                // grants a full-strength pass on the next update cycle.
+                if (budget.primaryAllowance() < config.maxOcclusionRays) {
+                    deferSource(w);
+                    continue;
+                }
                 spr::SoundPhysicsConfig directConfig = config;
                 directConfig.maxOcclusionRays = std::max<std::uint32_t>(
                     1u, std::min(config.maxOcclusionRays, budget.primaryAllowance()));
@@ -1455,7 +1463,12 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
                 corner.found ? corner.bend : res.effectiveSource, directGain, directCutoff,
                 corner.found || res.redirected, checked, corner, paths, reflectionChecked};
         } else {
-            if (budget.primaryAllowance() == 0) { deferSource(w); continue; }
+            // Same no-partial-rays rule as the primary branch: defer crumbs
+            // so bounded fairness can grant a full-strength pass next cycle.
+            if (budget.primaryAllowance() < config.maxOcclusionRays) {
+                deferSource(w);
+                continue;
+            }
             spr::SoundPhysicsConfig directConfig = config;
             directConfig.maxOcclusionRays = std::max<std::uint32_t>(
                 1u, std::min(config.maxOcclusionRays, budget.primaryAllowance()));

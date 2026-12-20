@@ -744,7 +744,17 @@ void testVoxelGeometryClickFreeAndBurstAdoption(FakeFmodApi& fmod) {
            "pending channel ring is completely drained and never replays stale handles");
 
     audio::FmodSourceOcclusion::setListenerPosition({1.5, 65.62, 0.5});
-    audio::FmodSourceOcclusion::update(wall, cfg, allModes);
+
+    // The unified source-ray ceiling (200) settles a 24-source burst across
+    // a few update cycles rather than one oversized pass: deferred sources
+    // gain priority on the next cycle (bounded fairness). All cycles run
+    // BEFORE the first mix block because the occlusion DSP snaps on its very
+    // first rendered block; rendering in between would pin still-deferred
+    // channels to their pre-evaluation state (later changes only slew with
+    // the 75 ms close tau).
+    for (int cycle = 0; cycle < 4; ++cycle) {
+        audio::FmodSourceOcclusion::update(wall, cfg, allModes);
+    }
 
     std::array<float, 256> dcIn{};
     std::array<float, 256> dcOut{};
@@ -761,8 +771,17 @@ void testVoxelGeometryClickFreeAndBurstAdoption(FakeFmodApi& fmod) {
             if (std::abs(y - 0.5f) > 1.0e-6f) allBurstCorrect = false;
         }
     }
+    if (!allBurstCorrect) {
+        for (int i = 0; i < kBurst; ++i) {
+            void* c = reinterpret_cast<void*>(0x3000u + static_cast<std::uintptr_t>(i));
+            fmod.processChannel(c, dcIn.data(), dcOut.data(), 128, 2);
+            std::printf("[burst] ch%02d y=%.6f expect=%s\n", i,
+                        static_cast<double>(dcOut.back()),
+                        (i % 2 == 0) ? "0.02-0.04" : "0.5");
+        }
+    }
     expect(allBurstCorrect,
-           "all 24 simultaneous burst channels carry independent occluded vs clear states");
+           "all 24 simultaneous burst channels carry independent occluded vs clear states within a few budgeted update cycles");
     audio::FmodSourceOcclusion::stop();
 }
 
