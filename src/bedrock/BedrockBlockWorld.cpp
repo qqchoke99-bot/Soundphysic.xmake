@@ -252,6 +252,16 @@ bool BedrockBlockWorld::solidAt(spr::BlockPos block) const noexcept {
     return solid;
 }
 
+// Per-frame shape-box cache entry classes (mirrors the provider stats buckets).
+namespace {
+enum ShapeCacheKind : std::uint8_t {
+    kShapeKindUnset = 0,
+    kShapeKindEmpty = 1,
+    kShapeKindFull = 2,
+    kShapeKindPartial = 3,
+};
+} // namespace
+
 bool BedrockBlockWorld::fetchShapeBoxes(void* region, const std::int32_t* pos,
                                         spr::VoxelBox* out, std::size_t cap,
                                         std::size_t* count) const noexcept {
@@ -259,30 +269,49 @@ bool BedrockBlockWorld::fetchShapeBoxes(void* region, const std::int32_t* pos,
     if (!region || !pos || !out || !count || cap == 0) return false;
     const auto fn = shapeFunction_.load(std::memory_order_acquire);
     if (!fn || !onGameThread()) return false;
-    // Direct-mapped per-frame box cache in front of the game collector. Rays
-    // inside one frame re-cross the same cells constantly - 400 room rays
-    // share their first steps, the 20 offset occlusion rays are near-parallel
-    // - and every provider call runs the full collector chain (getter, vtable,
-    // vector alloc/free, clip). On device that is microseconds per cell and
-    // the dominant game-thread cost behind the per-update ray budget.
-    // Collisions are misses, never false hits; beginQueryFrame() bumps
-    // cacheEpoch_ so no shape outlives the frame that produced it (the same
-    // staleness contract as solidCache_). Provider failures are not cached so
-    // the per-stage failure stats stay exact.
+    // Direct-mapped shape-box cache in front of the game collector. Rays
+    // re-cross the same cells constantly - 400 room rays share their first
+    // steps, the 20 offset occlusion rays are near-parallel - and every
+    // provider call runs the full collector chain (getter, vtable, vector
+    // alloc/free, clip). On device that is microseconds per cell and was
+    // measured as ~60% of trace time. Partial shapes stay frame-scoped via
+    // cacheEpoch_ (a door flip is seen next frame, the same contract as
+    // solidCache_); empty and full-cube cells persist for the fixed
+    // kShapeRevalidateSec interval because a block edit that changes their
+    // class is bounded by that interval, and they hold no state a reverb or
+    // occlusion consumer can observe sooner than the next measurement.
+    // Collisions are misses, never false hits. Provider failures are not
+    // cached so the per-stage failure stats stay exact.
     const auto hash = (static_cast<std::uint32_t>(pos[0]) * 73856093u) ^
                       (static_cast<std::uint32_t>(pos[1]) * 19349663u) ^
                       (static_cast<std::uint32_t>(pos[2]) * 83492791u);
     auto& entry = shapeCache_[hash % kShapeCacheSize];
     const spr::BlockPos cell{pos[0], pos[1], pos[2]};
-    if (cacheEpoch_ != 0 && entry.epoch == cacheEpoch_ && entry.region == region &&
+    // Clock is only needed to age the persistent empty/full entries; partial
+    // shapes compare frame epochs and never consult it.
+    const double nowSec = cacheEpoch_ != 0
+        ? std::chrono::duration<double>(
+              std::chrono::steady_clock::now().time_since_epoch()).count()
+        : 0.0;
+    if (cacheEpoch_ != 0 && entry.kind != kShapeKindUnset && entry.region == region &&
         entry.function == fn && same(entry.position, cell)) {
-        if (entry.count <= cap) {
+        // Partial shapes (door/slab/fence/snow/trapdoor/stair) are frame-scoped
+        // so a state flip is observed next frame; empty and full cubes persist
+        // across frames until the fixed revalidation interval expires - rays
+        // over unchanged geometry then cost a comparison instead of a game
+        // collector round-trip (on device that collector was ~60% of trace
+        // time in the SPP measurements and 97% of our logged calls were air).
+        const bool usable = entry.kind == kShapeKindPartial
+            ? entry.epoch == cacheEpoch_
+            : (nowSec - entry.verifiedSec) < kShapeRevalidateSec;
+        if (usable && entry.count <= cap) {
             for (std::uint32_t i = 0; i < entry.count; ++i) out[i] = entry.boxes[i];
             *count = entry.count;
             shapestats::cacheHits.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
-        // Stored count exceeds this caller's cap: fall through to the provider.
+        // Stored count exceeds this caller's cap, or the entry aged out:
+        // fall through to the provider.
     }
     if (!fn(region, pos, out, cap, count) || *count > cap) {
         *count = 0;
@@ -294,6 +323,21 @@ bool BedrockBlockWorld::fetchShapeBoxes(void* region, const std::int32_t* pos,
         entry.function = fn;
         entry.position = cell;
         entry.count = static_cast<std::uint32_t>(*count);
+        if (*count == 0) {
+            entry.kind = kShapeKindEmpty;
+        } else if (*count == 1) {
+            // Same full-cube test the provider stats use: a single box spanning
+            // the whole cell is a solid cube; anything else is partial geometry.
+            const spr::VoxelBox& b = out[0];
+            const bool fullCube =
+                b.min.x <= 1.0e-4 && b.min.y <= 1.0e-4 && b.min.z <= 1.0e-4 &&
+                b.max.x >= 1.0 - 1.0e-4 && b.max.y >= 1.0 - 1.0e-4 &&
+                b.max.z >= 1.0 - 1.0e-4;
+            entry.kind = fullCube ? kShapeKindFull : kShapeKindPartial;
+        } else {
+            entry.kind = kShapeKindPartial;
+        }
+        entry.verifiedSec = nowSec;
         for (std::uint32_t i = 0; i < entry.count; ++i) entry.boxes[i] = out[i];
     }
     return true;

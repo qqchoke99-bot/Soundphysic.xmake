@@ -97,8 +97,18 @@ private:
         ShapeFn function = nullptr;
         std::uint64_t epoch = 0;
         std::uint32_t count = 0;
+        std::uint8_t kind = 0; // 0 unset, 1 empty, 2 full cube, 3 partial
+        double verifiedSec = 0.0; // last provider verification (empty/full only)
         spr::VoxelBox boxes[8]{};
     };
+    // Empty and full-cube answers persist across frames and are re-verified with
+    // the provider on this fixed interval instead of every frame (the SPP
+    // empty-cell memo, adapted: there is no block-change hook here, so this
+    // interval is the invalidation bound for air<->full edits). Partial shapes -
+    // door, slab, fence, gate, snow layer, trapdoor, stair geometry - stay
+    // frame-scoped, so open/close is observed on the very next frame and the
+    // door seal can never serve a stale shape.
+    static constexpr double kShapeRevalidateSec = 0.5;
     // 4096 direct-mapped slots (~1.8 MB of zero-mapped BSS, only touched slots
     // commit): one busy frame's ray set is 2-4k unique cells, and at 1024 slots
     // they evicted each other inside a single pass (device hit rate stalled at
