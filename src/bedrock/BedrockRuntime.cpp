@@ -18,6 +18,7 @@
 #include "spr/RoomModes.hpp"
 #include "spr/SppRoomMeasurement.hpp"
 #include "spr/SoundVisualization.hpp"
+#include "spr/SourceRayBudget.hpp"
 #include "spr/WetOcclusion.hpp"
 #include "spr/SourceReflectionMix.hpp"
 #include "bedrock/GamePosition.hpp"
@@ -1785,17 +1786,16 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         hadOcclusionModeSnapshot_ = true;
 
         if (wantOcclusion || rtAudioEnabled || rtAudioChanged) {
-            // RT Audio (Beta) traces real per-source reflection paths and publishes the
-            // reflected source position to FMOD's normal 3D spatializer. Update at ~20 Hz,
-            // on toggles, and immediately for newly attached positioned channels.
-            // The cadence is time-based: `frame % 3` only equals 20 Hz at 60 FPS and
-            // silently became ~35 passes/second once the shape-box cache let devices
-            // reach 100+ FPS - every pass re-spends the full 448-ray budget on the
-            // game thread, so the old frame expression re-accelerated itself as the
-            // device got faster. 50 ms holds the documented ~20 Hz at any frame rate.
+            // Per-source traces also pass through the collision-shape collector.
+            // On 26.62 that game-thread call is much more expensive than a solid
+            // query, so use a lower source budget and 10 Hz cadence while voxel
+            // shapes are enabled. Solid-only mode retains the 20 Hz / 448-cast
+            // profile. This is time-based (not frame-based), so high FPS cannot
+            // accidentally multiply the amount of native work per second.
             static double s_lastSourceUpdateSec = -1.0;
+            const double sourceUpdateInterval = features.voxelShapes ? 0.10 : 0.05;
             const bool sourceUpdateDue =
-                (nowSeconds - s_lastSourceUpdateSec) >= 0.05;
+                (nowSeconds - s_lastSourceUpdateSec) >= sourceUpdateInterval;
             if (modesChanged || reenabledPerSource || rtAudioChanged ||
                 audio::FmodSourceOcclusion::hasPendingInitialOcclusion() ||
                 sourceUpdateDue) {
@@ -1811,7 +1811,10 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                 config.experimentalPermeation = rtAudioEnabled &&
                     features.reverbType == ReverbType::Modern;
                 audio::FmodSourceOcclusion::update(
-                    world_, config, occModes, rtAudioEnabled);
+                    world_, config, occModes, rtAudioEnabled,
+                    features.voxelShapes
+                        ? spr::SourceRayBudget::kVoxelShapeLimit
+                        : spr::SourceRayBudget::kLimit);
                 if (havePublishedRoom_)
                     audio::FmodChannelTap::forEachActiveChannel(&publishRoomToChannel);
             }

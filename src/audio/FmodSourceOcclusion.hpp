@@ -88,7 +88,8 @@ public:
     static void update(const spr::IBlockWorld& world,
                        const spr::SoundPhysicsConfig& config,
                        spr::OcclusionModeFlags modes,
-                       bool rayDirectionEnabled = false) noexcept;
+                       bool rayDirectionEnabled = false,
+                       std::uint32_t rayBudgetLimit = 448u) noexcept;
     // Lock-free query used by the FMOD set3DAttributes detour to forward the game's
     // source pose as the ray-cast reflected position while retaining the original pose.
     static bool rtAudioRedirectPosition(void* channel, float& x, float& y,

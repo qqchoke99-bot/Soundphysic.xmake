@@ -160,6 +160,11 @@ void BedrockBlockWorld::beginQueryFrame() noexcept {
         for (auto& entry : solidCache_) entry.epoch = 0;
         cacheEpoch_ = 1;
     }
+    // `fetchShapeBoxes` is called for every voxel crossed by every ray. Reading
+    // steady_clock inside that hot loop needlessly repeated a clock query tens of
+    // thousands of times per measurement; cache the timestamp once per frame.
+    cacheFrameTimeSec_ = std::chrono::duration<double>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
 #if defined(SPZR_NEWER_SUPPORT)
     // Cumulative shape-provider stats, at most one line every 5 s: proves
     // whether the collector ran this session, how often it succeeded or was
@@ -266,16 +271,21 @@ enum ShapeCacheKind : std::uint8_t {
 bool BedrockBlockWorld::fetchShapeBoxes(void* region, const std::int32_t* pos,
                                         spr::VoxelBox* out, std::size_t cap,
                                         std::size_t* count) const noexcept {
-    if (count) *count = 0;
-    if (!region || !pos || !out || !count || cap == 0) return false;
-    // Voxel-shapes switch (RT Audio card): Off makes every query behave as if
-    // no shape provider were bound - the game's collector is never entered and
-    // the DDA falls back to the cheap solid check (doors read as open,
-    // slabs/stairs as full blocks).
+    // Public queries (including the door-face material check) take a fresh
+    // feature/provider snapshot. raycast() uses the private variant below so it
+    // reads these atomics once per segment rather than once per traversed cell.
     const auto fn = FeatureState::instance().voxelShapesEnabled()
         ? shapeFunction_.load(std::memory_order_acquire)
         : nullptr;
-    if (!fn || !onGameThread()) return false;
+    return fetchShapeBoxesWithProvider(region, pos, out, cap, count, fn);
+}
+
+bool BedrockBlockWorld::fetchShapeBoxesWithProvider(
+    void* region, const std::int32_t* pos, spr::VoxelBox* out, std::size_t cap,
+    std::size_t* count, ShapeFn fn) const noexcept {
+    if (count) *count = 0;
+    if (!region || !pos || !out || !count || cap == 0 || !fn || !onGameThread())
+        return false;
     // Direct-mapped shape-box cache in front of the game collector. Rays
     // re-cross the same cells constantly - 400 room rays share their first
     // steps, the 20 offset occlusion rays are near-parallel - and every
@@ -296,10 +306,7 @@ bool BedrockBlockWorld::fetchShapeBoxes(void* region, const std::int32_t* pos,
     const spr::BlockPos cell{pos[0], pos[1], pos[2]};
     // Clock is only needed to age the persistent empty/full entries; partial
     // shapes compare frame epochs and never consult it.
-    const double nowSec = cacheEpoch_ != 0
-        ? std::chrono::duration<double>(
-              std::chrono::steady_clock::now().time_since_epoch()).count()
-        : 0.0;
+    const double nowSec = cacheEpoch_ != 0 ? cacheFrameTimeSec_ : 0.0;
     if (cacheEpoch_ != 0 && entry.kind != kShapeKindUnset && entry.region == region &&
         entry.function == fn && same(entry.position, cell)) {
         // Partial shapes (door/slab/fence/snow/trapdoor/stair) are frame-scoped
@@ -370,6 +377,14 @@ spr::RayHit BedrockBlockWorld::raycast(spr::Vec3 from, spr::Vec3 to,
     }
 
     spr::BlockPos cell{floorToInt(from.x), floorToInt(from.y), floorToInt(from.z)};
+    // Snapshot immutable-for-this-ray routing inputs and reuse one scratch array.
+    // The previous code value-initialized eight boxes (384 bytes) on every DDA
+    // step, including air cells; the collector only writes the `count` entries.
+    const ShapeFn shapeFn = FeatureState::instance().voxelShapesEnabled()
+        ? shapeFunction_.load(std::memory_order_acquire)
+        : nullptr;
+    void* const shapeRegion = region_.load(std::memory_order_acquire);
+    std::array<spr::VoxelBox, 8> shapeBoxes;
     const int stepX = (d.x > 0.0) - (d.x < 0.0);
     const int stepY = (d.y > 0.0) - (d.y < 0.0);
     const int stepZ = (d.z > 0.0) - (d.z < 0.0);
@@ -393,23 +408,17 @@ spr::RayHit BedrockBlockWorld::raycast(spr::Vec3 from, spr::Vec3 to,
         }
         bool shapeKnown = false;
         if ((!ignore || !same(cell, *ignore)) && validBlockPosition(cell)) {
-            // Gated like fetchShapeBoxes: voxel-shapes Off makes the provider
-            // read as unbound, so cells count as noProvider and use solidAt.
-            const auto shapeFn = FeatureState::instance().voxelShapesEnabled()
-                ? shapeFunction_.load(std::memory_order_acquire)
-                : nullptr;
-            void* region = region_.load(std::memory_order_acquire);
-            if (shapeFn && region) {
-                std::array<spr::VoxelBox, 8> boxes{};
+            if (shapeFn && shapeRegion) {
                 std::size_t count = 0;
                 const std::int32_t pos[3] = {cell.x, cell.y, cell.z};
-                if (fetchShapeBoxes(region, pos, boxes.data(), boxes.size(), &count) &&
-                    count <= boxes.size()) {
+                if (fetchShapeBoxesWithProvider(shapeRegion, pos, shapeBoxes.data(),
+                                                shapeBoxes.size(), &count, shapeFn) &&
+                    count <= shapeBoxes.size()) {
                     bool valid = true, found = false;
                     double nearest = 2.0;
                     spr::Vec3 hitNormal{};
                     for (std::size_t j = 0; j < count; ++j) {
-                        const auto& b = boxes[j];
+                        const auto& b = shapeBoxes[j];
                         const auto axis = [](double lo, double hi) noexcept {
                             return std::isfinite(lo) && std::isfinite(hi) && lo >= 0 && hi <= 1 && lo < hi;
                         };

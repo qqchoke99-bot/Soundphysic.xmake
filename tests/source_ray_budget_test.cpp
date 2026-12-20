@@ -62,6 +62,19 @@ int main() {
     check(budget.consumed() == SourceRayBudget::kLimit,
           "consumed never exceeds the unified ceiling");
 
+    // Precision collision shapes use a smaller independent ceiling while
+    // preserving the same hard-deny and primary/aux partition guarantees.
+    SourceRayBudget shapeBudget(SourceRayBudget::kVoxelShapeLimit);
+    check(shapeBudget.limit() == SourceRayBudget::kVoxelShapeLimit,
+          "precision-shape budget applies its lower pass ceiling");
+    check(shapeBudget.primaryAllowance() == 144 && shapeBudget.auxAllowance() == 48,
+          "precision-shape budget preserves a bounded 48-cast auxiliary reserve");
+    shapeBudget.commitPrimary(100000);
+    shapeBudget.commitAux(100000);
+    check(shapeBudget.consumed() == SourceRayBudget::kVoxelShapeLimit &&
+              shapeBudget.primaryAllowance() == 0 && shapeBudget.auxAllowance() == 0,
+          "precision-shape budget cannot exceed its smaller hard ceiling");
+
     // Wrapper: casts draw from the active partition only.
     CountingWorld world;
     SourceRayBudget fresh; // fresh budget for wrapper checks
