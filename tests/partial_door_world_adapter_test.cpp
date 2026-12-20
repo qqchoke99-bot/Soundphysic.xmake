@@ -10,8 +10,11 @@ using namespace sprbedrock;
 namespace {
 struct World { bool open = false; bool invalid = false; };
 bool solid(void*, const std::int32_t* p) {
-    // Wall at x=0, with a two-block door at z=0, y=0..1.
-    return p[0] == 0 && p[1] >= 0 && p[1] <= 2 && p[2] >= -1 && p[2] <= 1;
+    // Wall at x=0 with a two-block doorway at z=0, y=0..1. Door cells are
+    // non-solid exactly like the real game (device log: solidAt(door)=false);
+    // their closed state comes from the shape provider alone.
+    return p[0] == 0 && p[1] >= 0 && p[1] <= 2 && p[2] >= -1 && p[2] <= 1 &&
+           !(p[2] == 0 && p[1] <= 1);
 }
 bool identity(void*, const std::int32_t* p, char* out, std::size_t n) {
     // Door cells report a vanilla wooden-door id; everything else stays unknown.
@@ -24,9 +27,17 @@ bool identity(void*, const std::int32_t* p, char* out, std::size_t n) {
 bool shape(void* raw, const std::int32_t* p, spr::VoxelBox* boxes,
            std::size_t capacity, std::size_t* count) {
     const auto& world = *static_cast<World*>(raw);
-    if (p[0] != 0 || p[2] != 0 || p[1] < 0 || p[1] > 1 || capacity == 0) return false;
+    if (p[0] != 0 || p[2] != 0 || capacity == 0) return false;
+    if (world.invalid) {
+        // Corrupt collector output at the solid wall cell above the door: the
+        // raycast must reject it and fall back to the full cube.
+        if (p[1] != 2) return false;
+        *count = 1;
+        boxes[0] = {{-1,0,0},{1,1,1}};
+        return true;
+    }
+    if (p[1] < 0 || p[1] > 1) return false;
     *count = 1;
-    if (world.invalid) { boxes[0] = {{-1,0,0},{1,1,1}}; return true; }
     // A closed leaf covers x=0..1/8, and an open leaf z=0..1/8.
     boxes[0] = world.open ? spr::VoxelBox{{0,0,0},{1,1,0.125}}
                           : spr::VoxelBox{{0,0,0},{0.125,1,1}};
@@ -50,7 +61,7 @@ int main() {
     check(world.raycast({-1,0.5,0.05},{2,0.5,0.05},nullptr).hit, "open door leaf still blocks");
     check(world.raycast({-1,0.5,1.5},{2,0.5,1.5},nullptr).hit, "adjacent wall remains solid");
     region.invalid = true; world.beginQueryFrame();
-    check(world.raycast({-1,0.5,0.5},{2,0.5,0.5},nullptr).hit, "bad shape falls back to full cube");
+    check(world.raycast({-1,2.5,0.5},{2,2.5,0.5},nullptr).hit, "bad shape falls back to full cube");
 
     // Door seal material: a ray hit on the door panel must read full absorption,
     // the struck face decides `sealed` (broad face seals so the leak factor is
@@ -61,8 +72,9 @@ int main() {
     check(closedDoor.absorption == 1.0f && closedDoor.sealed,
           "closed door ray hit reads full sealed absorption");
     const auto reverbSide = world.acousticsAt({0,0,0});
-    check(!reverbSide.sealed,
-          "reverb query never takes the ray-hit seal branch");
+    check(reverbSide.absorption == 0.0f && reverbSide.reflectivity == 0.0f &&
+              !reverbSide.sealed,
+          "reverb query keeps the empty door profile (no ray-hit seal branch)");
     region.open = true; world.beginQueryFrame();
     const auto edgeDoor = world.acousticsAtRayHit({0,0,0}, {-1,0.5,0.05}, {2,0.5,0.05});
     check(edgeDoor.absorption == 1.0f && !edgeDoor.sealed,
