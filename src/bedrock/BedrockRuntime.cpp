@@ -1727,15 +1727,48 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
     static std::uint64_t s_fpsRepCache = 0;
     static std::uint64_t s_fpsRepNoProv = 0;
     if (inLoadedWorld) {
+        double frameDt = 0.0;
         if (s_fpsPrevSec > 0.0) {
-            const double dt = nowSeconds - s_fpsPrevSec;
+            frameDt = nowSeconds - s_fpsPrevSec;
             // Skip loading-scale gaps; they are not frame times.
-            if (dt > 0.0 && dt < 1.0) {
-                const double fps = 1.0 / dt;
+            if (frameDt > 0.0 && frameDt < 1.0) {
+                const double fps = 1.0 / frameDt;
                 s_fpsEma = s_fpsEma <= 0.0 ? fps : s_fpsEma * 0.92 + fps * 0.08;
             }
         }
         s_fpsPrevSec = nowSeconds;
+
+        // Freeze detector: a single frame over 250 ms is the "shutter
+        // freeze" players feel even when the EMA stays high. Name what moved
+        // during the freeze frame - collector counters jumping means our
+        // burst work caused it; flat counters clear the audio path and point
+        // at chunk generation / base game load instead. Rate-limited.
+        static double s_lastFreezeLog = -1.0;
+        static std::uint64_t s_frzCalls = 0;
+        static std::uint64_t s_frzAir = 0;
+        static std::uint64_t s_frzCache = 0;
+        if (frameDt > 0.25 && (nowSeconds - s_lastFreezeLog) >= 5.0) {
+            const auto calls = shapestats::calls.load(std::memory_order_relaxed);
+            const auto air = shapestats::airShortCircuits.load(std::memory_order_relaxed);
+            const auto cache = shapestats::cacheHits.load(std::memory_order_relaxed);
+            const auto dCalls = calls - s_frzCalls;
+            const auto dAir = air - s_frzAir;
+            const auto dCache = cache - s_frzCache;
+            const char* cause =
+                (dCalls >= 50)
+                    ? "voxel-shape collector burst during the freeze frame (our path)"
+                    : "counters flat - freeze outside the audio path (chunk gen/game load)";
+            SPZR_LOGW(
+                "frame freeze: {:.0f} ms frame (ema {:.0} fps, voxelShapes={}): "
+                "shapeCalls+d={} air+d={} cache+d={} -> {}",
+                frameDt * 1000.0, s_fpsEma,
+                features.voxelShapes ? "On" : "Off",
+                dCalls, dAir, dCache, cause);
+            s_lastFreezeLog = nowSeconds;
+            s_frzCalls = calls;
+            s_frzAir = air;
+            s_frzCache = cache;
+        }
         if (s_fpsEma > 0.0 && s_fpsEma < 100.0) {
             if (s_fpsBelowSince < 0.0) {
                 s_fpsBelowSince = nowSeconds;

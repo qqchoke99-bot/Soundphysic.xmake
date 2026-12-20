@@ -37,13 +37,13 @@ int main() {
     state.setSoundVisualization(false);
     check(!state.get().soundVisualization, "Sound visualization switches off");
     check(value.rayPreset == sprbedrock::spr::RayPreset::Default, "Ray Master defaults to Default");
-    state.setCustomRayCounts({80, 120, 16, 11});
+    state.setCustomRayCounts({60, 50, 16, 11});
     state.setRayPreset(sprbedrock::spr::RayPreset::Custom);
-    check(state.get().effectiveRayCounts().basic == 80 && state.get().effectiveRayCounts().directional == 120 && state.get().effectiveRayCounts().primary == 16 && state.applyTo({}).maxOcclusionRays == 11, "Custom uses the chosen counts");
+    check(state.get().effectiveRayCounts().basic == 60 && state.get().effectiveRayCounts().directional == 50 && state.get().effectiveRayCounts().primary == 16 && state.applyTo({}).maxOcclusionRays == 11, "Custom uses the chosen counts");
     state.setRayPreset(sprbedrock::spr::RayPreset::High);
-    check(state.get().effectiveRayCounts().basic == 100 && state.get().effectiveRayCounts().directional == 150 && state.get().effectiveRayCounts().primary == 32 && state.applyTo({}).maxOcclusionRays == 32 && state.get().reverb, "High uses fixed maximum counts");
+    check(state.get().effectiveRayCounts().basic == 68 && state.get().effectiveRayCounts().directional == 68 && state.get().effectiveRayCounts().primary == 32 && state.applyTo({}).maxOcclusionRays == 32 && state.get().reverb, "High uses fixed maximum counts");
     state.setRayPreset(sprbedrock::spr::RayPreset::Default);
-    check(state.get().effectiveRayCounts().basic == 32 && state.get().effectiveRayCounts().directional == 90 && state.get().effectiveRayCounts().primary == 24 && state.applyTo({}).maxOcclusionRays == 20 && state.get().reverb, "Default restores the original counts");
+    check(state.get().effectiveRayCounts().basic == 32 && state.get().effectiveRayCounts().directional == 68 && state.get().effectiveRayCounts().primary == 24 && state.applyTo({}).maxOcclusionRays == 20 && state.get().reverb, "Default restores the original counts");
     check(value.soundOcclusion && value.occlusionLowpass && value.occlusionVolume,
           "occlusion sub-controls and occlusion volume start enabled");
     state.setRayPreset(sprbedrock::spr::RayPreset::Custom);

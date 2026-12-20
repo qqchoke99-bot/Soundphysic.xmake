@@ -10,7 +10,12 @@ namespace sprbedrock::spr {
 // affected measurement if exhausted() is true.
 class RoomRayBudget final : public IBlockWorld {
 public:
-    static constexpr std::uint32_t kLimit = 400;
+    // Perf cut: 400 -> 280 casts per room measurement. Not 200: at 200 the
+    // evaluator stage overruns in dense geometry, the measurement
+    // self-discards, and cave/tunnel reverb goes completely dry (measured:
+    // 30/30 walk steps withdrew with wet=0). 280 completes the worst-case
+    // walk at the new 32/68 ray caps while staying 30% under the old 400.
+    static constexpr std::uint32_t kLimit = 280;
     explicit RoomRayBudget(const IBlockWorld& world) noexcept : world_(world) {}
     bool queriesAvailable() const noexcept override { return world_.queriesAvailable(); }
     RayHit raycast(Vec3 from, Vec3 to, const BlockPos* ignore) const noexcept override {

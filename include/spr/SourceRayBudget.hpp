@@ -10,7 +10,7 @@ namespace sprbedrock::spr {
 // One explicit per-update ceiling over EVERY source-related world.raycast:
 // direct occlusion, legacy direction evaluation, corner paths and source
 // reflections. Room measurement casts keep their separate RoomRayBudget
-// (400-cast) ceiling; this budget is independent of it.
+// (280-cast) ceiling; this budget is independent of it.
 //
 // The ceiling splits into a primary partition (direct occlusion + direction
 // evaluation) and an auxiliary reserve (corner paths + source reflections),
@@ -25,8 +25,8 @@ namespace sprbedrock::spr {
 class SourceRayBudget final {
 public:
     // Unified ceiling for a single FmodSourceOcclusion::update pass across
-    // all active sources.
-    static constexpr std::uint32_t kLimit = 448;
+    // all active sources. User-directed perf cut: 448 -> 200.
+    static constexpr std::uint32_t kLimit = 200;
     // The 26.62 game-thread shape collector is substantially more expensive than
     // the solid-only query. Use this lower ceiling while precise voxel shapes are
     // active; the caller also spaces those passes farther apart.

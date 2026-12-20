@@ -25,6 +25,9 @@
 #include "spr/EnvironmentRaycaster.hpp"
 #include "spr/SoundPhysicsConfig.hpp"
 #include "spr/ChordMeanFreePath.hpp"
+#ifdef SPZR_HOST_TEST
+#include <cstdio>
+#endif
 #include "spr/SppRoomMeasurement.hpp"
 
 #include <algorithm>
@@ -236,12 +239,25 @@ private:
         out.directionalPrimaryRays = directional;
         out.reflectionPrimaryRays = primary;
 
+#ifdef SPZR_HOST_TEST
+        // Host-only: name the withdraw reason so budget-vs-sanity regressions
+        // are visible in test logs (never compiled into the device build).
+        const auto dbgWithdraw = [&](const char* stage) {
+            std::printf("[room-ctrl] withdraw@%s casts=%u exhausted=%d basic=%u dir=%u\n",
+                        stage, budget.casts(), budget.exhausted() ? 1 : 0,
+                        basic, directional);
+        };
+#else
+        const auto dbgWithdraw = [](const char*) {};
+#endif
+
         // 1. Spherical environment probe, capped to reserve rays for other stages.
         RaycastSettings raySettings{};
         raySettings.rayCount = basic;
         out.base = measureEnvironment(budget, listener, raySettings);
-        if (budget.exhausted()) return withdrawExhausted();
+        if (budget.exhausted()) { dbgWithdraw("env-exhausted"); return withdrawExhausted(); }
         if (!probeIsSane(out.base.probe)) {
+            dbgWithdraw("env-unsane");
             return withdraw();
         }
 
@@ -249,8 +265,9 @@ private:
         DirectionalRoomSettings directionalSettings{};
         directionalSettings.rayCount = directional;
         out.directional = measureDirectionalRoom(budget, listener, directionalSettings);
-        if (budget.exhausted()) return withdrawExhausted();
+        if (budget.exhausted()) { dbgWithdraw("dir-exhausted"); return withdrawExhausted(); }
         if (!out.directional.valid) {
+            dbgWithdraw("dir-invalid");
             return withdraw();
         }
         out.base.probe.listenerUnderwater = out.directional.listenerUnderwater;
@@ -259,7 +276,7 @@ private:
         // primary-ray allocation. Legacy (probe disabled) leaves snapshot.spp
         // empty, costs zero extra casts, and publishes the pre-SPP baseline.
         // Modern traces double the stage primary (up to 64 Fibonacci paths),
-        // bounded by whatever is left of the 400-cast room budget after this
+        // bounded by whatever is left of the 280-cast room budget after this
         // stage so the evaluator keeps its primary and the ceiling is never
         // crossed; the floor keeps today's behavior if headroom is short.
         if (sppProbeEnabled_) {
@@ -268,7 +285,7 @@ private:
             const unsigned sppRays =
                 std::max(primary, std::min(primary * 2u, static_cast<unsigned>(headroom)));
             out.spp = measureSppRoom(budget, listener, out.base, &out.directional, sppRays);
-            if (budget.exhausted()) return withdrawExhausted();
+            if (budget.exhausted()) { dbgWithdraw("spp-exhausted"); return withdrawExhausted(); }
         }
 
         // 4. SPR 4-band + echo evaluator with the same primary-ray allocation.
@@ -286,7 +303,7 @@ private:
         input.ambient = true;
         input.sourceMaxDistance = 64.0f;
         AcousticResult eval = AcousticEvaluator::evaluate(budget, evalConfig, input);
-        if (budget.exhausted()) return withdrawExhausted();
+        if (budget.exhausted()) { dbgWithdraw("eval-exhausted"); return withdrawExhausted(); }
         sanitizeResult(eval, listener);
 
         const auto& dir = out.directional;

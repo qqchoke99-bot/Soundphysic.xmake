@@ -35,7 +35,7 @@ int main() {
     };
 
     // Partition contract: one explicit ceiling, two explicit reserves.
-    check(SourceRayBudget::kLimit == 448, "unified ceiling is 448");
+    check(SourceRayBudget::kLimit == 200, "unified ceiling is 200");
     check(SourceRayBudget::kAuxReserve == 48, "aux reserve stays 48");
     check(SourceRayBudget::kPrimaryLimit == SourceRayBudget::kLimit -
               SourceRayBudget::kAuxReserve, "primary + aux == limit");

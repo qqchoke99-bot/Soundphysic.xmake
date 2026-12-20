@@ -12,11 +12,11 @@ struct World final : IBlockWorld {
 int main() {
     World world;
     RoomRayBudget budget(world);
-    for (unsigned i = 0; i < 400; ++i) budget.raycast({}, {1,0,0}, nullptr);
-    const bool before = world.count == 400 && budget.casts() == 400 &&
+    for (unsigned i = 0; i < 280; ++i) budget.raycast({}, {1,0,0}, nullptr);
+    const bool before = world.count == 280 && budget.casts() == 280 &&
                         budget.remaining() == 0 && !budget.exhausted();
     budget.raycast({}, {1,0,0}, nullptr);
-    const bool ok = before && world.count == 400 && budget.exhausted();
+    const bool ok = before && world.count == 280 && budget.exhausted();
     std::printf("room ray hard limit: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
