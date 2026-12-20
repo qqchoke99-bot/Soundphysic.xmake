@@ -1711,6 +1711,87 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
     const bool inputsValid = havePosition && region != nullptr && world_.available();
     const bool regionChanged = (region != priorRegion);
 
+    // FPS requirement guard: the audio path must leave the device at
+    // 100-120 fps. When the smoothed rate sits below 100 for a sustained
+    // window, name the dominant suspect from counters we already keep, so a
+    // shortfall always ships with a cause instead of a shrug. Transient
+    // hitches do not arm it (2 s), and reports are rate-limited to one per
+    // 10 s. Host tests cannot measure device fps (no renderer); this guard
+    // is the requirement check and its verdict is the device-side evidence.
+    static double s_fpsPrevSec = 0.0;
+    static double s_fpsEma = 0.0;
+    static double s_fpsBelowSince = -1.0;
+    static double s_fpsLastReport = -1.0;
+    static std::uint64_t s_fpsRepCalls = 0;
+    static std::uint64_t s_fpsRepAir = 0;
+    static std::uint64_t s_fpsRepCache = 0;
+    static std::uint64_t s_fpsRepNoProv = 0;
+    if (inLoadedWorld) {
+        if (s_fpsPrevSec > 0.0) {
+            const double dt = nowSeconds - s_fpsPrevSec;
+            // Skip loading-scale gaps; they are not frame times.
+            if (dt > 0.0 && dt < 1.0) {
+                const double fps = 1.0 / dt;
+                s_fpsEma = s_fpsEma <= 0.0 ? fps : s_fpsEma * 0.92 + fps * 0.08;
+            }
+        }
+        s_fpsPrevSec = nowSeconds;
+        if (s_fpsEma > 0.0 && s_fpsEma < 100.0) {
+            if (s_fpsBelowSince < 0.0) {
+                s_fpsBelowSince = nowSeconds;
+                // The report window starts when the shortfall arms.
+                s_fpsRepCalls = shapestats::calls.load(std::memory_order_relaxed);
+                s_fpsRepAir = shapestats::airShortCircuits.load(std::memory_order_relaxed);
+                s_fpsRepCache = shapestats::cacheHits.load(std::memory_order_relaxed);
+                s_fpsRepNoProv = shapestats::noProvider.load(std::memory_order_relaxed);
+            }
+            if ((nowSeconds - s_fpsBelowSince) >= 2.0 &&
+                (nowSeconds - s_fpsLastReport) >= 10.0) {
+                const auto calls = shapestats::calls.load(std::memory_order_relaxed);
+                const auto air = shapestats::airShortCircuits.load(std::memory_order_relaxed);
+                const auto cache = shapestats::cacheHits.load(std::memory_order_relaxed);
+                const auto noProv = shapestats::noProvider.load(std::memory_order_relaxed);
+                const auto dCalls = calls - s_fpsRepCalls;
+                const auto dAir = air - s_fpsRepAir;
+                const auto dCache = cache - s_fpsRepCache;
+                const auto dNoProv = noProv - s_fpsRepNoProv;
+                const char* cause = nullptr;
+                if (!features.voxelShapes) {
+                    cause = "voxel shapes are OFF - not the shape path; suspect "
+                            "room/source pass bursts or base game load";
+                } else if (dCalls >= 500) {
+                    cause = "voxel-shape collector is the primary suspect "
+                            "(per-cell game queries on this window)";
+                } else if (dNoProv >= 500) {
+                    cause = "shape provider unbound (noProvider climbing)";
+                } else {
+                    cause = "no audio-shape suspect dominant - base game/renderer "
+                            "load or room/source pass bursts";
+                }
+                SPZR_LOGW(
+                    "fps guard: {:.0} fps below the100-120 requirement for {:.1}s "
+                    "(voxelShapes={} sourceLimit={}): window shapeCalls={} air={} "
+                    "cache={} noProvider={} -> {}",
+                    s_fpsEma, nowSeconds - s_fpsBelowSince,
+                    features.voxelShapes ? "On" : "Off",
+                    features.voxelShapes ? 192u : 448u,
+                    dCalls, dAir, dCache, dNoProv, cause);
+                s_fpsLastReport = nowSeconds;
+                s_fpsRepCalls = calls;
+                s_fpsRepAir = air;
+                s_fpsRepCache = cache;
+                s_fpsRepNoProv = noProv;
+            }
+        } else {
+            s_fpsBelowSince = -1.0;
+        }
+    } else {
+        // Menus/loading: re-arm cleanly so resume does not inherit stale times.
+        s_fpsPrevSec = 0.0;
+        s_fpsEma = 0.0;
+        s_fpsBelowSince = -1.0;
+    }
+
     // Compute smooth, teleport-safe listener velocity for 3D Doppler. Reset on world
     // exit or dimension/region transitions so teleports never produce pitch spikes.
     spr::Vec3 listenerVel{};
