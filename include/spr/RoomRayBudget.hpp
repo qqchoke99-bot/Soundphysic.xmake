@@ -10,15 +10,7 @@ namespace sprbedrock::spr {
 // affected measurement if exhausted() is true.
 class RoomRayBudget final : public IBlockWorld {
 public:
-    // Perf cut: 400 -> 360 casts per room measurement. Device-measured
-    // necessity: at 280 every real-world measurement died at the evaluator
-    // stage (probes + dense-geometry retries + SPP + evaluator need
-    // ~300-340), so reverb and echo never published (logcat:
-    // "room withdraw: eval-exhausted casts=280" at every adaptive level).
-    // 360 completes the worst case with headroom while staying 10% under
-    // the old 400; the user-visible ray cuts (68/68 counts, 200 source
-    // ceiling) are unaffected by this safety cap.
-    static constexpr std::uint32_t kLimit = 360;
+    static constexpr std::uint32_t kLimit = 400;
     explicit RoomRayBudget(const IBlockWorld& world) noexcept : world_(world) {}
     bool queriesAvailable() const noexcept override { return world_.queriesAvailable(); }
     RayHit raycast(Vec3 from, Vec3 to, const BlockPos* ignore) const noexcept override {

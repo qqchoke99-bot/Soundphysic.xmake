@@ -10,7 +10,7 @@ namespace sprbedrock::spr {
 // One explicit per-update ceiling over EVERY source-related world.raycast:
 // direct occlusion, legacy direction evaluation, corner paths and source
 // reflections. Room measurement casts keep their separate RoomRayBudget
-// (360-cast) ceiling; this budget is independent of it.
+// (400-cast) ceiling; this budget is independent of it.
 //
 // The ceiling splits into a primary partition (direct occlusion + direction
 // evaluation) and an auxiliary reserve (corner paths + source reflections),
@@ -25,40 +25,27 @@ namespace sprbedrock::spr {
 class SourceRayBudget final {
 public:
     // Unified ceiling for a single FmodSourceOcclusion::update pass across
-    // all active sources. User-directed perf cut: 448 -> 200.
-    static constexpr std::uint32_t kLimit = 200;
-    // The 26.62 game-thread shape collector is substantially more expensive than
-    // the solid-only query. Use this lower ceiling while precise voxel shapes are
-    // active; the caller also spaces those passes farther apart.
-    static constexpr std::uint32_t kVoxelShapeLimit = 192;
+    // all active sources.
+    static constexpr std::uint32_t kLimit = 448;
     // Auxiliary reserve shared by corner-path and source-reflection searches.
     static constexpr std::uint32_t kAuxReserve = 48;
     static constexpr std::uint32_t kPrimaryLimit = kLimit - kAuxReserve;
 
-    explicit SourceRayBudget(std::uint32_t limit = kLimit) noexcept
-        : limit_(std::clamp(limit, 1u, kLimit)),
-          auxLimit_(std::min(kAuxReserve, limit_ / 4u)),
-          primaryLimit_(limit_ - auxLimit_) {}
-
-    std::uint32_t primaryAllowance() const noexcept { return primaryLimit_ - primaryUsed_; }
-    std::uint32_t auxAllowance() const noexcept { return auxLimit_ - auxUsed_; }
+    std::uint32_t primaryAllowance() const noexcept { return kPrimaryLimit - primaryUsed_; }
+    std::uint32_t auxAllowance() const noexcept { return kAuxReserve - auxUsed_; }
 
     void commitPrimary(std::uint32_t casts) noexcept {
-        primaryUsed_ = std::min(primaryLimit_, primaryUsed_ + casts);
+        primaryUsed_ = std::min(kPrimaryLimit, primaryUsed_ + casts);
     }
     void commitAux(std::uint32_t casts) noexcept {
-        auxUsed_ = std::min(auxLimit_, auxUsed_ + casts);
+        auxUsed_ = std::min(kAuxReserve, auxUsed_ + casts);
     }
 
     std::uint32_t primaryUsed() const noexcept { return primaryUsed_; }
     std::uint32_t auxUsed() const noexcept { return auxUsed_; }
     std::uint32_t consumed() const noexcept { return primaryUsed_ + auxUsed_; }
-    std::uint32_t limit() const noexcept { return limit_; }
 
 private:
-    const std::uint32_t limit_;
-    const std::uint32_t auxLimit_;
-    const std::uint32_t primaryLimit_;
     std::uint32_t primaryUsed_ = 0;
     std::uint32_t auxUsed_ = 0;
 };

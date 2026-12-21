@@ -1167,8 +1167,7 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
 void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
                                  const spr::SoundPhysicsConfig& config,
                                  spr::OcclusionModeFlags modes,
-                                 bool rayDirectionEnabled,
-                                 std::uint32_t rayBudgetLimit) noexcept {
+                                 bool rayDirectionEnabled) noexcept {
     if (!config.enabled) return;
 
     const spr::Vec3 listener{
@@ -1282,10 +1281,7 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
     // RoomRayBudget ceiling. The wrapper hard-denies casts once a partition
     // is exhausted; a denied source is deferred whole rather than published
     // from an incomplete measurement.
-    // Precision voxel collision queries invoke the game's per-block collector.
-    // The caller supplies a smaller ceiling when that path is enabled; clamp it
-    // again here so a bad caller cannot exceed the established hard maximum.
-    spr::SourceRayBudget budget(rayBudgetLimit);
+    spr::SourceRayBudget budget;
     spr::SourceRayBudgetWorld budgetWorld(world, budget);
 
     // Audibility-prioritized order for spending the budget: sources without

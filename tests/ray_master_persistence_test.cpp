@@ -12,7 +12,7 @@ int main() {
     const std::string file = std::string(directory) + "/ray-master.settings";
     spzr::launcher::setRayMasterDirectory(directory);
     spzr::launcher::applyRayMasterConfig("basic", "33");
-    spzr::launcher::applyRayMasterConfig("directional", "60");
+    spzr::launcher::applyRayMasterConfig("directional", "137");
     spzr::launcher::applyRayMasterConfig("primary", "19");
     spzr::launcher::applyRayMasterConfig("occlusion", "29");
     spzr::launcher::applyRayMasterConfig("preset", "1");
@@ -23,7 +23,7 @@ int main() {
     const auto restored = state.get();
     const auto counts = restored.effectiveRayCounts();
     bool ok = restored.rayPreset == spr::RayPreset::Custom && counts.basic == 33 &&
-              counts.directional == 60 && counts.primary == 19 && counts.occlusion == 29;
+              counts.directional == 137 && counts.primary == 19 && counts.occlusion == 29;
     spzr::launcher::applyRayMaster(false);
     ok = ok && state.get().rayPreset == spr::RayPreset::Custom;
     spzr::launcher::applyRayMasterConfig("preset", "2");
@@ -38,7 +38,7 @@ int main() {
         spzr::launcher::setRayMasterDirectory(directory);
         const auto old = state.get();
         ok = ok && old.rayPreset == spr::RayPreset::Custom &&
-             old.customRayCounts.basic == 68 && old.customRayCounts.directional == 68 &&
+             old.customRayCounts.basic == 100 && old.customRayCounts.directional == 150 &&
              old.customRayCounts.primary == 19 && old.customRayCounts.occlusion == 29;
     } else ok = false;
     std::remove(file.c_str());

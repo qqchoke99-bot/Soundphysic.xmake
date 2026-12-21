@@ -86,9 +86,6 @@ public:
 private:
     spr::MaterialAcoustics acousticsAtImpl(spr::BlockPos block, bool rayHit,
                                            spr::Vec3 rayFrom, spr::Vec3 rayTo) const noexcept;
-    bool fetchShapeBoxesWithProvider(void* region, const std::int32_t* pos,
-                                     spr::VoxelBox* out, std::size_t cap,
-                                     std::size_t* count, ShapeFn fn) const noexcept;
     bool solidAt(spr::BlockPos block) const noexcept;
     bool onGameThread() const noexcept;
     // Classifies a BlockType singleton as air via the identity callback,
@@ -107,7 +104,6 @@ private:
     static constexpr std::size_t kSolidCacheSize = 4096;
     mutable std::array<SolidCacheEntry, kSolidCacheSize> solidCache_{};
     std::uint64_t cacheEpoch_ = 0; // accessed exclusively by the game thread
-    double cacheFrameTimeSec_ = 0.0; // one clock read per frame, never per voxel
 
     struct ShapeCacheEntry {
         spr::BlockPos position{};
