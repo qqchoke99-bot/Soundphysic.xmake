@@ -1748,16 +1748,26 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         static std::uint64_t s_frzAir = 0;
         static std::uint64_t s_frzCache = 0;
         static std::uint64_t s_frzTypeShape = 0;
+        // Baselines advance EVERY frame so the deltas describe the freeze
+        // frame itself. When they only advanced on an actual freeze log the
+        // deltas spanned seconds of normal work and blamed our path for
+        // vanilla hiccups (spzr-log-2: d=911 accumulated over 34 s was
+        // attributed to one 894 ms rain/entity frame).
+        const auto frzCalls = shapestats::calls.load(std::memory_order_relaxed);
+        const auto frzAir =
+            shapestats::airShortCircuits.load(std::memory_order_relaxed);
+        const auto frzCache = shapestats::cacheHits.load(std::memory_order_relaxed);
+        const auto frzTypeShape =
+            shapestats::typeShapeShortCircuits.load(std::memory_order_relaxed);
+        const auto dCalls = frzCalls - s_frzCalls;
+        const auto dAir = frzAir - s_frzAir;
+        const auto dCache = frzCache - s_frzCache;
+        const auto dTypeShape = frzTypeShape - s_frzTypeShape;
+        s_frzCalls = frzCalls;
+        s_frzAir = frzAir;
+        s_frzCache = frzCache;
+        s_frzTypeShape = frzTypeShape;
         if (frameDt > 0.25 && (nowSeconds - s_lastFreezeLog) >= 5.0) {
-            const auto calls = shapestats::calls.load(std::memory_order_relaxed);
-            const auto air = shapestats::airShortCircuits.load(std::memory_order_relaxed);
-            const auto cache = shapestats::cacheHits.load(std::memory_order_relaxed);
-            const auto typeShape =
-                shapestats::typeShapeShortCircuits.load(std::memory_order_relaxed);
-            const auto dCalls = calls - s_frzCalls;
-            const auto dAir = air - s_frzAir;
-            const auto dCache = cache - s_frzCache;
-            const auto dTypeShape = typeShape - s_frzTypeShape;
             const char* cause =
                 (dCalls >= 50)
                     ? "voxel-shape collector burst during the freeze frame (our path)"
@@ -1769,10 +1779,6 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                 features.voxelShapes ? "On" : "Off",
                 dCalls, dAir, dTypeShape, dCache, cause);
             s_lastFreezeLog = nowSeconds;
-            s_frzCalls = calls;
-            s_frzAir = air;
-            s_frzCache = cache;
-            s_frzTypeShape = typeShape;
         }
         if (s_fpsEma > 0.0 && s_fpsEma < 100.0) {
             if (s_fpsBelowSince < 0.0) {
@@ -2132,11 +2138,37 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         // above and the cadence re-measures within 500 ms of the first toggle.
         const bool roomConsumers = features.reverb || features.echo ||
                                    roomFeatures.rtAudio;
-        const auto snap = roomConsumers
-            ? roomController_.step(
-                  world_, position, reinterpret_cast<std::uintptr_t>(region),
-                  nowSeconds, spr::RoomAcousticController::kDefaultIntervalSeconds)
-            : spr::RoomAcousticSnapshot{};
+        // Frame-time-aware measurement: never START a 400-cast room trace in
+        // a frame that is already struggling. Device log shows rain/entity
+        // hiccups of 444-894 ms; stacking the trace on top turns a vanilla
+        // stutter into a longer shutter. Frames at or under 100 ms keep the
+        // exact cadence; a struggling frame defers the trace until the
+        // interval has passed plus a 250 ms grace, so reverb staleness stays
+        // bounded at interval + 250 ms even under sustained load. The held
+        // snapshot replays in between so the publish/tick path keeps running
+        // with the last known room.
+        static double s_roomPrevSec = -1.0;
+        static double s_lastRoomCallSec = -1.0;
+        static spr::RoomAcousticSnapshot s_heldSnap{};
+        const double roomFrameDt =
+            s_roomPrevSec > 0.0 ? nowSeconds - s_roomPrevSec : 0.0;
+        s_roomPrevSec = nowSeconds;
+        const bool roomOverdue =
+            s_lastRoomCallSec < 0.0 ||
+            (nowSeconds - s_lastRoomCallSec) >=
+                spr::RoomAcousticController::kDefaultIntervalSeconds + 0.25;
+        spr::RoomAcousticSnapshot snap{};
+        if (roomConsumers) {
+            if (roomFrameDt <= 0.10 || roomOverdue) {
+                s_lastRoomCallSec = nowSeconds;
+                snap = roomController_.step(
+                    world_, position, reinterpret_cast<std::uintptr_t>(region),
+                    nowSeconds, spr::RoomAcousticController::kDefaultIntervalSeconds);
+                s_heldSnap = snap;
+            } else {
+                snap = s_heldSnap;
+            }
+        }
 
         if (!snap.valid) {
             // The controller invalidates a measurement when it has no world yet. If a

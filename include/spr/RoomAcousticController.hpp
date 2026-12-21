@@ -228,7 +228,20 @@ private:
         const auto adaptive = adaptiveRayBudget_.apply(rayCounts_);
         const unsigned basic = adaptive.basic;
         const unsigned directional = adaptive.directional;
-        const unsigned reserved = basic + 2u * directional + 18u;
+        // Primary is figured against the CONFIGURED maxima, never the
+        // adaptive-reduced counts: handing the freed budget back to primary
+        // inverts the hysteresis - level up shrinks basic/dir, the freed room
+        // raises primary (device log spzr-log-2: primary=10 at level 0 but
+        // primary=19 at level 2), the eval stage then costs far more, it
+        // exhausts the 400-cast budget, the withdraw observes costly, and the
+        // level rises again. The controller pins at level 2 in a permanent
+        // eval-exhausted loop and reverb never publishes another indoor
+        // measurement. Against the configured maxima the freed budget goes
+        // back to the room (stages get cheaper as the level rises), which is
+        // the direction the hysteresis was designed to run.
+        const auto configured = clampRayCounts(rayCounts_);
+        const unsigned reserved =
+            configured.basic + 2u * configured.directional + 18u;
         const unsigned stageBudget = RoomRayBudget::kLimit - 50u;
         const unsigned available = reserved < stageBudget ? stageBudget - reserved : 0u;
         const unsigned primary = std::min(adaptive.primary, std::max(8u, available / 12u));
