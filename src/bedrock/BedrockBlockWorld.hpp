@@ -127,12 +127,20 @@ private:
     // frame-scoped, so open/close is observed on the very next frame and the
     // door seal can never serve a stale shape.
     static constexpr double kShapeRevalidateSec = 0.5;
-    // 4096 direct-mapped slots (~1.8 MB of zero-mapped BSS, only touched slots
-    // commit): one busy frame's ray set is 2-4k unique cells, and at 1024 slots
-    // they evicted each other inside a single pass (device hit rate stalled at
-    // 15-24%). Collisions are misses, never false hits.
-    static constexpr std::size_t kShapeCacheSize = 4096;
+    // 8192 entries as 4-way set-associative sets (2048 sets x 4 ways, ~1.9 MB
+    // of zero-mapped BSS, only touched slots commit): a busy multi-source
+    // frame examines 8-16k distinct cells, and the previous direct-mapped
+    // layouts evicted each other inside a single pass (the 1024-slot
+    // configuration stalled at a 15-24% device hit rate; 4096 direct-mapped
+    // still thrashes once all sources trace together in an open field).
+    // Collisions are misses, never false hits.
+    static constexpr std::size_t kShapeCacheWays = 4;
+    static constexpr std::size_t kShapeCacheSets = 2048;
+    static constexpr std::size_t kShapeCacheSize = kShapeCacheSets * kShapeCacheWays;
     mutable std::array<ShapeCacheEntry, kShapeCacheSize> shapeCache_{};
+    // Per-set round-robin victim selector (game thread only, same contract as
+    // cacheEpoch_).
+    mutable std::array<std::uint8_t, kShapeCacheSets> shapeClock_{};
     std::atomic<void*> region_{nullptr};
     std::atomic<SolidFn> solidFunction_{nullptr};
     std::atomic<BlockIdentityFn> identityFunction_{nullptr};
@@ -147,6 +155,27 @@ private:
     };
     static constexpr std::size_t kTypeKindCacheSize = 64;
     mutable std::array<TypeKindEntry, kTypeKindCacheSize> typeKinds_{};
+    // Phase B type-level shape-empty memo: once the collector has verified
+    // that a BlockType's collision shape is empty at some position, every
+    // other cell of the same type is empty too. Grass, ferns and canopy
+    // leaves are the open field's dominant non-air cells and each cell used
+    // to pay a full collector round-trip per revalidation window. Keyed by
+    // the type singleton ONLY: partial and full answers stay position-keyed
+    // because their boxes can depend on block state (slab top/bottom, stair
+    // facing, double slab), and an empty answer for one state of a type is
+    // the only cross-position sharing that stays inside the existing
+    // staleness contract - bounded by kShapeRevalidateSec, the identical
+    // invalidation window a per-position empty entry already had (a state
+    // that grows into a collision, e.g. bamboo stage, is corrected within
+    // the same bound as before). Game-thread only; cleared with the binding.
+    struct TypeEmptyEntry {
+        const void* type = nullptr;
+        void* region = nullptr;
+        ShapeFn function = nullptr;
+        double verifiedSec = 0.0;
+    };
+    static constexpr std::size_t kTypeEmptyCacheSize = 256;
+    mutable std::array<TypeEmptyEntry, kTypeEmptyCacheSize> typeEmpty_{};
     std::atomic<std::thread::id> gameThread_{};
     std::atomic<float> defaultReflectivity_{0.5f};
 };

@@ -142,8 +142,13 @@ void BedrockBlockWorld::setVerifiedTypePtrProvider(BlockTypePtrFn fn) noexcept {
 bool BedrockBlockWorld::isAirType(void* region, const std::int32_t* pos,
                                   const void* type) const noexcept {
     if (!type) return false;
-    auto& slot =
-        typeKinds_[reinterpret_cast<std::uintptr_t>(type) % kTypeKindCacheSize];
+    // Multiplicative mix: raw pointer modulo is alignment-degenerate (8-byte
+    // aligned singletons touch only 8 of the 64 slots), so conflicting types
+    // kept evicting each other's classification. Pure hash quality; the
+    // match and fallback semantics are unchanged.
+    const auto kindKey = static_cast<std::uint32_t>(
+        (reinterpret_cast<std::uintptr_t>(type) >> 4) * 2654435761u);
+    auto& slot = typeKinds_[kindKey % kTypeKindCacheSize];
     if (slot.type == type && slot.kind != 0) return slot.kind == 1;
     const auto identity = identityFunction_.load(std::memory_order_acquire);
     bool isAir = false;
@@ -169,6 +174,7 @@ void BedrockBlockWorld::clear() noexcept {
     identityFunction_.store(nullptr, std::memory_order_release);
     gameThread_.store(std::thread::id{}, std::memory_order_release);
     for (auto& slot : typeKinds_) slot = {};
+    for (auto& memo : typeEmpty_) memo = {};
 }
 
 bool BedrockBlockWorld::available() const noexcept {
@@ -318,46 +324,71 @@ bool BedrockBlockWorld::fetchShapeBoxesWithProvider(
     if (count) *count = 0;
     if (!region || !pos || !out || !count || cap == 0 || !fn || !onGameThread())
         return false;
-    // Direct-mapped shape-box cache in front of the game collector. Rays
-    // re-cross the same cells constantly - 400 room rays share their first
-    // steps, the 20 offset occlusion rays are near-parallel - and every
-    // provider call runs the full collector chain (getter, vtable, vector
-    // alloc/free, clip). On device that is microseconds per cell and was
-    // measured as ~60% of trace time. Partial shapes stay frame-scoped via
-    // cacheEpoch_ (a door flip is seen next frame, the same contract as
-    // solidCache_); empty and full-cube cells persist for the fixed
-    // kShapeRevalidateSec interval because a block edit that changes their
-    // class is bounded by that interval, and they hold no state a reverb or
-    // occlusion consumer can observe sooner than the next measurement.
-    // Collisions are misses, never false hits. Provider failures are not
-    // cached so the per-stage failure stats stay exact.
+    // 4-way set-associative shape-box cache in front of the game collector.
+    // Rays re-cross the same cells constantly - room rays share their first
+    // steps, offset occlusion rays are near-parallel - and every provider
+    // call runs the full collector chain (getter, vtable, vector alloc/free,
+    // clip). On device that is microseconds per cell and was measured as
+    // ~60% of trace time. A busy multi-source frame examines 8-16k distinct
+    // cells, so the old direct-mapped layouts evicted each other inside one
+    // pass; four ways per set keep the working set resident at the same
+    // entry budget. Partial shapes stay frame-scoped via cacheEpoch_ (a door
+    // flip is seen next frame, the same contract as solidCache_); empty and
+    // full-cube cells persist for the fixed kShapeRevalidateSec interval
+    // because a block edit that changes their class is bounded by that
+    // interval, and they hold no state a reverb or occlusion consumer can
+    // observe sooner than the next measurement. Collisions are misses, never
+    // false hits. Provider failures are not cached so the per-stage failure
+    // stats stay exact.
     const auto hash = (static_cast<std::uint32_t>(pos[0]) * 73856093u) ^
                       (static_cast<std::uint32_t>(pos[1]) * 19349663u) ^
                       (static_cast<std::uint32_t>(pos[2]) * 83492791u);
-    auto& entry = shapeCache_[hash % kShapeCacheSize];
+    const std::size_t set = static_cast<std::size_t>(hash) % kShapeCacheSets;
     const spr::BlockPos cell{pos[0], pos[1], pos[2]};
     // Clock is only needed to age the persistent empty/full entries; partial
     // shapes compare frame epochs and never consult it.
     const double nowSec = cacheEpoch_ != 0 ? cacheFrameTimeSec_ : 0.0;
-    if (cacheEpoch_ != 0 && entry.kind != kShapeKindUnset && entry.region == region &&
-        entry.function == fn && same(entry.position, cell)) {
-        // Partial shapes (door/slab/fence/snow/trapdoor/stair) are frame-scoped
-        // so a state flip is observed next frame; empty and full cubes persist
-        // across frames until the fixed revalidation interval expires - rays
-        // over unchanged geometry then cost a comparison instead of a game
-        // collector round-trip (on device that collector was ~60% of trace
-        // time in the SPP measurements and 97% of our logged calls were air).
+    ShapeCacheEntry* match = nullptr;
+    ShapeCacheEntry* refresh = nullptr;
+    ShapeCacheEntry* vacant = nullptr;
+    for (std::size_t way = 0; way < kShapeCacheWays; ++way) {
+        ShapeCacheEntry& entry = shapeCache_[set * kShapeCacheWays + way];
+        if (entry.kind == kShapeKindUnset) {
+            if (!vacant) vacant = &entry;
+            continue;
+        }
+        if (entry.region != region || entry.function != fn ||
+            !same(entry.position, cell)) {
+            continue;
+        }
+        // Partial shapes (door/slab/fence/snow/trapdoor/stair) are
+        // frame-scoped so a state flip is observed next frame; empty and full
+        // cubes persist across frames until the revalidation interval
+        // expires - rays over unchanged geometry then cost a comparison
+        // instead of a game collector round-trip.
         const bool usable = entry.kind == kShapeKindPartial
             ? entry.epoch == cacheEpoch_
             : (nowSec - entry.verifiedSec) < kShapeRevalidateSec;
         if (usable && entry.count <= cap) {
-            for (std::uint32_t i = 0; i < entry.count; ++i) out[i] = entry.boxes[i];
-            *count = entry.count;
-            shapestats::cacheHits.fetch_add(1, std::memory_order_relaxed);
-            return true;
+            match = &entry;
+            break;
         }
-        // Stored count exceeds this caller's cap, or the entry aged out:
-        // fall through to the provider.
+        if (!refresh) refresh = &entry;
+    }
+    if (match) {
+        for (std::uint32_t i = 0; i < match->count; ++i) out[i] = match->boxes[i];
+        *count = match->count;
+        shapestats::cacheHits.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    // Store target: refresh a matching-but-stale way in place, else a vacant
+    // way, else the per-set round-robin victim. Stored count exceeding this
+    // caller's cap or an aged entry simply falls through to the provider.
+    ShapeCacheEntry* store = refresh ? refresh : vacant;
+    if (!store) {
+        const std::size_t victim = shapeClock_[set] % kShapeCacheWays;
+        store = &shapeCache_[set * kShapeCacheWays + victim];
+        shapeClock_[set] = static_cast<std::uint8_t>((victim + 1) % kShapeCacheWays);
     }
     // Air short-circuit (heavy optimize): open-field rays cross dozens of
     // never-before-seen positions per ray and ~97% of logged collector calls
@@ -366,29 +397,55 @@ bool BedrockBlockWorld::fetchShapeBoxesWithProvider(
     // reader - air has no state, so the classification cannot go stale. The
     // verified-empty answer is stored in the position cache below exactly
     // like a collector answer, so the next visit skips the type read too.
-    bool verifiedByType = false;
-    if (const auto typeFn = typePtrFunction_.load(std::memory_order_acquire);
-        typeFn != nullptr) {
-        void* type = nullptr;
-        if (typeFn(region, pos, &type) && isAirType(region, pos, type)) {
+    bool answeredWithoutProvider = false;
+    const auto typeFn = typePtrFunction_.load(std::memory_order_acquire);
+    void* type = nullptr;
+    const bool haveType =
+        typeFn != nullptr && typeFn(region, pos, &type) && type != nullptr;
+    if (haveType && isAirType(region, pos, type)) {
+        *count = 0;
+        answeredWithoutProvider = true;
+        shapestats::airShortCircuits.fetch_add(1, std::memory_order_relaxed);
+    }
+    // Phase B - type-level empty memo for NON-air types: grass, ferns and
+    // canopy leaves dominate the non-air cells an open-field ray crosses,
+    // and their collision is empty, so each cell used to pay a collector
+    // round-trip the position cache could not amortize across positions.
+    // Share one verified-empty answer across every cell of the type for the
+    // same kShapeRevalidateSec window a per-position empty entry gets - no
+    // staleness bound is extended, and only empty answers are shared because
+    // partial/full boxes can depend on block state.
+    std::size_t typeSlot = 0;
+    if (!answeredWithoutProvider && haveType) {
+        typeSlot = static_cast<std::size_t>(
+            (reinterpret_cast<std::uintptr_t>(type) >> 4) * 2654435761u) %
+            kTypeEmptyCacheSize;
+        const TypeEmptyEntry& memo = typeEmpty_[typeSlot];
+        if (memo.type == type && memo.region == region && memo.function == fn &&
+            (nowSec - memo.verifiedSec) < kShapeRevalidateSec) {
             *count = 0;
-            verifiedByType = true;
-            shapestats::airShortCircuits.fetch_add(1, std::memory_order_relaxed);
+            answeredWithoutProvider = true;
+            shapestats::typeEmptyShortCircuits.fetch_add(
+                1, std::memory_order_relaxed);
         }
     }
-    if (!verifiedByType &&
+    if (!answeredWithoutProvider &&
         (!fn(region, pos, out, cap, count) || *count > cap)) {
         *count = 0;
         return false;
     }
+    if (cacheEpoch_ != 0 && haveType && !answeredWithoutProvider &&
+        *count == 0) {
+        typeEmpty_[typeSlot] = TypeEmptyEntry{type, region, fn, nowSec};
+    }
     if (cacheEpoch_ != 0 && *count <= 8) {
-        entry.epoch = cacheEpoch_;
-        entry.region = region;
-        entry.function = fn;
-        entry.position = cell;
-        entry.count = static_cast<std::uint32_t>(*count);
+        store->epoch = cacheEpoch_;
+        store->region = region;
+        store->function = fn;
+        store->position = cell;
+        store->count = static_cast<std::uint32_t>(*count);
         if (*count == 0) {
-            entry.kind = kShapeKindEmpty;
+            store->kind = kShapeKindEmpty;
         } else if (*count == 1) {
             // Same full-cube test the provider stats use: a single box spanning
             // the whole cell is a solid cube; anything else is partial geometry.
@@ -397,12 +454,12 @@ bool BedrockBlockWorld::fetchShapeBoxesWithProvider(
                 b.min.x <= 1.0e-4 && b.min.y <= 1.0e-4 && b.min.z <= 1.0e-4 &&
                 b.max.x >= 1.0 - 1.0e-4 && b.max.y >= 1.0 - 1.0e-4 &&
                 b.max.z >= 1.0 - 1.0e-4;
-            entry.kind = fullCube ? kShapeKindFull : kShapeKindPartial;
+            store->kind = fullCube ? kShapeKindFull : kShapeKindPartial;
         } else {
-            entry.kind = kShapeKindPartial;
+            store->kind = kShapeKindPartial;
         }
-        entry.verifiedSec = nowSec;
-        for (std::uint32_t i = 0; i < entry.count; ++i) entry.boxes[i] = out[i];
+        store->verifiedSec = nowSec;
+        for (std::uint32_t i = 0; i < store->count; ++i) store->boxes[i] = out[i];
     }
     return true;
 }

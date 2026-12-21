@@ -59,5 +59,11 @@ inline std::atomic<std::uint64_t> cacheHits{0};
 // Air short-circuit: cells answered from the type reader + identity memo
 // without ever entering the shape collector (the open-field fast path).
 inline std::atomic<std::uint64_t> airShortCircuits{0};
+// Type-level empty memo: NON-air cells answered from the BlockType -> "shape
+// is empty" memo (grass/leaves with empty collision are the open field's
+// dominant non-air cells) without entering the collector. Staleness bound =
+// kShapeRevalidateSec, the same invalidation window a per-position empty
+// entry already had.
+inline std::atomic<std::uint64_t> typeEmptyShortCircuits{0};
 
 } // namespace sprbedrock::bedrock::shapestats
