@@ -356,7 +356,7 @@ std::string rayMasterSchema() {
     const auto snapshot = sprbedrock::bedrock::FeatureState::instance().get();
     const auto& counts = snapshot.customRayCounts;
     const unsigned preset = static_cast<unsigned>(snapshot.rayPreset);
-    std::string result = R"json({"version":2,"default_category":"quality","categories":[{"id":"quality","title":"Preset"},{"id":"room","title":"Reverb & Echo"},{"id":"occlusion","title":"Occlusion"}],"nodes":[{"id":"preset","key":"preset","title":"Ray Master preset","description":"Ray counts are requested maxima. Basic uses at most 68 starting rays and directional at most 68; both may adapt lower. Room casts share a 280-cast limit. Occlusion is separate.","category":"quality","type":"choice","style":"dropdown","default_value":"0","current_value":")json";
+    std::string result = R"json({"version":2,"default_category":"quality","categories":[{"id":"quality","title":"Preset"},{"id":"room","title":"Reverb & Echo"},{"id":"occlusion","title":"Occlusion"}],"nodes":[{"id":"preset","key":"preset","title":"Ray Master preset","description":"Ray counts are requested maxima. Basic uses at most 68 starting rays and directional at most 68; both may adapt lower. Room casts share a 360-cast limit. Occlusion is separate.","category":"quality","type":"choice","style":"dropdown","default_value":"0","current_value":")json";
     result += std::to_string(preset);
     result += R"json(","options":[{"value":"0","label":"Default"},{"value":"1","label":"Custom"},{"value":"2","label":"High"}]})json";
     if (snapshot.rayPreset == sprbedrock::spr::RayPreset::Custom) {
@@ -512,7 +512,7 @@ constexpr std::array<CardSpec, 8> kCards{{
      false, &applyDoppler, nullptr},
     {kRayMasterId, "Ray Master",
      "Preset: 0 Default, 1 Custom, 2 High. Occlusion limit: 20 Default, 32 High. "
-     "Custom sliders only affect Custom. Basic uses at most 68 and directional at most 68 starting rays; room casts share a 280-cast limit.",
+     "Custom sliders only affect Custom. Basic uses at most 68 and directional at most 68 starting rays; room casts share a 360-cast limit.",
      true, false, &applyRayMaster, nullptr},
     {kRtAudioId, "RT Audio (Beta)",
      "Beta: traces reflections from each sound source and plays them as discrete "

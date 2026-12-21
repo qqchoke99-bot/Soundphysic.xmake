@@ -276,7 +276,7 @@ private:
         // primary-ray allocation. Legacy (probe disabled) leaves snapshot.spp
         // empty, costs zero extra casts, and publishes the pre-SPP baseline.
         // Modern traces double the stage primary (up to 64 Fibonacci paths),
-        // bounded by whatever is left of the 280-cast room budget after this
+        // bounded by whatever is left of the 360-cast room budget after this
         // stage so the evaluator keeps its primary and the ceiling is never
         // crossed; the floor keeps today's behavior if headroom is short.
         if (sppProbeEnabled_) {

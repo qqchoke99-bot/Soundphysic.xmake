@@ -10,7 +10,7 @@ namespace sprbedrock::spr {
 // One explicit per-update ceiling over EVERY source-related world.raycast:
 // direct occlusion, legacy direction evaluation, corner paths and source
 // reflections. Room measurement casts keep their separate RoomRayBudget
-// (280-cast) ceiling; this budget is independent of it.
+// (360-cast) ceiling; this budget is independent of it.
 //
 // The ceiling splits into a primary partition (direct occlusion + direction
 // evaluation) and an auxiliary reserve (corner paths + source reflections),

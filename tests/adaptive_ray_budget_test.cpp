@@ -12,13 +12,13 @@ int main() {
     const RayCounts requested{200, 200, 32, 32};
     const auto initial = budget.apply(requested);
     check(initial.basic == 68 && initial.directional == 68, "initial limits");
-    budget.observe(280);
+    budget.observe(360);
     check(budget.level() == 0, "one costly sample does not change quality");
-    budget.observe(280);
+    budget.observe(360);
     const auto reduced = budget.apply(requested);
     check(budget.level() == 1 && reduced.basic < initial.basic &&
           reduced.directional < initial.directional, "sustained cost reduces work");
-    budget.observe(280); budget.observe(280);
+    budget.observe(360); budget.observe(360);
     const auto further = budget.apply(requested);
     check(budget.level() == 2 && further.basic < reduced.basic &&
           further.directional >= 32, "work reduction stays bounded");
