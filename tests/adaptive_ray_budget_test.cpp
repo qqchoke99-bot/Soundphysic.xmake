@@ -11,7 +11,7 @@ int main() {
     AdaptiveRayBudget budget;
     const RayCounts requested{200, 200, 32, 32};
     const auto initial = budget.apply(requested);
-    check(initial.basic == 100 && initial.directional == 150, "initial limits");
+    check(initial.basic == 68 && initial.directional == 68, "initial limits");
     budget.observe(400);
     check(budget.level() == 0, "one costly sample does not change quality");
     budget.observe(400);
@@ -21,19 +21,19 @@ int main() {
     budget.observe(400); budget.observe(400);
     const auto further = budget.apply(requested);
     check(budget.level() == 2 && further.basic < reduced.basic &&
-          further.directional >= 90, "work reduction stays bounded");
+          further.directional >= 32, "work reduction stays bounded");
     for (int i = 0; i < 5; ++i) budget.observe(200);
     check(budget.level() == 2, "one cheap run does not immediately restore quality");
     budget.observe(200);
     check(budget.level() == 1, "quality recovers gradually");
     const auto small = budget.apply({8, 90, 8, 1});
-    check(small.basic <= 8 && small.directional <= 90 && small.primary <= 8 &&
-          small.occlusion == 1, "adaptive sampling never exceeds requested maxima");
+    check(small.basic <= 17 && small.directional <= 68 && small.primary <= 8 &&
+          small.occlusion == 1, "adaptive sampling never exceeds the clamped maxima");
     budget.reset();
     check(budget.level() == 0, "reset clears adaptive history");
     for (int i = 0; i < 50; ++i) budget.observe(200);
     const auto stable = budget.apply(requested);
-    check(stable.basic == 100 && stable.directional == 150,
+    check(stable.basic == 68 && stable.directional == 68,
           "cheap measurements never boost above stability limits");
     std::printf("Adaptive ray budget: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;

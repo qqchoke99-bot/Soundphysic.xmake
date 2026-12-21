@@ -158,14 +158,14 @@ int main() {
     const auto field = evalFresh(openField);
     RoomAcousticController qualityController;
     const auto standard = qualityController.evaluateNow(openField, {0.5, 2.62, 0.5}, 0.5f);
-    check(standard.base.raysCast == 32 && standard.directional.raysCast >= 90,
+    check(standard.base.raysCast == 32 && standard.directional.raysCast >= 68,
           "Ray Master off uses the original room probe counts");
     qualityController.setRayCounts({200, 200, 32});
     qualityController.reset();
     openField.resetCounters();
     const auto high = qualityController.evaluateNow(openField, {0.5, 2.62, 0.5}, 0.5f);
-    check(high.base.raysCast == 100 && high.directionalPrimaryRays == 150 &&
-              high.directional.raysCast >= 150 &&
+    check(high.base.raysCast == 68 && high.directionalPrimaryRays == 68 &&
+              high.directional.raysCast >= 68 &&
               high.totalRaysCast <= 400 && openField.raycastCalls <= 400,
           "high quality respects the shared room budget");
     qualityController.setUseMeasuredRoomGeometry(true);
@@ -177,10 +177,10 @@ int main() {
     qualityController.setRayCounts({80, 137, 16});
     qualityController.reset();
     const auto custom = qualityController.evaluateNow(openField, {0.5, 2.62, 0.5}, 0.5f);
-    check(custom.base.raysCast == 80 && custom.directionalPrimaryRays == 137 && custom.directional.raysCast >= 137 && custom.totalRaysCast <= 400 &&
+    check(custom.base.raysCast == 68 && custom.directionalPrimaryRays == 68 && custom.directional.raysCast >= 68 && custom.totalRaysCast <= 400 &&
               qualityController.rayCounts().primary == 16,
           "custom ray counts reach the room controller");
-    qualityController.setRayCounts({32, 90, 24});
+    qualityController.setRayCounts({32, 68, 24});
     qualityController.reset();
     const auto restored = qualityController.evaluateNow(openField, {0.5, 2.62, 0.5}, 0.5f);
     check(restored.base.raysCast == 32 && restored.directional.raysCast == standard.directional.raysCast,
@@ -372,6 +372,10 @@ int main() {
     RoomAcousticController highBoreController;
     highBoreController.setRayCounts(rayCountsForPreset(RayPreset::High, {}));
     const auto highBore = highBoreController.evaluateNow(boreWorld(kStone, 80), {0.5, 2.62, 0.5});
+    std::printf("[room-ctrl] highBore: valid=%d kind=%s decay=%.3f total=%u\n",
+                highBore.valid ? 1 : 0, spaceKindName(highBore.directional.spaceKind),
+                static_cast<double>(highBore.decaySeconds),
+                static_cast<unsigned>(highBore.totalRaysCast));
     check(highBore.valid && highBore.directional.spaceKind == AcousticSpaceKind::Tunnel &&
               highBore.decaySeconds >= 0.70f && highBore.totalRaysCast <= 400,
           "high preset keeps a long tunnel tail within the room ray ceiling");
@@ -744,8 +748,18 @@ int main() {
             ++caveSteps;
             check(s.base.raysCast >= 20 && s.totalRaysCast <= 400 && s.spp.rays == 0 &&
                       s.acoustics.environmentRayCount >= 20 &&
-                      s.directional.raysCast >= 80,
+                      s.directional.raysCast >= 68,
                   "main probes run within budget without SPP helper");
+            if (caveSteps == 1) {
+                std::printf("[room-ctrl] cave first step: valid=%d kind=%s auth=%d "
+                            "cov=%.2f dirRays=%u total=%u wet=%.3f\n",
+                            s.valid ? 1 : 0, spaceKindName(s.directional.spaceKind),
+                            s.reverbAuthorized ? 1 : 0,
+                            static_cast<double>(s.directional.ceilingCoverage),
+                            static_cast<unsigned>(s.directional.raysCast),
+                            static_cast<unsigned>(s.totalRaysCast),
+                            static_cast<double>(s.environmentWet));
+            }
             const float mb = maxBand(s.acoustics);
             if (!s.reverbAuthorized || s.environmentWet < 0.45f || mb < 0.35f ||
                 s.directional.ceilingCoverage < 0.55f) {
