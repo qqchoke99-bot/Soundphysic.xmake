@@ -155,7 +155,8 @@ private:
     struct TypeKindEntry {
         const void* type = nullptr;
         // 0 unknown, 1 air, 2 other, 3 flat/2d (treated as non-blocking),
-        // 4 full-cube candidate (memo only after the collector confirms).
+        // 4 full-cube candidate (memo only after the collector confirms),
+        // 5 door/trapdoor (diagnostic tag; same position path as other).
         std::uint8_t kind = 0;
     };
     static constexpr std::size_t kTypeKindCacheSize = 128;

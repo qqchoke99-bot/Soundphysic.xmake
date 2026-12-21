@@ -244,6 +244,11 @@ std::uint8_t classifyBlockName(const char* name) noexcept {
     for (const char* suffix : kFullSuffix) {
         if (nameEndsWith(name, len, suffix)) return 4;
     }
+    // Door/trapdoor class: tagged for diagnostics only - behavior stays on
+    // the ordinary position path, but a collector that returns EMPTY for a
+    // door-class cell (the ray then sails through the panel - the
+    // "trapdoor won't muffle" report) is logged instead of silent.
+    if (spr::doorBlockId(std::string_view(name))) return 5;
     return 2;
 }
 } // namespace
@@ -567,6 +572,22 @@ bool BedrockBlockWorld::fetchShapeBoxesWithProvider(
         if (*count == 0) {
             typeShape_[typeSlot] =
                 TypeShapeEntry{type, region, fn, nowSec, 1};
+            if (typeClass == 5) {
+                // Door/trapdoor cell with no collision boxes: rays pass
+                // straight through - the direct cause of "trapdoor won't
+                // muffle" when the collector answers empty for a closed
+                // panel. Rate limited; fires once per revalidation window.
+                static double s_lastDoorEmptyLog = -1.0;
+                const double doorNow = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                if (doorNow - s_lastDoorEmptyLog >= 1.0) {
+                    SPZR_LOGW("door shape: cell=({},{},{}) returned EMPTY - "
+                              "rays pass through this door/trapdoor panel "
+                              "(collector gave no collision boxes)",
+                              pos[0], pos[1], pos[2]);
+                    s_lastDoorEmptyLog = doorNow;
+                }
+            }
         } else if (typeClass == 4 && *count == 1) {
             // Full-cube confirmation: only an always-full-candidate name
             // whose collector answer is a single [0,1]^3 box is memoized.
