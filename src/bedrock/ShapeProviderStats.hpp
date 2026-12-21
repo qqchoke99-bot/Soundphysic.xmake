@@ -59,11 +59,14 @@ inline std::atomic<std::uint64_t> cacheHits{0};
 // Air short-circuit: cells answered from the type reader + identity memo
 // without ever entering the shape collector (the open-field fast path).
 inline std::atomic<std::uint64_t> airShortCircuits{0};
-// Type-level empty memo: NON-air cells answered from the BlockType -> "shape
-// is empty" memo (grass/leaves with empty collision are the open field's
-// dominant non-air cells) without entering the collector. Staleness bound =
-// kShapeRevalidateSec, the same invalidation window a per-position empty
-// entry already had.
-inline std::atomic<std::uint64_t> typeEmptyShortCircuits{0};
+// Type-level shape memo: cells answered from the BlockType -> shape-class
+// memo without entering the collector. Covers three classes: flat/2d
+// decorations the sound model treats as non-blocking (rails, torches,
+// wires, carpets - name-gated), empty-collision types (grass/leaves -
+// collector-verified), and always-full cubes (stone family - collector-
+// confirmed once per type, then shared). Empty answers keep the
+// kShapeRevalidateSec staleness window a per-position entry had; flat and
+// full are name truths and persist while the provider binding matches.
+inline std::atomic<std::uint64_t> typeShapeShortCircuits{0};
 
 } // namespace sprbedrock::bedrock::shapestats
