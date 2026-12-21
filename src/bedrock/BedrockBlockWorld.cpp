@@ -45,43 +45,8 @@ bool validBlockPosition(spr::BlockPos block) noexcept {
 // panel's thin edge does not (the non-full-block leak factor applies). Anything
 // unreadable fails closed to a full seal - an unknown shape must not become a
 // transparent door.
-bool doorFaceSealsUncached(const BedrockBlockWorld& world, void* region,
-                           spr::BlockPos block, spr::Vec3 rayFrom,
-                           spr::Vec3 rayTo) noexcept;
-//
-// Device diagnostic: logs whenever a cell's seal verdict CHANGES (rate
-// limited). If the collector returned stale closed/open boxes on device,
-// this line shows the verdict flipping (or never flipping) exactly when the
-// player opens/breaks the door - the decider for the "muffle persists"
-// bug report.
-bool doorFaceSealsProbe(const BedrockBlockWorld& world, void* region,
-                        spr::BlockPos block, spr::Vec3 rayFrom,
-                        spr::Vec3 rayTo) noexcept {
-    const bool seals = doorFaceSealsUncached(world, region, block, rayFrom, rayTo);
-    static spr::BlockPos lastCell{std::numeric_limits<std::int32_t>::min(),
-                                  std::numeric_limits<std::int32_t>::min(),
-                                  std::numeric_limits<std::int32_t>::min()};
-    static int lastVerdict = -1;
-    static double lastLogSec = -1.0;
-    const int verdict = seals ? 1 : 0;
-    if (block.x != lastCell.x || block.y != lastCell.y ||
-        block.z != lastCell.z || verdict != lastVerdict) {
-        const double nowSec = std::chrono::duration<double>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
-        if (nowSec - lastLogSec >= 1.0) {
-            SPZR_LOGW("door seal: cell=({},{},{}) sealed={} (verdict changed)",
-                      block.x, block.y, block.z, seals);
-            lastLogSec = nowSec;
-        }
-        lastCell = block;
-        lastVerdict = verdict;
-    }
-    return seals;
-}
-// Pre-diagnostic body (renamed for the probe wrapper above).
-bool doorFaceSealsUncached(const BedrockBlockWorld& world, void* region,
-                           spr::BlockPos block, spr::Vec3 rayFrom,
-                           spr::Vec3 rayTo) noexcept {
+bool doorFaceSeals(const BedrockBlockWorld& world, void* region,
+                   spr::BlockPos block, spr::Vec3 rayFrom, spr::Vec3 rayTo) noexcept {
     if (!region) return true;
     std::array<spr::VoxelBox, 8> boxes{};
     std::size_t count = 0;
@@ -174,111 +139,31 @@ void BedrockBlockWorld::setVerifiedTypePtrProvider(BlockTypePtrFn fn) noexcept {
     typePtrFunction_.store(fn, std::memory_order_release);
 }
 
-namespace {
-bool nameEndsWith(const char* name, const std::size_t nameLen,
-                  const char* suffix) noexcept {
-    const std::size_t suffixLen = std::strlen(suffix);
-    return nameLen >= suffixLen &&
-           std::memcmp(name + nameLen - suffixLen, suffix, suffixLen) == 0;
-}
-
-// The voxel-shape audit (user suggestion): classify a block by identity
-// name once per type.
-//
-//   kFlatExact / kFlatSuffix - flat or 2d decorations. They lie on a
-//   surface, hang on a wall, or are thinner than a step: rays pass through
-//   them and they never attenuate sound (rails, wires, torches, signs,
-//   carpets, lichen). This is a deliberate acoustic-model choice, so the
-//   list is conservative - doors, trapdoors, fences, gates, slabs, stairs,
-//   walls, panes and bars are NEVER eligible; those carry real geometry
-//   and the door seal stays sacred.
-//
-//   kFullExact / kFullSuffix - always-full cubes across every block state
-//   (terrain and building families). Never trusted blind: the first cell
-//   still runs the collector and only a confirmed single [0,1]^3 box is
-//   memoized, so a wrong entry (pumpkin_stem matching "_stem") demotes
-//   itself instead of lying. Omissions just keep today's position path.
-constexpr const char* kFlatExact[] = {
-    "minecraft:redstone_wire", "minecraft:lever",        "minecraft:vine",
-    "minecraft:glow_lichen",   "minecraft:sculk_vein",    "minecraft:snow",
-    "minecraft:end_rod",       "minecraft:tripwire",      "minecraft:tripwire_hook",
-    "minecraft:string",        "minecraft:repeater",      "minecraft:comparator",
-};
-constexpr const char* kFlatSuffix[] = {
-    "_rail", "_torch", "_button", "_pressure_plate",
-    "_sign", "_banner", "_carpet", "_ladder",
-};
-constexpr const char* kFullExact[] = {
-    "minecraft:stone",         "minecraft:granite",       "minecraft:diorite",
-    "minecraft:andesite",      "minecraft:deepslate",     "minecraft:tuff",
-    "minecraft:calcite",       "minecraft:dirt",          "minecraft:mud",
-    "minecraft:gravel",        "minecraft:sand",          "minecraft:red_sand",
-    "minecraft:clay",          "minecraft:grass_block",   "minecraft:netherrack",
-    "minecraft:basalt",        "minecraft:blackstone",    "minecraft:soul_soil",
-    "minecraft:terracotta",    "minecraft:obsidian",      "minecraft:crying_obsidian",
-    "minecraft:ice",           "minecraft:packed_ice",    "minecraft:blue_ice",
-    "minecraft:snow_block",    "minecraft:bricks",        "minecraft:mycelium",
-    "minecraft:podzol",        "minecraft:crimson_nylium","minecraft:warped_nylium",
-    "minecraft:nether_wart_block", "minecraft:warped_wart_block",
-    "minecraft:mushroom_stem", "minecraft:bamboo_block",
-};
-constexpr const char* kFullSuffix[] = {
-    "_ore", "_terracotta", "_concrete", "_concrete_powder", "_wool",
-    "_planks", "_log", "_wood", "_stem", "_hyphae", "_stone", "_sand", "_dirt",
-};
-
-// 1 air, 2 other, 3 flat/2d non-blocking, 4 full-cube candidate.
-std::uint8_t classifyBlockName(const char* name) noexcept {
-    if (!name || !name[0]) return 2;
-    if (std::strcmp(name, "minecraft:air") == 0) return 1;
-    const std::size_t len = std::strlen(name);
-    for (const char* flat : kFlatExact) {
-        if (std::strcmp(name, flat) == 0) return 3;
-    }
-    for (const char* suffix : kFlatSuffix) {
-        if (nameEndsWith(name, len, suffix)) return 3;
-    }
-    for (const char* full : kFullExact) {
-        if (std::strcmp(name, full) == 0) return 4;
-    }
-    for (const char* suffix : kFullSuffix) {
-        if (nameEndsWith(name, len, suffix)) return 4;
-    }
-    // Door/trapdoor class: tagged for diagnostics only - behavior stays on
-    // the ordinary position path, but a collector that returns EMPTY for a
-    // door-class cell (the ray then sails through the panel - the
-    // "trapdoor won't muffle" report) is logged instead of silent.
-    if (spr::doorBlockId(std::string_view(name))) return 5;
-    return 2;
-}
-} // namespace
-
-std::uint8_t BedrockBlockWorld::classifyType(void* region,
-                                             const std::int32_t* pos,
-                                             const void* type) const noexcept {
-    if (!type) return 2;
+bool BedrockBlockWorld::isAirType(void* region, const std::int32_t* pos,
+                                  const void* type) const noexcept {
+    if (!type) return false;
     // Multiplicative mix: raw pointer modulo is alignment-degenerate (8-byte
-    // aligned singletons touch only 8 of the slots), so conflicting types
+    // aligned singletons touch only 8 of the 64 slots), so conflicting types
     // kept evicting each other's classification. Pure hash quality; the
     // match and fallback semantics are unchanged.
     const auto kindKey = static_cast<std::uint32_t>(
         (reinterpret_cast<std::uintptr_t>(type) >> 4) * 2654435761u);
     auto& slot = typeKinds_[kindKey % kTypeKindCacheSize];
-    if (slot.type == type && slot.kind != 0) return slot.kind;
-    std::uint8_t kind = 2;
+    if (slot.type == type && slot.kind != 0) return slot.kind == 1;
     const auto identity = identityFunction_.load(std::memory_order_acquire);
+    bool isAir = false;
     if (identity) {
         char name[64] = {};
         if (identity(region, pos, name, sizeof(name))) {
-            kind = classifyBlockName(name);
+            isAir = std::strcmp(name, "minecraft:air") == 0;
         }
     }
-    // A failed classification stores "other": that type then always takes
-    // the collector path (slower, never wrong). Air and the name lists are
-    // stateless truths, so a successful classification can never go stale.
+    // A failed classification stores "other": that type then always takes the
+    // collector path (slower, never wrong). Air itself is stateless, so a
+    // successful classification can never go stale.
     slot.type = type;
-    slot.kind = kind;
-    return kind;
+    slot.kind = isAir ? 1 : 2;
+    return isAir;
 }
 
 void BedrockBlockWorld::clear() noexcept {
@@ -289,7 +174,7 @@ void BedrockBlockWorld::clear() noexcept {
     identityFunction_.store(nullptr, std::memory_order_release);
     gameThread_.store(std::thread::id{}, std::memory_order_release);
     for (auto& slot : typeKinds_) slot = {};
-    for (auto& memo : typeShape_) memo = {};
+    for (auto& memo : typeEmpty_) memo = {};
 }
 
 bool BedrockBlockWorld::available() const noexcept {
@@ -517,50 +402,31 @@ bool BedrockBlockWorld::fetchShapeBoxesWithProvider(
     void* type = nullptr;
     const bool haveType =
         typeFn != nullptr && typeFn(region, pos, &type) && type != nullptr;
-    // The voxel-shape audit runs once per type (memoized name read): air and
-    // flat/2d decorations answer without the collector at all; full-cube
-    // candidates and other types consult the type-level shape memo below.
-    std::uint8_t typeClass = 2;
+    if (haveType && isAirType(region, pos, type)) {
+        *count = 0;
+        answeredWithoutProvider = true;
+        shapestats::airShortCircuits.fetch_add(1, std::memory_order_relaxed);
+    }
+    // Phase B - type-level empty memo for NON-air types: grass, ferns and
+    // canopy leaves dominate the non-air cells an open-field ray crosses,
+    // and their collision is empty, so each cell used to pay a collector
+    // round-trip the position cache could not amortize across positions.
+    // Share one verified-empty answer across every cell of the type for the
+    // same kShapeRevalidateSec window a per-position empty entry gets - no
+    // staleness bound is extended, and only empty answers are shared because
+    // partial/full boxes can depend on block state.
     std::size_t typeSlot = 0;
-    if (haveType) {
-        typeClass = classifyType(region, pos, type);
-        if (typeClass == 1) {
+    if (!answeredWithoutProvider && haveType) {
+        typeSlot = static_cast<std::size_t>(
+            (reinterpret_cast<std::uintptr_t>(type) >> 4) * 2654435761u) %
+            kTypeEmptyCacheSize;
+        const TypeEmptyEntry& memo = typeEmpty_[typeSlot];
+        if (memo.type == type && memo.region == region && memo.function == fn &&
+            (nowSec - memo.verifiedSec) < kShapeRevalidateSec) {
             *count = 0;
             answeredWithoutProvider = true;
-            shapestats::airShortCircuits.fetch_add(1, std::memory_order_relaxed);
-        } else if (typeClass == 3) {
-            // Flat/2d: the sound model passes rays through surface
-            // decorations (user's audit). Name-gated and permanent; the
-            // position entry below still records the empty answer.
-            *count = 0;
-            answeredWithoutProvider = true;
-            shapestats::typeShapeShortCircuits.fetch_add(
+            shapestats::typeEmptyShortCircuits.fetch_add(
                 1, std::memory_order_relaxed);
-        } else {
-            typeSlot = static_cast<std::size_t>(
-                (reinterpret_cast<std::uintptr_t>(type) >> 4) * 2654435761u) %
-                kTypeShapeCacheSize;
-            const TypeShapeEntry& memo = typeShape_[typeSlot];
-            if (memo.type == type && memo.region == region &&
-                memo.function == fn) {
-                if (memo.shapeKind == 2) {
-                    // Confirmed always-full: synthesize the unit box. A name
-                    // truth, so it persists while the provider binding
-                    // matches - no TTL, re-confirmed by the guard on any
-                    // binding change.
-                    out[0] = spr::VoxelBox{{0.0, 0.0, 0.0}, {1.0, 1.0, 1.0}};
-                    *count = 1;
-                    answeredWithoutProvider = true;
-                    shapestats::typeShapeShortCircuits.fetch_add(
-                        1, std::memory_order_relaxed);
-                } else if (memo.shapeKind == 1 &&
-                           (nowSec - memo.verifiedSec) < kShapeRevalidateSec) {
-                    *count = 0;
-                    answeredWithoutProvider = true;
-                    shapestats::typeShapeShortCircuits.fetch_add(
-                        1, std::memory_order_relaxed);
-                }
-            }
         }
     }
     if (!answeredWithoutProvider &&
@@ -568,47 +434,9 @@ bool BedrockBlockWorld::fetchShapeBoxesWithProvider(
         *count = 0;
         return false;
     }
-    if (cacheEpoch_ != 0 && haveType && !answeredWithoutProvider) {
-        if (*count == 0) {
-            typeShape_[typeSlot] =
-                TypeShapeEntry{type, region, fn, nowSec, 1};
-            if (typeClass == 5) {
-                // Door/trapdoor cell with no collision boxes: rays pass
-                // straight through - the direct cause of "trapdoor won't
-                // muffle" when the collector answers empty for a closed
-                // panel. Rate limited; fires once per revalidation window.
-                static double s_lastDoorEmptyLog = -1.0;
-                const double doorNow = std::chrono::duration<double>(
-                    std::chrono::steady_clock::now().time_since_epoch()).count();
-                if (doorNow - s_lastDoorEmptyLog >= 1.0) {
-                    SPZR_LOGW("door shape: cell=({},{},{}) returned EMPTY - "
-                              "rays pass through this door/trapdoor panel "
-                              "(collector gave no collision boxes)",
-                              pos[0], pos[1], pos[2]);
-                    s_lastDoorEmptyLog = doorNow;
-                }
-            }
-        } else if (typeClass == 4 && *count == 1) {
-            // Full-cube confirmation: only an always-full-candidate name
-            // whose collector answer is a single [0,1]^3 box is memoized.
-            // A wrong list entry (state-dependent shape) fails this check
-            // and demotes the type to the ordinary position path.
-            const spr::VoxelBox& b = out[0];
-            const bool fullCube =
-                b.min.x <= 1.0e-4 && b.min.y <= 1.0e-4 && b.min.z <= 1.0e-4 &&
-                b.max.x >= 1.0 - 1.0e-4 && b.max.y >= 1.0 - 1.0e-4 &&
-                b.max.z >= 1.0 - 1.0e-4;
-            if (fullCube) {
-                typeShape_[typeSlot] =
-                    TypeShapeEntry{type, region, fn, nowSec, 2};
-            } else {
-                const auto kindKey = static_cast<std::uint32_t>(
-                    (reinterpret_cast<std::uintptr_t>(type) >> 4) *
-                    2654435761u);
-                auto& kindSlot = typeKinds_[kindKey % kTypeKindCacheSize];
-                if (kindSlot.type == type) kindSlot.kind = 2;
-            }
-        }
+    if (cacheEpoch_ != 0 && haveType && !answeredWithoutProvider &&
+        *count == 0) {
+        typeEmpty_[typeSlot] = TypeEmptyEntry{type, region, fn, nowSec};
     }
     if (cacheEpoch_ != 0 && *count <= 8) {
         store->epoch = cacheEpoch_;
@@ -851,7 +679,7 @@ spr::MaterialAcoustics BedrockBlockWorld::acousticsAtImpl(
                 if (rayHit && spr::doorBlockId(resolvedId)) {
                     profile = spr::MaterialAcoustics{
                         0.0f, spr::kDefaultAbsorption, false, false};
-                    profile.sealed = doorFaceSealsProbe(
+                    profile.sealed = doorFaceSeals(
                         *this, region, block, rayFrom, rayTo);
                     logRay("matched", resolvedId, profile);
                     return profile;
@@ -894,71 +722,8 @@ float BedrockBlockWorld::materialOcclusion(spr::BlockPos block) const noexcept {
     return acousticsAt(block).absorption;
 }
 
-bool BedrockBlockWorld::sturdyFace(spr::BlockPos block,
-                                   spr::Vec3 outwardNormal) const noexcept {
-    if (solidAt(block)) return true;
-    // Closed doors and trapdoors are structural. solidAt cannot see panels -
-    // they are non-solid voxels - so a closed trapdoor lid over a floor hole
-    // read as "not sturdy" and the room/roof logic treated the hole as open
-    // air ("trapdoor won't trap the sound"); the evaluator's non-sturdy leak
-    // factor had the same blind spot. Door identities only, and only while
-    // the audited shape provider is bound (solid-only mode keeps the exact
-    // previous answer). The face-fill rule mirrors doorFaceSeals: some box
-    // must span both axes perpendicular to the struck face - a closed panel
-    // does, an open panel's thin edge does not. An unreadable door panel
-    // fails sturdy (unknown must not become transparent); a verified-empty
-    // cell is not sturdy (no material to be a wall).
-    const auto fn = shapeFunction_.load(std::memory_order_acquire);
-    const auto identity = identityFunction_.load(std::memory_order_acquire);
-    void* region = region_.load(std::memory_order_acquire);
-    if (!fn || !identity || !region || !onGameThread() ||
-        !validBlockPosition(block)) {
-        return false;
-    }
-    alignas(4) const std::int32_t position[3] = {block.x, block.y, block.z};
-    char identifier[64] = {};
-    if (!identity(region, position, identifier, sizeof(identifier))) return false;
-    const auto* terminator = static_cast<const char*>(
-        std::memchr(identifier, '\0', sizeof(identifier)));
-    if (!terminator || terminator == identifier) return false;
-    const std::string_view resolvedId(identifier,
-                                      static_cast<std::size_t>(
-                                          terminator - identifier));
-    if (!spr::doorBlockId(resolvedId)) return false;
-    std::array<spr::VoxelBox, 8> boxes{};
-    std::size_t count = 0;
-    if (!fetchShapeBoxes(region, position, boxes.data(), boxes.size(), &count)) {
-        return true; // door known, shape unreadable: fail sturdy (doorFaceSeals rule)
-    }
-    if (count == 0) return false; // verified empty: no material
-    if (count > boxes.size()) return true;
-    const auto valid = [](double lo, double hi) noexcept {
-        return std::isfinite(lo) && std::isfinite(hi) && lo >= 0 && hi <= 1 &&
-               lo < hi;
-    };
-    const auto fills = [](double lo, double hi) noexcept {
-        return lo <= 1.0e-4 && hi >= 1.0 - 1.0e-4;
-    };
-    const double ax = std::abs(outwardNormal.x);
-    const double ay = std::abs(outwardNormal.y);
-    const double az = std::abs(outwardNormal.z);
-    for (std::size_t i = 0; i < count; ++i) {
-        const spr::VoxelBox& b = boxes[i];
-        if (!valid(b.min.x, b.max.x) || !valid(b.min.y, b.max.y) ||
-            !valid(b.min.z, b.max.z)) {
-            return true; // corrupt collector output: fail sturdy
-        }
-        bool spans = false;
-        if (ax >= ay && ax >= az) {
-            spans = fills(b.min.y, b.max.y) && fills(b.min.z, b.max.z);
-        } else if (ay >= az) {
-            spans = fills(b.min.x, b.max.x) && fills(b.min.z, b.max.z);
-        } else {
-            spans = fills(b.min.x, b.max.x) && fills(b.min.y, b.max.y);
-        }
-        if (spans) return true;
-    }
-    return false;
+bool BedrockBlockWorld::sturdyFace(spr::BlockPos block, spr::Vec3) const noexcept {
+    return solidAt(block);
 }
 
 } // namespace sprbedrock::bedrock

@@ -84,19 +84,6 @@ int main() {
     auto muted = spr::occludeWetSends(room,0,0);
     check(muted.sendGain[0] == 0 && muted.echoSendGain == 0 && muted.rtEarlySendGain == 0,
           "zero wet authorization gates every return");
-
-    // sturdyFace door rule (trapdoor fix): a closed panel is structural
-    // along the passage - room enclosure and lid detection must see it as a
-    // wall; an open leaf is not; non-door cells keep the plain solidAt
-    // answer.
-    region.invalid = false; region.open = false; world.beginQueryFrame();
-    check(world.sturdyFace({0,0,0}, {1,0,0}),
-          "closed door face is sturdy along the passage");
-    region.open = true; world.beginQueryFrame();
-    check(!world.sturdyFace({0,0,0}, {1,0,0}),
-          "open door face is not sturdy along the passage");
-    check(world.sturdyFace({0,2,0}, {1,0,0}),
-          "non-door solid wall keeps the solidAt answer");
     world.clear();
     std::printf("synthetic partial-door adapter: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;

@@ -91,14 +91,11 @@ private:
                                      std::size_t* count, ShapeFn fn) const noexcept;
     bool solidAt(spr::BlockPos block) const noexcept;
     bool onGameThread() const noexcept;
-    // Classifies a BlockType singleton by its identity name, memoized per
-    // type (the identity string path then runs once per type): air, flat/2d
-    // decoration (user's voxel-shape audit: rails, torches, wires, carpets -
-    // thinner than a step, never attenuate sound), always-full cube
-    // candidate, or other. Conservative: any failure is "other" and the
-    // caller uses the collector. Game-thread only.
-    std::uint8_t classifyType(void* region, const std::int32_t* pos,
-                              const void* type) const noexcept;
+    // Classifies a BlockType singleton as air via the identity callback,
+    // memoized per type (identity's string path then runs once per type).
+    // Conservative: any failure classifies as "other" and the caller uses the
+    // collector. Game-thread only.
+    bool isAirType(void* region, const std::int32_t* pos, const void* type) const noexcept;
 
     struct SolidCacheEntry {
         spr::BlockPos position{};
@@ -154,12 +151,9 @@ private:
     // with the binding.
     struct TypeKindEntry {
         const void* type = nullptr;
-        // 0 unknown, 1 air, 2 other, 3 flat/2d (treated as non-blocking),
-        // 4 full-cube candidate (memo only after the collector confirms),
-        // 5 door/trapdoor (diagnostic tag; same position path as other).
-        std::uint8_t kind = 0;
+        std::uint8_t kind = 0; // 0 unknown, 1 air, 2 other
     };
-    static constexpr std::size_t kTypeKindCacheSize = 128;
+    static constexpr std::size_t kTypeKindCacheSize = 64;
     mutable std::array<TypeKindEntry, kTypeKindCacheSize> typeKinds_{};
     // Phase B type-level shape-empty memo: once the collector has verified
     // that a BlockType's collision shape is empty at some position, every
@@ -174,15 +168,14 @@ private:
     // invalidation window a per-position empty entry already had (a state
     // that grows into a collision, e.g. bamboo stage, is corrected within
     // the same bound as before). Game-thread only; cleared with the binding.
-    struct TypeShapeEntry {
+    struct TypeEmptyEntry {
         const void* type = nullptr;
         void* region = nullptr;
         ShapeFn function = nullptr;
-        double verifiedSec = 0.0; // empty only; full is a name truth
-        std::uint8_t shapeKind = 0; // 1 empty, 2 full cube
+        double verifiedSec = 0.0;
     };
-    static constexpr std::size_t kTypeShapeCacheSize = 256;
-    mutable std::array<TypeShapeEntry, kTypeShapeCacheSize> typeShape_{};
+    static constexpr std::size_t kTypeEmptyCacheSize = 256;
+    mutable std::array<TypeEmptyEntry, kTypeEmptyCacheSize> typeEmpty_{};
     std::atomic<std::thread::id> gameThread_{};
     std::atomic<float> defaultReflectivity_{0.5f};
 };

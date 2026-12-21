@@ -2,10 +2,8 @@
 #include "spr/AcousticEvaluator.hpp"
 #include "spr/ReflectionMaterial.hpp"
 #include "spr/PermeationProbe.hpp"
-#include "spzr/Log.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <limits>
 
@@ -463,18 +461,6 @@ DirectOcclusionResult AcousticEvaluator::evaluateDirectOcclusion(
     if (!world.queriesAvailable()) {
         // Never convert an unavailable live-world query into an unobstructed source.
         // This is intentionally conservative until the game-thread query recovers.
-        // Device diagnostic: this path alone publishes gain=0 - a full muffle
-        // with no geometry at all - so it must be visible when it fires during
-        // the "still muffled after leaving cover" repro.
-        static double s_lastQueriesLog = -1.0;
-        const double queriesNow = std::chrono::duration<double>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
-        if (queriesNow - s_lastQueriesLog >= 1.0) {
-            SPZR_LOGW("direct occ: world queries unavailable -> full occlusion "
-                      "gain=0 (world binding/thread lost - sounds fully muffled "
-                      "with no blocker)");
-            s_lastQueriesLog = queriesNow;
-        }
         out.occlusion = c.maxOcclusion;
         out.wallCutoff = 0.0f;
         out.lowpassCutoff = 0.01025f;
@@ -487,10 +473,6 @@ DirectOcclusionResult AcousticEvaluator::evaluateDirectOcclusion(
     // the centerline first. Offset rays may model edge diffraction, but must not erase
     // a blocked centerline merely because one ray slips around a corner.
     double occlusion = 0.0;
-    // First blocking cell of the centerline - device diagnostic for the
-    // "muffle persists after leaving cover" report: it names what the ray
-    // still hits (a phantom stale shape vs real geometry).
-    BlockPos firstHitBlock{-999999, -999999, -999999};
     if (distSq > 0.30) {
         const BlockPos listenerCell = containing(in.listener);
         auto traceOne = [&](Vec3 from, Vec3 to) noexcept -> double {
@@ -504,7 +486,6 @@ DirectOcclusionResult AcousticEvaluator::evaluateDirectOcclusion(
                 const RayHit hit = world.raycast(segmentFrom, to, &last);
                 ++out.rayCount;
                 if (!hit.hit) break;
-                if (firstHitBlock.x == -999999) firstHitBlock = hit.block;
                 const MaterialAcoustics profile =
                     world.acousticsAtRayHit(hit.block, segmentFrom, to);
                 last = hit.block;
@@ -573,23 +554,6 @@ DirectOcclusionResult AcousticEvaluator::evaluateDirectOcclusion(
     }
 
     out.occlusion = occlusion;
-    // Rate-limited verdict log: names the blocking cell whenever the direct
-    // measurement says the path is blocked. If this keeps firing while the
-    // player stands in the open, the firstHit cell is the phantom blocker.
-    if (out.evaluated && occlusion > 0.05) {
-        static double s_lastOccLog = -1.0;
-        static double s_lastOccValue = -1.0;
-        const double occNow = std::chrono::duration<double>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
-        if (occNow - s_lastOccLog >= 1.0 &&
-            std::abs(occlusion - s_lastOccValue) > 0.05) {
-            SPZR_LOGW("direct occ: occ={:.2f} gain={:.2f} firstHit=({},{},{})",
-                      occlusion, static_cast<double>(out.directGain),
-                      firstHitBlock.x, firstHitBlock.y, firstHitBlock.z);
-            s_lastOccLog = occNow;
-            s_lastOccValue = occlusion;
-        }
-    }
     const double blockAbs = std::clamp(static_cast<double>(c.blockAbsorption), 0.1, 4.0);
     const double absorption = blockAbs * 3.0;
     const float wallCutoff =

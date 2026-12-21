@@ -1726,7 +1726,7 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
     static std::uint64_t s_fpsRepAir = 0;
     static std::uint64_t s_fpsRepCache = 0;
     static std::uint64_t s_fpsRepNoProv = 0;
-    static std::uint64_t s_fpsRepTypeShape = 0;
+    static std::uint64_t s_fpsRepTypeEmpty = 0;
     if (inLoadedWorld) {
         double frameDt = 0.0;
         if (s_fpsPrevSec > 0.0) {
@@ -1748,32 +1748,32 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         static std::uint64_t s_frzCalls = 0;
         static std::uint64_t s_frzAir = 0;
         static std::uint64_t s_frzCache = 0;
-        static std::uint64_t s_frzTypeShape = 0;
+        static std::uint64_t s_frzTypeEmpty = 0;
         if (frameDt > 0.25 && (nowSeconds - s_lastFreezeLog) >= 5.0) {
             const auto calls = shapestats::calls.load(std::memory_order_relaxed);
             const auto air = shapestats::airShortCircuits.load(std::memory_order_relaxed);
             const auto cache = shapestats::cacheHits.load(std::memory_order_relaxed);
-            const auto typeShape =
-                shapestats::typeShapeShortCircuits.load(std::memory_order_relaxed);
+            const auto typeEmpty =
+                shapestats::typeEmptyShortCircuits.load(std::memory_order_relaxed);
             const auto dCalls = calls - s_frzCalls;
             const auto dAir = air - s_frzAir;
             const auto dCache = cache - s_frzCache;
-            const auto dTypeShape = typeShape - s_frzTypeShape;
+            const auto dTypeEmpty = typeEmpty - s_frzTypeEmpty;
             const char* cause =
                 (dCalls >= 50)
                     ? "voxel-shape collector burst during the freeze frame (our path)"
                     : "counters flat - freeze outside the audio path (chunk gen/game load)";
             SPZR_LOGW(
                 "frame freeze: {:.0f} ms frame (ema {:.0} fps, voxelShapes={}): "
-                "shapeCalls+d={} air+d={} typeShape+d={} cache+d={} -> {}",
+                "shapeCalls+d={} air+d={} typeEmpty+d={} cache+d={} -> {}",
                 frameDt * 1000.0, s_fpsEma,
                 features.voxelShapes ? "On" : "Off",
-                dCalls, dAir, dTypeShape, dCache, cause);
+                dCalls, dAir, dTypeEmpty, dCache, cause);
             s_lastFreezeLog = nowSeconds;
             s_frzCalls = calls;
             s_frzAir = air;
             s_frzCache = cache;
-            s_frzTypeShape = typeShape;
+            s_frzTypeEmpty = typeEmpty;
         }
         if (s_fpsEma > 0.0 && s_fpsEma < 100.0) {
             if (s_fpsBelowSince < 0.0) {
@@ -1783,8 +1783,8 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                 s_fpsRepAir = shapestats::airShortCircuits.load(std::memory_order_relaxed);
                 s_fpsRepCache = shapestats::cacheHits.load(std::memory_order_relaxed);
                 s_fpsRepNoProv = shapestats::noProvider.load(std::memory_order_relaxed);
-                s_fpsRepTypeShape =
-                    shapestats::typeShapeShortCircuits.load(std::memory_order_relaxed);
+                s_fpsRepTypeEmpty =
+                    shapestats::typeEmptyShortCircuits.load(std::memory_order_relaxed);
             }
             if ((nowSeconds - s_fpsBelowSince) >= 2.0 &&
                 (nowSeconds - s_fpsLastReport) >= 10.0) {
@@ -1792,13 +1792,13 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                 const auto air = shapestats::airShortCircuits.load(std::memory_order_relaxed);
                 const auto cache = shapestats::cacheHits.load(std::memory_order_relaxed);
                 const auto noProv = shapestats::noProvider.load(std::memory_order_relaxed);
-                const auto typeShape =
-                    shapestats::typeShapeShortCircuits.load(std::memory_order_relaxed);
+                const auto typeEmpty =
+                    shapestats::typeEmptyShortCircuits.load(std::memory_order_relaxed);
                 const auto dCalls = calls - s_fpsRepCalls;
                 const auto dAir = air - s_fpsRepAir;
                 const auto dCache = cache - s_fpsRepCache;
                 const auto dNoProv = noProv - s_fpsRepNoProv;
-                const auto dTypeShape = typeShape - s_fpsRepTypeShape;
+                const auto dTypeEmpty = typeEmpty - s_fpsRepTypeEmpty;
                 const char* cause = nullptr;
                 if (!features.voxelShapes) {
                     cause = "voxel shapes are OFF - not the shape path; suspect "
@@ -1815,16 +1815,16 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                 SPZR_LOGW(
                     "fps guard: {:.0} fps below the100-120 requirement for {:.1}s "
                     "(voxelShapes={} sourceLimit={}): window shapeCalls={} air={} "
-                    "typeShape={} cache={} noProvider={} -> {}",
+                    "typeEmpty={} cache={} noProvider={} -> {}",
                     s_fpsEma, nowSeconds - s_fpsBelowSince,
                     features.voxelShapes ? "On" : "Off",
                     features.voxelShapes ? 192u : 448u,
-                    dCalls, dAir, dTypeShape, dCache, dNoProv, cause);
+                    dCalls, dAir, dTypeEmpty, dCache, dNoProv, cause);
                 s_fpsLastReport = nowSeconds;
                 s_fpsRepCalls = calls;
                 s_fpsRepAir = air;
                 s_fpsRepCache = cache;
-                s_fpsRepTypeShape = typeShape;
+                s_fpsRepTypeEmpty = typeEmpty;
                 s_fpsRepNoProv = noProv;
             }
         } else {
