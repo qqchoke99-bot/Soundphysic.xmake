@@ -45,8 +45,43 @@ bool validBlockPosition(spr::BlockPos block) noexcept {
 // panel's thin edge does not (the non-full-block leak factor applies). Anything
 // unreadable fails closed to a full seal - an unknown shape must not become a
 // transparent door.
-bool doorFaceSeals(const BedrockBlockWorld& world, void* region,
-                   spr::BlockPos block, spr::Vec3 rayFrom, spr::Vec3 rayTo) noexcept {
+bool doorFaceSealsUncached(const BedrockBlockWorld& world, void* region,
+                           spr::BlockPos block, spr::Vec3 rayFrom,
+                           spr::Vec3 rayTo) noexcept;
+//
+// Device diagnostic: logs whenever a cell's seal verdict CHANGES (rate
+// limited). If the collector returned stale closed/open boxes on device,
+// this line shows the verdict flipping (or never flipping) exactly when the
+// player opens/breaks the door - the decider for the "muffle persists"
+// bug report.
+bool doorFaceSealsProbe(const BedrockBlockWorld& world, void* region,
+                        spr::BlockPos block, spr::Vec3 rayFrom,
+                        spr::Vec3 rayTo) noexcept {
+    const bool seals = doorFaceSealsUncached(world, region, block, rayFrom, rayTo);
+    static spr::BlockPos lastCell{std::numeric_limits<std::int32_t>::min(),
+                                  std::numeric_limits<std::int32_t>::min(),
+                                  std::numeric_limits<std::int32_t>::min()};
+    static int lastVerdict = -1;
+    static double lastLogSec = -1.0;
+    const int verdict = seals ? 1 : 0;
+    if (block.x != lastCell.x || block.y != lastCell.y ||
+        block.z != lastCell.z || verdict != lastVerdict) {
+        const double nowSec = std::chrono::duration<double>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (nowSec - lastLogSec >= 1.0) {
+            SPZR_LOGW("door seal: cell=({},{},{}) sealed={} (verdict changed)",
+                      block.x, block.y, block.z, seals);
+            lastLogSec = nowSec;
+        }
+        lastCell = block;
+        lastVerdict = verdict;
+    }
+    return seals;
+}
+// Pre-diagnostic body (renamed for the probe wrapper above).
+bool doorFaceSealsUncached(const BedrockBlockWorld& world, void* region,
+                           spr::BlockPos block, spr::Vec3 rayFrom,
+                           spr::Vec3 rayTo) noexcept {
     if (!region) return true;
     std::array<spr::VoxelBox, 8> boxes{};
     std::size_t count = 0;
@@ -795,7 +830,7 @@ spr::MaterialAcoustics BedrockBlockWorld::acousticsAtImpl(
                 if (rayHit && spr::doorBlockId(resolvedId)) {
                     profile = spr::MaterialAcoustics{
                         0.0f, spr::kDefaultAbsorption, false, false};
-                    profile.sealed = doorFaceSeals(
+                    profile.sealed = doorFaceSealsProbe(
                         *this, region, block, rayFrom, rayTo);
                     logRay("matched", resolvedId, profile);
                     return profile;
@@ -838,8 +873,71 @@ float BedrockBlockWorld::materialOcclusion(spr::BlockPos block) const noexcept {
     return acousticsAt(block).absorption;
 }
 
-bool BedrockBlockWorld::sturdyFace(spr::BlockPos block, spr::Vec3) const noexcept {
-    return solidAt(block);
+bool BedrockBlockWorld::sturdyFace(spr::BlockPos block,
+                                   spr::Vec3 outwardNormal) const noexcept {
+    if (solidAt(block)) return true;
+    // Closed doors and trapdoors are structural. solidAt cannot see panels -
+    // they are non-solid voxels - so a closed trapdoor lid over a floor hole
+    // read as "not sturdy" and the room/roof logic treated the hole as open
+    // air ("trapdoor won't trap the sound"); the evaluator's non-sturdy leak
+    // factor had the same blind spot. Door identities only, and only while
+    // the audited shape provider is bound (solid-only mode keeps the exact
+    // previous answer). The face-fill rule mirrors doorFaceSeals: some box
+    // must span both axes perpendicular to the struck face - a closed panel
+    // does, an open panel's thin edge does not. An unreadable door panel
+    // fails sturdy (unknown must not become transparent); a verified-empty
+    // cell is not sturdy (no material to be a wall).
+    const auto fn = shapeFunction_.load(std::memory_order_acquire);
+    const auto identity = identityFunction_.load(std::memory_order_acquire);
+    void* region = region_.load(std::memory_order_acquire);
+    if (!fn || !identity || !region || !onGameThread() ||
+        !validBlockPosition(block)) {
+        return false;
+    }
+    alignas(4) const std::int32_t position[3] = {block.x, block.y, block.z};
+    char identifier[64] = {};
+    if (!identity(region, position, identifier, sizeof(identifier))) return false;
+    const auto* terminator = static_cast<const char*>(
+        std::memchr(identifier, '\0', sizeof(identifier)));
+    if (!terminator || terminator == identifier) return false;
+    const std::string_view resolvedId(identifier,
+                                      static_cast<std::size_t>(
+                                          terminator - identifier));
+    if (!spr::doorBlockId(resolvedId)) return false;
+    std::array<spr::VoxelBox, 8> boxes{};
+    std::size_t count = 0;
+    if (!fetchShapeBoxes(region, position, boxes.data(), boxes.size(), &count)) {
+        return true; // door known, shape unreadable: fail sturdy (doorFaceSeals rule)
+    }
+    if (count == 0) return false; // verified empty: no material
+    if (count > boxes.size()) return true;
+    const auto valid = [](double lo, double hi) noexcept {
+        return std::isfinite(lo) && std::isfinite(hi) && lo >= 0 && hi <= 1 &&
+               lo < hi;
+    };
+    const auto fills = [](double lo, double hi) noexcept {
+        return lo <= 1.0e-4 && hi >= 1.0 - 1.0e-4;
+    };
+    const double ax = std::abs(outwardNormal.x);
+    const double ay = std::abs(outwardNormal.y);
+    const double az = std::abs(outwardNormal.z);
+    for (std::size_t i = 0; i < count; ++i) {
+        const spr::VoxelBox& b = boxes[i];
+        if (!valid(b.min.x, b.max.x) || !valid(b.min.y, b.max.y) ||
+            !valid(b.min.z, b.max.z)) {
+            return true; // corrupt collector output: fail sturdy
+        }
+        bool spans = false;
+        if (ax >= ay && ax >= az) {
+            spans = fills(b.min.y, b.max.y) && fills(b.min.z, b.max.z);
+        } else if (ay >= az) {
+            spans = fills(b.min.x, b.max.x) && fills(b.min.z, b.max.z);
+        } else {
+            spans = fills(b.min.x, b.max.x) && fills(b.min.y, b.max.y);
+        }
+        if (spans) return true;
+    }
+    return false;
 }
 
 } // namespace sprbedrock::bedrock

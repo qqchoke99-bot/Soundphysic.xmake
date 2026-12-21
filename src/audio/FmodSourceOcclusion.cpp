@@ -124,6 +124,7 @@ struct Slot {
         needsInitialEval.store(false, std::memory_order_release);
         targetGain.store(1.0f, std::memory_order_release);
         targetCutoff.store(1.0f, std::memory_order_release);
+        lastTargetChangeSec = 0.0;
         dspDopplerRatio.store(1.0f, std::memory_order_release);
         velTracker.reset();
         explicitVel = {};
@@ -168,6 +169,12 @@ struct Slot {
     std::atomic<bool> hasPosition{false};
     std::atomic<bool> needsInitialEval{false};
     std::atomic<float> targetGain{1.0f};
+    // Device diagnostic: when the published occlusion targets last changed
+    // (seconds). Together with budgetDeferrals this names the "muffle
+    // persists" failure: targets held while evals defer = stale DSP; targets
+    // changing while the player still hears muffle = the measurement itself
+    // sees blocked geometry (shape/door-seal path).
+    double lastTargetChangeSec = 0.0;
     std::atomic<float> targetCutoff{1.0f};
     std::atomic<float> dspDopplerRatio{1.0f};
 
@@ -1509,6 +1516,24 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
                         s_lastDeferLog = nowSec;
                     }
                 }
+                // Stale-hold diagnostic: targets unchanged for >2 s while this
+                // source keeps deferring. If the "muffle until I pass the
+                // door" report is deferred-eval staleness, this is the line
+                // that names it (slot + how long the old gain was held).
+                if (slot.budgetDeferrals >= 3 &&
+                    nowSec - slot.lastTargetChangeSec > 2.0) {
+                    static double s_lastStaleLog = -1.0;
+                    if (nowSec - s_lastStaleLog >= 5.0) {
+                        SPZR_LOGW(
+                            "occlusion stale: slot={} held gain={:.2f} "
+                            "cutoff={:.2f} for {:.1f}s while deferred {}x straight",
+                            k, slot.targetGain.load(std::memory_order_acquire),
+                            slot.targetCutoff.load(std::memory_order_acquire),
+                            nowSec - slot.lastTargetChangeSec,
+                            slot.budgetDeferrals);
+                        s_lastStaleLog = nowSec;
+                    }
+                }
                 continue;
             }
             slot.budgetDeferrals = 0;
@@ -1531,8 +1556,28 @@ void FmodSourceOcclusion::update(const spr::IBlockWorld& world,
                 slot.reflectionValid = false;
                 slot.reflectionGuard = {};
             }
+            const float priorGain =
+                slot.targetGain.load(std::memory_order_acquire);
+            const float priorCutoff =
+                slot.targetCutoff.load(std::memory_order_acquire);
             slot.targetGain.store(outputs[k].gain, std::memory_order_release);
             slot.targetCutoff.store(outputs[k].cutoff, std::memory_order_release);
+            // Target-change diagnostic (rate limited): proves whether fresh
+            // evals republish after a door opens/breaks. Targets changing ->
+            // measurements run and the verdict is geometry; targets never
+            // changing -> the stale-hold line above owns the bug.
+            if (std::abs(priorGain - outputs[k].gain) > 0.05f ||
+                std::abs(priorCutoff - outputs[k].cutoff) > 0.05f) {
+                slot.lastTargetChangeSec = nowSec;
+                static double s_lastTargetLog = -1.0;
+                if (nowSec - s_lastTargetLog >= 2.0) {
+                    SPZR_LOGW("occlusion target: slot={} gain {:.2f}->{:.2f} "
+                              "cutoff {:.2f}->{:.2f}",
+                              k, priorGain, outputs[k].gain, priorCutoff,
+                              outputs[k].cutoff);
+                    s_lastTargetLog = nowSec;
+                }
+            }
             if (outputs[k].cornerChecked) {
                 slot.cornerValid = outputs[k].corner.found;
                 slot.cornerBend = outputs[k].corner.bend;
