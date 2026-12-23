@@ -18,6 +18,14 @@ namespace sprbedrock::bedrock {
 // Only meaningful while RT Audio (Beta) is on; RT Audio off forces Legacy
 // behavior regardless of this setting.
 enum class ReverbType : unsigned { Legacy = 0, Modern = 1 };
+// Mode type on the RT Audio card - who drives the reverb while Reverb type
+// is Modern. Hybrid = the shipped blend (SPR evaluator is the authority,
+// the SPP probe modulates it). Spr = SPP probe off, pure SPR voicing.
+// Spp = SPP ways: the probe's measured RT60/diffuse/port drive decay,
+// density and echo while the SPR evaluator still gates authorization.
+// Independent of reverbType so Legacy (baseline voicing) stays untouched;
+// only meaningful under Modern. Persisted with the RT Audio settings.
+enum class RtAudioMode : unsigned { Hybrid = 0, Spr = 1, Spp = 2 };
 
 struct FeatureSnapshot {
     bool reverb = true;
@@ -33,6 +41,7 @@ struct FeatureSnapshot {
     bool rtAudio = false;
     bool hrtf = false;
     ReverbType reverbType = ReverbType::Legacy;
+    RtAudioMode rtAudioMode = RtAudioMode::Hybrid;
     // Accessibility sound visualization: ray-traced dots where audible sounds
     // strike surfaces (size = loudness, class = sound type). Off by default.
     bool soundVisualization = false;
@@ -68,6 +77,7 @@ public:
     void setRtAudio(bool value) noexcept;
     void setHrtf(bool value) noexcept;
     void setReverbType(ReverbType value) noexcept;
+    void setRtAudioMode(RtAudioMode value) noexcept;
     void setSoundVisualization(bool value) noexcept;
     void setVoxelShapes(bool value) noexcept;
     // Single-field read for the per-cell shape query path: building a full
@@ -90,6 +100,7 @@ private:
     std::atomic<bool> rtAudio_{false};
     std::atomic<bool> hrtf_{false};
     std::atomic<unsigned> reverbType_{0}; // ReverbType, 0 = Legacy
+    std::atomic<unsigned> rtAudioMode_{0}; // RtAudioMode, 0 = Hybrid
     std::atomic<bool> soundVisualization_{false};
     std::atomic<bool> voxelShapes_{true};
     std::atomic<unsigned> rayPreset_{0};

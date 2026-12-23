@@ -53,10 +53,11 @@ void saveRtAudioSettings() noexcept {
         const auto temporary = g_rtAudioSettingsPath + ".tmp";
         auto* file = std::fopen(temporary.c_str(), "w");
         if (!file) { SPZR_LOGW("RT Audio settings could not be opened for writing"); return; }
-        const int written = std::fprintf(file, "SPZR_RT_AUDIO 3 %u %u %u\n",
+        const int written = std::fprintf(file, "SPZR_RT_AUDIO 3 %u %u %u %u\n",
             static_cast<unsigned>(snapshot.reverbType),
             snapshot.soundVisualization ? 1u : 0u,
-            snapshot.voxelShapes ? 1u : 0u);
+            snapshot.voxelShapes ? 1u : 0u,
+            static_cast<unsigned>(snapshot.rtAudioMode));
         const int closed = std::fclose(file);
         if (written < 0 || closed != 0 ||
             std::rename(temporary.c_str(), g_rtAudioSettingsPath.c_str()) != 0) {
@@ -312,6 +313,25 @@ void applyRtAudioConfig(std::string_view key, std::string_view text) {
                   value == 0 ? "Legacy Reverb" : "Modern Reverb");
         return;
     }
+    if (name == "mode") {
+        if (numeric) {
+            if (value > 2) return;
+        } else if (text == "Hybrid") {
+            value = 0;
+        } else if (text == "SPR") {
+            value = 1;
+        } else if (text == "SPP") {
+            value = 2;
+        } else {
+            SPZR_LOGW("RT Audio config: ignoring unrecognized mode value '{}'", text);
+            return;
+        }
+        state.setRtAudioMode(static_cast<sprbedrock::bedrock::RtAudioMode>(value));
+        saveRtAudioSettings();
+        SPZR_LOGI("feature config: {}.mode = {}", kRtAudioId,
+                  value == 0 ? "Hybrid" : value == 1 ? "SPR" : "SPP");
+        return;
+    }
     if (name == "soundViz") {
         if (numeric) {
             if (value > 1) return;
@@ -418,6 +438,16 @@ std::string rtAudioSchema() {
     result +=
         R"json(","options":[{"value":"0","label":"Legacy Reverb"},)json"
         R"json({"value":"1","label":"Modern Reverb"}]})json";
+    const unsigned mode = static_cast<unsigned>(snapshot.rtAudioMode);
+    result +=
+        R"json(,{"id":"mode","key":"mode","title":"Mode",)json"
+        R"json("description":"Who drives the reverb while Modern Reverb is active. Hybrid (default) = SPR evaluator authority with SPP modulation - the shipped blend. SPR = SPP probe off, pure SPR voicing. SPP = the SPP probe's measured RT60/diffuse/port drive decay, density and echo while SPR still gates authorization. Applies only while RT Audio (Beta) is on and Reverb type = Modern Reverb.",)json"
+        R"json("category":"quality","type":"choice","style":"dropdown","default_value":"0","current_value":")json";
+    result += std::to_string(mode);
+    result +=
+        R"json(,"options":[{"value":"0","label":"Hybrid"},)json"
+        R"json({"value":"1","label":"SPR"},)json"
+        R"json({"value":"2","label":"SPP"}]})json";
     result +=
         R"json(,{"id":"soundViz","key":"soundViz","title":"Sound visualization",)json"
         R"json("description":"Accessibility: casts rays outward from audible sounds and marks the surfaces they strike. )json"
@@ -605,6 +635,15 @@ abi::ModuleInfo buildCard(const CardSpec& spec) {
         e.minValue = "0";
         e.maxValue = "1";
         info.configs.push_back(std::move(e));
+        abi::ConfigEntry mode;
+        mode.key = "mode";
+        mode.displayName = "Mode: 0 Hybrid / 1 SPR / 2 SPP (Modern only)";
+        mode.type = abi::ConfigType::SliderInt;
+        mode.defaultValue =
+            std::to_string(static_cast<unsigned>(saved.rtAudioMode));
+        mode.minValue = "0";
+        mode.maxValue = "2";
+        info.configs.push_back(std::move(mode));
         abi::ConfigEntry viz;
         viz.key = "soundViz";
         viz.displayName = "Sound visualization: 0 Off / 1 On (accessibility)";
@@ -664,22 +703,33 @@ void setRayMasterDirectory(std::string_view directory) noexcept {
                 }
                 if (rtFile) {
                     unsigned version = 0, reverbType = 0, soundViz = 0, shapes = 1;
+                    unsigned mode = 0;
+                    // Appended mode field: version stays 3, so older builds
+                    // still read the first four fields fine, and a 4-field
+                    // file (pre-mode) simply leaves mode at its Hybrid
+                    // default.
                     const int rtFields = std::fscanf(
-                        rtFile, "SPZR_RT_AUDIO %u %u %u %u", &version, &reverbType,
-                        &soundViz, &shapes);
+                        rtFile, "SPZR_RT_AUDIO %u %u %u %u %u", &version,
+                        &reverbType, &soundViz, &shapes, &mode);
                     std::fclose(rtFile);
                     auto& state = sprbedrock::bedrock::FeatureState::instance();
-                    if (rtFields == 4 && version == 3 && reverbType <= 1 &&
-                        soundViz <= 1 && shapes <= 1) {
+                    if (rtFields >= 4 && version == 3 && reverbType <= 1 &&
+                        soundViz <= 1 && shapes <= 1 &&
+                        (rtFields == 4 || mode <= 2)) {
                         state.setReverbType(
                             static_cast<sprbedrock::bedrock::ReverbType>(reverbType));
                         state.setSoundVisualization(soundViz != 0);
                         state.setVoxelShapes(shapes != 0);
+                        if (rtFields == 5)
+                            state.setRtAudioMode(
+                                static_cast<sprbedrock::bedrock::RtAudioMode>(mode));
                         SPZR_LOGI(
-                            "RT Audio settings restored: reverbType={} ({}) soundViz={} voxelShapes={}",
+                            "RT Audio settings restored: reverbType={} ({}) soundViz={} "
+                            "voxelShapes={} mode={}",
                             reverbType, reverbType == 0 ? "Legacy" : "Modern",
                             soundViz != 0 ? "On" : "Off",
-                            shapes != 0 ? "On" : "Off");
+                            shapes != 0 ? "On" : "Off",
+                            rtFields == 5 ? mode : 0u);
                     } else if (rtFields == 3 && version == 2 && reverbType <= 1 && soundViz <= 1) {
                         // Version 2 files predate the voxel-shapes bit (default On).
                         state.setReverbType(

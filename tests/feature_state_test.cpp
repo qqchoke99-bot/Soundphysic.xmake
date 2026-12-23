@@ -5,6 +5,7 @@
 int main() {
     using sprbedrock::bedrock::FeatureState;
     using sprbedrock::bedrock::ReverbType;
+    using sprbedrock::bedrock::RtAudioMode;
     auto& state = FeatureState::instance();
     int checks = 0, failures = 0;
     auto check = [&](bool pass, const char* name) {
@@ -29,6 +30,20 @@ int main() {
     check(state.get().reverbType == ReverbType::Legacy,
           "Invalid reverb type falls back to Legacy Reverb");
     state.setReverbType(ReverbType::Legacy);
+    check(value.rtAudioMode == RtAudioMode::Hybrid,
+          "RT Audio mode defaults to Hybrid");
+    state.setRtAudioMode(RtAudioMode::Spp);
+    check(state.get().rtAudioMode == RtAudioMode::Spp,
+          "RT Audio mode switches to SPP");
+    state.setRtAudioMode(RtAudioMode::Spr);
+    check(state.get().rtAudioMode == RtAudioMode::Spr,
+          "RT Audio mode switches to SPR");
+    check(state.get().reverbType == ReverbType::Legacy,
+          "RT Audio mode changes leave reverb type untouched");
+    state.setRtAudioMode(static_cast<RtAudioMode>(7));
+    check(state.get().rtAudioMode == RtAudioMode::Hybrid,
+          "Invalid RT Audio mode falls back to Hybrid");
+    state.setRtAudioMode(RtAudioMode::Hybrid);
     check(!value.soundVisualization, "Sound visualization defaults to off");
     state.setSoundVisualization(true);
     check(state.get().soundVisualization, "Sound visualization switches on");

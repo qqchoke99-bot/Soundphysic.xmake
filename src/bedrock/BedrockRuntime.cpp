@@ -2128,7 +2128,8 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
         // the probe disabled: zero extra casts, pre-SPP baseline behavior.
         roomController_.setSppProbeEnabled(
             roomFeatures.rtAudio &&
-            roomFeatures.reverbType == ReverbType::Modern);
+            roomFeatures.reverbType == ReverbType::Modern &&
+            roomFeatures.rtAudioMode != RtAudioMode::Spr);
         roomController_.setRayCounts(roomFeatures.effectiveRayCounts());
         // The measurement casts up to 400 game-thread rays every 500 ms. With
         // reverb, echo and RT Audio all off nothing consumes the result (the
@@ -2214,6 +2215,26 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
             const bool modernReverb =
                 roomFeatures.rtAudio &&
                 roomFeatures.reverbType == ReverbType::Modern;
+            // Mode type (RT Audio card): who drives the reverb under Modern.
+            // Hybrid (default) = the shipped blend (SPR evaluator authority +
+            // SPP modulation). Spr = SPP probe off (see setSppProbeEnabled
+            // above), so everything stays SPR. Spp = SPP ways: the probe's
+            // measured RT60 replaces the evaluator decay, density follows its
+            // diffuse fraction, and the echo send follows its measured port
+            // visibility - the SPR evaluator still gates authorization and
+            // carries the band absorption only it measures. Invalid probe
+            // measurement falls back to Hybrid values.
+            const bool sppAuthority =
+                modernReverb && snap.spp.valid &&
+                roomFeatures.rtAudioMode == RtAudioMode::Spp;
+            if (sppAuthority) {
+                snap.decaySeconds = std::clamp(snap.spp.decaySeconds, 0.15f, 20.0f);
+                snap.density = std::clamp(
+                    0.25f + 0.75f * snap.spp.diffuseFraction, 0.0f, 1.0f);
+                snap.acoustics.echoSendGain *=
+                    0.35f + 0.65f *
+                        std::clamp(snap.spp.portVisibility, 0.0f, 1.0f);
+            }
             if (snap.reverbAuthorized && snap.decaySeconds > 0.0f) {
                 // Room modes (Phase 1 physics): small hard enclosures sustain
                 // standing waves, so their bass rings longer than the broadband
@@ -2263,10 +2284,15 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
             if (nowSeconds - s_lastRoomLog >= 10.0) {
                 SPZR_LOGW(
                     "room publish: wet={:.2f} decay={:.2f} auth={} modern={} "
-                    "rtAudio={} sppValid={}",
+                    "rtAudio={} sppValid={} mode={}",
                     snap.environmentWet, snap.decaySeconds,
                     snap.reverbAuthorized ? 1 : 0, modernReverb ? 1 : 0,
-                    roomFeatures.rtAudio ? 1 : 0, snap.spp.valid ? 1 : 0);
+                    roomFeatures.rtAudio ? 1 : 0, snap.spp.valid ? 1 : 0,
+                    roomFeatures.rtAudioMode == RtAudioMode::Hybrid
+                        ? "Hybrid"
+                        : roomFeatures.rtAudioMode == RtAudioMode::Spr
+                              ? "SPR"
+                              : "SPP");
                 s_lastRoomLog = nowSeconds;
             }
             audio::FmodChannelTap::forEachActiveChannel(&publishRoomToChannel);
