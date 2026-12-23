@@ -433,7 +433,10 @@ std::string rtAudioSchema() {
         R"json("description":"Legacy Reverb keeps the baseline SPR room voicing (bit-identical to the shipped mix). )json"
         R"json(Modern Reverb runs the SPP room probe and shapes the early-reflection cluster, late delay, )json"
         R"json(gain and size from its measured early/late returns. Applies only while RT Audio (Beta) is on.",)json"
-        R"json("category":"quality","type":"choice","style":"dropdown","default_value":"0","current_value":")json";
+        R"json("category":"quality","type":"choice","style":"dropdown","default_value":")json";
+    result += std::to_string(type);
+    result +=
+        R"json(","current_value":")json";
     result += std::to_string(type);
     result +=
         R"json(","options":[{"value":"0","label":"Legacy Reverb"},)json"
@@ -442,10 +445,13 @@ std::string rtAudioSchema() {
     result +=
         R"json(,{"id":"mode","key":"mode","title":"Mode",)json"
         R"json("description":"Who drives the reverb while Modern Reverb is active. Hybrid (default) = SPR evaluator authority with SPP modulation - the shipped blend. SPR = SPP probe off, pure SPR voicing. SPP = the SPP probe's measured RT60/diffuse/port drive decay, density and echo while SPR still gates authorization. Applies only while RT Audio (Beta) is on and Reverb type = Modern Reverb.",)json"
-        R"json("category":"quality","type":"choice","style":"dropdown","default_value":"0","current_value":")json";
+        R"json("category":"quality","type":"choice","style":"dropdown","default_value":")json";
     result += std::to_string(mode);
     result +=
-        R"json(,"options":[{"value":"0","label":"Hybrid"},)json"
+        R"json(","current_value":")json";
+    result += std::to_string(mode);
+    result +=
+        R"json(","options":[{"value":"0","label":"Hybrid"},)json"
         R"json({"value":"1","label":"SPR"},)json"
         R"json({"value":"2","label":"SPP"}]})json";
     result +=
@@ -453,13 +459,19 @@ std::string rtAudioSchema() {
         R"json("description":"Accessibility: casts rays outward from audible sounds and marks the surfaces they strike. )json"
         R"json(Dot size scales with loudness; dot class follows the sound name (mob, block, ambient, music). )json"
         R"json(Dots are written to the diagnostic log; on-screen drawing needs a future render hook.",)json"
-        R"json("category":"quality","type":"choice","style":"dropdown","default_value":"0","current_value":")json";
+        R"json("category":"quality","type":"choice","style":"dropdown","default_value":")json";
+    result += std::to_string(viz);
+    result +=
+        R"json(","current_value":")json";
     result += std::to_string(viz);
     result +=
         R"json(","options":[{"value":"0","label":"Off"},)json"
         R"json({"value":"1","label":"On"}]})json";
     result +=
-        R"json(,{"id":"voxelShapes","key":"voxelShapes","title":"Voxel shapes","description":"Precise per-block collision shapes (doors, slabs, stairs, fences) for occlusion and room probes. Off skips the game's shape collector for speed; blocks then use the simple solid check (doors count as open, partial blocks lose their precise outline).","category":"quality","type":"choice","style":"dropdown","default_value":"1","current_value":")json";
+        R"json(,{"id":"voxelShapes","key":"voxelShapes","title":"Voxel shapes","description":"Precise per-block collision shapes (doors, slabs, stairs, fences) for occlusion and room probes. Off skips the game's shape collector for speed; blocks then use the simple solid check (doors count as open, partial blocks lose their precise outline).","category":"quality","type":"choice","style":"dropdown","default_value":")json";
+    result += std::to_string(shapes);
+    result +=
+        R"json(","current_value":")json";
     result += std::to_string(shapes);
     result += R"json(","options":[{"value":"0","label":"Off"},{"value":"1","label":"On"}]})json";
     result += "]}";
