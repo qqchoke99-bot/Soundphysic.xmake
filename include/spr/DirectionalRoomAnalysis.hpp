@@ -1143,10 +1143,22 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
     float echoSpreadDist = 0.0f;
     float echoFb = 0.0f;
 
+    // Echo pair gate: a hard pairRatio >= 0.58 cut rejected a fifth of fully
+    // enclosed positions in the user's reported world. At the device's 12-axis
+    // budget (rayCount floor 90) the reported mega-caverns resolve only 3-6 of
+    // 12 opposing pairs (ratio 0.25-0.50) because irregular walls and tunnel
+    // mouths drop a few axes, so those caverns got zero echo; rooms sitting on
+    // the cut flapped audible on/off over a 2 m walk (6 pairs off -> 7 on). The
+    // reverb path already ramps pairRatio smoothly (0.24..0.65); echo now ramps
+    // from 0.08..0.62: at most 2 of 12 pairs (ratio <= 0.17) stays under the
+    // 0.06 floor in a hard mega-cavern (strip mines/shafts additionally fail
+    // minLateralSpan >= 11), while the reported 3-5 pair span-40 m caverns clear
+    // it and borderline rooms change strength continuously instead of flipping.
+    const float echoPairFactor = detail::smoothstep01(0.08f, 0.62f, pairRatio);
     const bool largeEnclosed =
         cavityStrength >= 0.45f &&
         out.ceilingCoverage >= 0.52f &&
-        pairRatio >= 0.58f &&
+        echoPairFactor > 0.0f &&
         out.minLateralSpan >= 11.0f &&
         (out.meanLateralSpan >= 18.0f || out.meanWallDistance >= 11.5f ||
          out.meanCeilingHeight >= 15.0f);
@@ -1157,13 +1169,14 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
         // Echo onset used to need an ~18-20 m room: the 9..38 ramp put auth at 0.015
         // in the user's 17.8 m room (zeroed by the 0.06 floor) while the 20.7 m room
         // beside it echoed - audible on/off walking between similar rooms. The room is
-        // still gated by minLateralSpan >= 11 m, pairRatio >= 0.58 and hardness >= 0.48,
+        // still gated by minLateralSpan >= 11 m, echoPairFactor > 0 and hardness >= 0.48,
         // so 7x7 test rooms and houses stay excluded; only the distance ramp moved
         // (2..48) so ~11-16 m maxDim clears the floor while giant spaces keep roughly
         // their old strength (send still capped at 0.27).
         const float sizeFactor = detail::smoothstep01(2.0f, 48.0f, maxDim);
         const float hardFactor = detail::smoothstep01(0.45f, 0.90f, surfaceHardness);
-        echoAuth = std::clamp(sizeFactor * hardFactor * (0.45f + 0.55f * cavityStrength),
+        echoAuth = std::clamp(sizeFactor * hardFactor * (0.45f + 0.55f * cavityStrength) *
+                                  echoPairFactor,
                               0.0f, 0.85f);
         echoDist = maxDim;
         echoSpreadDist = secondaryCavernDist > 0.0f ? secondaryCavernDist : 0.78f * maxDim;
