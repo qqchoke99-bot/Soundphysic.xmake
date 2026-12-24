@@ -24,7 +24,12 @@ namespace sprbedrock::audio {
 // already-accumulated effect tails decay undisturbed.
 class PushSourceRenderer final {
 public:
-    static constexpr std::size_t kMaxSources = 32;
+    // Tripled 32 -> 96 on request: this is the per-source EFX ceiling (reverb
+    // + echo + HRTF sends). Past it, claimOrFindLocked fails and the source's
+    // blocks are dropped, i.e. the sound plays dry forever - the exact
+    // "1-2 sounds bypass the EFX" symptom. Idle slots cost nothing; AL
+    // sources are born lazily and OpenAL Soft allows >= 256.
+    static constexpr std::size_t kMaxSources = 96;
     static constexpr int kMaxFrames = 2048;
     static constexpr int kChannels = 2;
     static constexpr std::size_t kBatchSlots = 8;

@@ -23,7 +23,12 @@ using fmodabi::DspState;
 using Result = fmodabi::Result;
 
 constexpr std::uint32_t kPluginSdkVersion = 110;
-constexpr std::size_t kMaxTaps = 48;
+// Tripled 48 -> 144 on request: a tap is the FMOD DSP that copies a channel
+// into the whole EFX chain. When every tap is active, attachTapImpl fails and
+// that channel NEVER enters the chain - permanent dry, no reverb/echo/occlusion
+// ("1-2 sounds bypass the EFX"). The mixer-callback scans below are atomics
+// only, so 144 entries stay negligible per callback.
+constexpr std::size_t kMaxTaps = 144;
 
 using CreateDspFn = Result (*)(void* system, const DspDescription*, void** out);
 using AddDspFn = Result (*)(void* channelControl, int index, void* dsp);

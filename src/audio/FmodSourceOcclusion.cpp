@@ -37,7 +37,12 @@ struct FmodVector {
     float z = 0.0f;
 };
 
-constexpr std::size_t kMaxSources = 48;
+// Tripled 48 -> 144 on request: occlusion/doppler slot ceiling. Past it,
+// attach returns false and the extra sound gets no muffle/doppler updates at
+// all (the "all N active source slots in use" warning). Eval cost stays
+// budget-gated per frame, so a bigger table only means more candidates, not
+// more rays.
+constexpr std::size_t kMaxSources = 144;
 constexpr int kMaxFilterChannels = 8;
 constexpr std::uint32_t kPluginSdkVersion = 110;
 constexpr float kTwoPi = 6.28318530718f;
