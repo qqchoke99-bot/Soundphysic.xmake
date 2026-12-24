@@ -1154,7 +1154,14 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
     if (largeEnclosed && surfaceHardness >= 0.48f) {
         const float maxDim = std::max({out.meanWallDistance, 0.5f * out.meanLateralSpan,
                                        0.75f * out.meanCeilingHeight});
-        const float sizeFactor = detail::smoothstep01(9.0f, 38.0f, maxDim);
+        // Echo onset used to need an ~18-20 m room: the 9..38 ramp put auth at 0.015
+        // in the user's 17.8 m room (zeroed by the 0.06 floor) while the 20.7 m room
+        // beside it echoed - audible on/off walking between similar rooms. The room is
+        // still gated by minLateralSpan >= 11 m, pairRatio >= 0.58 and hardness >= 0.48,
+        // so 7x7 test rooms and houses stay excluded; only the distance ramp moved
+        // (2..48) so ~11-16 m maxDim clears the floor while giant spaces keep roughly
+        // their old strength (send still capped at 0.27).
+        const float sizeFactor = detail::smoothstep01(2.0f, 48.0f, maxDim);
         const float hardFactor = detail::smoothstep01(0.45f, 0.90f, surfaceHardness);
         echoAuth = std::clamp(sizeFactor * hardFactor * (0.45f + 0.55f * cavityStrength),
                               0.0f, 0.85f);
@@ -1245,12 +1252,21 @@ inline DirectionalRoomAnalysis measureDirectionalRoom(
         out.spaceKind = AcousticSpaceKind::Tunnel;
     } else if (largeCavity) {
         out.spaceKind = AcousticSpaceKind::LargeCavern;
-    } else if (cavityStrength >= 0.28f ||
-               (out.ceilingCoverage >= 0.44f && out.lateralEnclosure >= 0.40f)) {
+    } else if (out.opposingWallPairs > 0 &&
+               (cavityStrength >= 0.28f ||
+                (out.ceilingCoverage >= 0.44f && out.lateralEnclosure >= 0.40f))) {
+        // A room needs at least one opposing wall pair. Roofed-but-half-open spots
+        // (log: w=5-9/24, pairs=0, span=0) used to qualify on roof+enclosure alone and
+        // got full room treatment - wet up to 0.47 with 2-5.6 s tails in places the
+        // listener can see straight out of. They now fall through to Shelter, which
+        // caps wet at 0.28 and decay at 0.55 s. The gate is pairs == 0, not >= 2:
+        // a jagged cave with pillars measures pairs=1 at some walk steps and must keep
+        // room treatment (directional test walk). Real rooms measure pairs 7-12.
         out.spaceKind = AcousticSpaceKind::EnclosedRoom;
     } else if (canyonStrength >= 0.22f && out.ceilingCoverage < 0.44f) {
         out.spaceKind = AcousticSpaceKind::Canyon;
-    } else if (shelterStrength >= 0.18f && out.lateralEnclosure < 0.40f) {
+    } else if (shelterStrength >= 0.18f &&
+               (out.lateralEnclosure < 0.40f || out.opposingWallPairs == 0)) {
         out.spaceKind = AcousticSpaceKind::Shelter;
     } else if (out.echoAuthority > 0.0f) {
         out.spaceKind = AcousticSpaceKind::Cliff;
