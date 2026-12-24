@@ -675,7 +675,16 @@ abi::ModuleInfo buildCard(const CardSpec& spec) {
         info.onConfigChanged = [](std::string_view, std::string_view key,
                                   std::string_view value) {
             applyRtAudioConfig(key, value);
-            if (g_rtAudioSchemaActive) refreshRtAudioSchema();
+            // Deliberately NOT re-sending the schema after a config change:
+            // setConfigSchemaJson makes the launcher re-process the card and
+            // re-apply defaultEnabled, which for this card is false (Beta,
+            // opt-in) - so changing Mode/Reverb type switched RT Audio itself
+            // off (device-reported). Ray Master survives the same refresh only
+            // because its toggle is a deliberate no-op; this card's toggle is
+            // the real feature switch, so we do not poke the launcher here.
+            // The live UI already shows the picked value, and the stored
+            // schema's current_value catches up on the next launch when it is
+            // rebuilt from live state.
         };
     }
 
