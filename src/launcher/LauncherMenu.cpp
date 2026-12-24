@@ -6,6 +6,7 @@
 #include <dlfcn.h>
 #include <time.h>
 
+#include <atomic>
 #include <cstdint>
 #include <charconv>
 #include <cstdio>
@@ -44,6 +45,13 @@ std::string g_raySettingsPath;
 bool g_rtAudioSchemaActive = false;
 std::mutex g_rtAudioSettingsMutex;
 std::string g_rtAudioSettingsPath;
+// Last time refreshRtAudioSchema re-sent the card schema. The launcher
+// re-applies defaultEnabled (false for this card) when it processes a schema
+// update, which arrives as onToggle(false) - applyRtAudio ignores that
+// auto-off inside a short window so config changes can refresh the schema
+// without switching the feature off, while a deliberate user toggle still
+// works (it never lands in the window).
+std::atomic<std::uint64_t> g_rtSchemaSetNs{0};
 
 void saveRtAudioSettings() noexcept {
     try {
@@ -273,6 +281,18 @@ void applyDoppler(bool on) {
     SPZR_LOGI("feature toggle: {} = {}", kDopplerId, on);
 }
 void applyRtAudio(bool on) {
+    if (!on) {
+        const auto last = g_rtSchemaSetNs.load(std::memory_order_relaxed);
+        const auto now = nowNs();
+        constexpr std::uint64_t kReplayWindowNs = 1'500'000'000ULL;
+        if (last != 0 && now >= last && now - last < kReplayWindowNs) {
+            SPZR_LOGW(
+                "RT Audio: ignoring launcher auto-off {} ms after a schema "
+                "update (defaultEnabled replay); user toggle unaffected",
+                static_cast<unsigned>((now - last) / 1'000'000ULL));
+            return;
+        }
+    }
     sprbedrock::bedrock::FeatureState::instance().setRtAudio(on);
     SPZR_LOGI("feature toggle: {} = {}", kRtAudioId, on);
 }
@@ -486,6 +506,7 @@ void refreshRtAudioSchema() noexcept {
     try {
         const auto schema = rtAudioSchema();
         g_rtAudioSchemaActive = g_setSchema(kRtAudioId, schema);
+        g_rtSchemaSetNs.store(nowNs(), std::memory_order_relaxed);
     } catch (...) {
         g_rtAudioSchemaActive = false;
     }
@@ -675,16 +696,14 @@ abi::ModuleInfo buildCard(const CardSpec& spec) {
         info.onConfigChanged = [](std::string_view, std::string_view key,
                                   std::string_view value) {
             applyRtAudioConfig(key, value);
-            // Deliberately NOT re-sending the schema after a config change:
-            // setConfigSchemaJson makes the launcher re-process the card and
-            // re-apply defaultEnabled, which for this card is false (Beta,
-            // opt-in) - so changing Mode/Reverb type switched RT Audio itself
-            // off (device-reported). Ray Master survives the same refresh only
-            // because its toggle is a deliberate no-op; this card's toggle is
-            // the real feature switch, so we do not poke the launcher here.
-            // The live UI already shows the picked value, and the stored
-            // schema's current_value catches up on the next launch when it is
-            // rebuilt from live state.
+            // Re-send the schema so the launcher commits the picked value in
+            // its UI - without the refresh, changes bounce back on card
+            // reopen (device-reported: "I can't change anything"). The schema
+            // update also makes the launcher re-apply defaultEnabled=false,
+            // which used to switch RT Audio off mid-change; applyRtAudio now
+            // ignores that auto-off inside a short window after the schema
+            // set, so both the value sync and the feature switch survive.
+            if (g_rtAudioSchemaActive) refreshRtAudioSchema();
         };
     }
 
