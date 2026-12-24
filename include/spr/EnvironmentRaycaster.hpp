@@ -35,7 +35,14 @@ struct RaycastSettings {
     // give dense, jitter-free mean free path and enclosure in irregular voxel caves.
     std::uint32_t rayCount = 32;
     // How far to look. Anything past this is treated as "escaped", i.e. outdoors.
-    float maxDistance = 48.0f;
+    // 96 m matches the directional ring's horizontal range. The old 48 m cut
+    // through the middle of real spaces: the reported world has 40-44 m caverns
+    // whose far walls and corners sit at 49-96 m, so rays that would have hit
+    // were counted as escaped - enclosure under-read (verified3dCave could drop
+    // below its 0.78 gate), mean free path truncated, and the hit/escape
+    // decision flip-flopped as the listener moved. Still below the 100 m
+    // synthetic sky-room, so open-roof probes keep reading as open.
+    float maxDistance = 96.0f;
     // Ignore the block the listener is standing in, which would otherwise always hit.
     bool ignoreListenerBlock = true;
     // A hit closer than this is almost certainly the listener's own block or a

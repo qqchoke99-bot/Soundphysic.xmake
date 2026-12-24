@@ -2324,11 +2324,11 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                     "SPZR room: kind={} auth(in={},rev={},echo={}) "
                     "horiz(w={}/{},cliff={}/{},pairs={},span={:.1f}m,corr={:.1f}m,confirmed={:.1f}m,resolved={},rim={}/{}) "
                     "vert(ceil={}/{},unres={},h={:.1f}m,floor={}/{},fd={:.1f}m) "
-                    "base(enc={:.2f},dist={:.1f}m) "
+                    "base(enc={:.2f},dist={:.1f}m,hit={}/{}) "
                     "shape(t60={:.2f}s,dens={:.3f},hf={:.2f}) "
                     "chord(mfp={:.1f}m) "
                     "send=({:.3f},{:.3f},{:.3f},{:.3f}) cut={:.3f} "
-                    "echo(g={:.3f},d={:.3f}s,fb={:.2f}) wet={:.3f} rays={} "
+                    "echo(g={:.3f},d={:.3f}s,fb={:.2f}) au(rev={:.2f},echo={:.2f}) wet={:.3f} rays={} "
                     "rayAdaptive(level={},basic={},directional={},primary={})",
                     spr::spaceKindName(dir.spaceKind),
                     snap.inputAuthorized, snap.reverbAuthorized, snap.echoAuthorized,
@@ -2349,13 +2349,15 @@ void BedrockRuntime::onClientUpdate(void* client) noexcept {
                     static_cast<unsigned>(dir.floorHits + dir.floorUnresolved),
                     dir.floorDistance,
                     snap.base.probe.enclosure, snap.base.meanHitDistance,
+                    snap.base.raysHit, snap.base.raysCast,
                     snap.decaySeconds, snap.density, snap.gainHF,
                     roomController_.measuredMeanFreePath(),
                     snap.acoustics.sendGain[0], snap.acoustics.sendGain[1],
                     snap.acoustics.sendGain[2], snap.acoustics.sendGain[3],
                     roomController_.lastSendCutoff(),
                     snap.acoustics.echoSendGain, snap.acoustics.echoDelay,
-                    snap.acoustics.echoFeedback, snap.environmentWet,
+                    snap.acoustics.echoFeedback, dir.reverbAuthority,
+                    dir.echoAuthority, snap.environmentWet,
                     snap.totalRaysCast, snap.adaptiveRayLevel, snap.base.raysCast,
                     snap.directionalPrimaryRays, snap.reflectionPrimaryRays);
             }

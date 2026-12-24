@@ -119,6 +119,8 @@ int main() {
     BoxWorld room(4.0, 1.5f, true);
     RaycastSettings settings;
     expect(settings.rayCount == 32, "default environment probe uses 32 rays");
+    expect(settings.maxDistance >= 96.0f,
+           "world probe reaches 96 m before declaring a ray escaped");
     const auto highMeasure = measureEnvironment(room, listener, RaycastSettings{100});
     expect(highMeasure.raysCast == 100, "high quality environment probe uses 100 rays");
     settings.rayCount = 32;

@@ -473,11 +473,16 @@ int main() {
               tallOpenHouse.reverbAuthorized && tallOpenHouse.decaySeconds > 0.4f,
           "partially open tall house uses wall-backed upper hits as roof evidence");
 
-    // 9. Medium cave chamber (20x20x12) vs massive cavern (120x120x82, radius 60 > 48m!).
+    // 9. Medium cave chamber (20x20x12) vs massive cavern (120x120x82,
+    // radius 60 m - within the 96 m spherical probe range, so the probe
+    // must now SEE the walls instead of declaring open sky like the old
+    // 48 m range did).
     const auto medCave = evalFresh(makeBox(10, 12, kStone));
     const auto megaCavern = evalFresh(makeBox(60, 82, kStone));
-    check(megaCavern.base.probe.openSky > 0.75f,
-          "mega-cavern exceeds legacy 48m spherical probe range");
+    check(megaCavern.base.probe.openSky < 0.30f,
+          "mega-cavern spherical probe reaches the 60 m walls (96 m range)");
+    check(megaCavern.base.probe.enclosure > 0.60f,
+          "mega-cavern spherical probe reads the enclosure it is standing in");
     check(megaCavern.directional.spaceKind == AcousticSpaceKind::LargeCavern &&
               megaCavern.directional.wallCoverage == 1.0f &&
               megaCavern.directional.ceilingCoverage == 1.0f,

@@ -497,8 +497,10 @@ private:
 
             if (effectiveKind == AcousticSpaceKind::LargeCavern &&
                 out.base.probe.enclosure < 0.55f) {
-                // Large cavern beyond 48 m: the listener-anchored spherical probe
-                // under-reads the cavity span (it mostly sees the near corner),
+                // Large cavern whose span the listener-anchored spherical probe
+                // still under-reads (enclosure < 0.55: it mostly sees the near
+                // corner - the probe reaches 96 m now, but far corners and
+                // tunnel mouths can still escape),
                 // while the long-range directional Sabine (96 m walls + 128 m
                 // roof) captures the full 3D cavity up to 30.0 s. When the RT
                 // Audio chord walk has a span estimate, blend it with the
