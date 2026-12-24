@@ -495,24 +495,26 @@ private:
                 }
             }
 
-            if (effectiveKind == AcousticSpaceKind::LargeCavern &&
-                out.base.probe.enclosure < 0.55f) {
-                // Large cavern whose span the listener-anchored spherical probe
-                // still under-reads (enclosure < 0.55: it mostly sees the near
-                // corner - the probe reaches 96 m now, but far corners and
-                // tunnel mouths can still escape),
-                // while the long-range directional Sabine (96 m walls + 128 m
-                // roof) captures the full 3D cavity up to 30.0 s. When the RT
-                // Audio chord walk has a span estimate, blend it with the
-                // directional value; otherwise the directional estimate stands
-                // alone. SPP decay never feeds this blend (Legacy must not
-                // inherit the SPP probe's single-sided radius estimate).
-                float span = 0.0f;
-                if (chordDecayAvailable && chordDecay > 0.02f) {
-                    span = std::clamp(2.0f * chordDecay, 0.0f, kMaxReverbDecaySeconds);
-                }
-                if (span > 0.02f && dirDecay > 0.02f) {
-                    targetDecay = 0.72f * dirDecay + 0.28f * std::max(span, dirDecay);
+            const float chordSpan = (chordDecayAvailable && chordDecay > 0.02f)
+                ? std::clamp(2.0f * chordDecay, 0.0f, kMaxReverbDecaySeconds)
+                : 0.0f;
+            // Massive caverns scale on the long-range directional Sabine (96 m
+            // walls + 128 m roof) up to the 30.0 s archetype cap, but only when
+            // the directional estimate reaches the colossal floor (24 s) and
+            // genuinely outruns the RT Audio chord walk: a 176 m dome reads
+            // dir=30 s (walk unavailable or ~20.5 s), whereas a 40x20x40 cave
+            // reads dir=17.9 s against its analytic walk 14.8 s and must stay
+            // on the measured value (within 20% of analytic Sabine).
+            // The probe's enclosure must NOT switch this formula - the old 48 m
+            // range under-read every cavern beyond it, and raising the range to
+            // 96 m let the probe see the far walls, which flipped the dome off
+            // the directional path onto the num/den local blend (30 s -> 20.5 s).
+            // SPP decay never feeds this blend (Legacy must not inherit the SPP
+            // probe's single-sided radius estimate).
+            if (effectiveKind == AcousticSpaceKind::LargeCavern && dirDecay >= 24.0f &&
+                dirDecay > chordDecay) {
+                if (chordSpan > 0.02f) {
+                    targetDecay = 0.72f * dirDecay + 0.28f * std::max(chordSpan, dirDecay);
                 } else {
                     targetDecay = std::max(dirDecay, baseDecay);
                 }
