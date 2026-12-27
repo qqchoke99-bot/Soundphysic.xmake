@@ -266,9 +266,6 @@ extern "C" int sprFakeAttachOrder(void* owner, int ordinal, char* out, int cap) 
     return -1;
 }
 
-extern "C" void sprFakeAttachLogClear(void);
-extern "C" void sprFakeAttachLogClear(void) { g_attachLogCount = 0; }
-
 extern "C" int fakeAddDsp(void* owner, int index, void* dsp) {
     if (!dsp || index != -1) return 3;
     auto* d = static_cast<FakeDsp*>(dsp);

@@ -22,9 +22,11 @@
 #include "audio/FmodChannelTap.hpp"
 #include "audio/FmodSourceOcclusion.hpp"
 
-// Attach-order probes exported by the fake FMOD runtime (tests/fake_fmod_runtime.cpp).
-// addDSP(-1) appends at the tail, so attach order IS processing order.
-extern "C" int sprFakeAttachOrder(void* owner, int ordinal, char* out, int cap);
+// Attach-order probe exported by the fake FMOD runtime (tests/fake_fmod_runtime.cpp).
+// addDSP(-1) appends at the tail, so attach order IS processing order. Resolved with
+// dlsym: the fake is dlopen()ed by every test, never linked.
+using AttachOrderFn = int (*)(void* owner, int ordinal, char* out, int cap);
+AttachOrderFn g_attachOrder = nullptr;
 
 namespace {
 
@@ -41,7 +43,8 @@ void expect(bool condition, const char* what) {
 const char* attachedName(void* owner, int ordinal) {
     static char buffer[64];
     buffer[0] = '\0';
-    if (sprFakeAttachOrder(owner, ordinal, buffer, static_cast<int>(sizeof(buffer))) < 0) {
+    if (g_attachOrder == nullptr ||
+        g_attachOrder(owner, ordinal, buffer, static_cast<int>(sizeof(buffer))) < 0) {
         buffer[0] = '\0';
     }
     return buffer;
@@ -70,6 +73,9 @@ int main() {
     auto* fakeSystem = reinterpret_cast<void*>(0x1000);
     auto* channelA = reinterpret_cast<void*>(0x2000);
     auto* channelB = reinterpret_cast<void*>(0x3000);
+
+    g_attachOrder = reinterpret_cast<AttachOrderFn>(dlsym(fake, "sprFakeAttachOrder"));
+    expect(g_attachOrder != nullptr, "the fake runtime exposes the DSP attach-order log");
 
     const std::uint32_t first = sprbedrock::audio::FmodChannelTap::attach(fakeSystem, channelA,
                                                                         nullptr);
