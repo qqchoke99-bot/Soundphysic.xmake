@@ -303,6 +303,8 @@ bool BedrockBlockWorld::onGameThread() const noexcept {
 
 void BedrockBlockWorld::beginQueryFrame() noexcept {
     if (!onGameThread()) return;
+    frameSec_ = std::chrono::duration<double>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
     if (++cacheEpoch_ == 0) {
         for (auto& entry : solidCache_) entry.epoch = 0;
         cacheEpoch_ = 1;
@@ -447,10 +449,13 @@ bool BedrockBlockWorld::fetchShapeBoxes(void* region, const std::int32_t* pos,
     const spr::BlockPos cell{pos[0], pos[1], pos[2]};
     // Clock is only needed to age the persistent empty/full entries; partial
     // shapes compare frame epochs and never consult it.
-    const double nowSec = cacheEpoch_ != 0
-        ? std::chrono::duration<double>(
-              std::chrono::steady_clock::now().time_since_epoch()).count()
-        : 0.0;
+    // Sampled once per query frame, not per cell. Falling back to a live read keeps the
+    // aging correct for the first query of a frame (and for any caller that never ran
+    // beginQueryFrame), instead of aging every entry against epoch 0.
+    const double nowSec = frameSec_ > 0.0
+        ? frameSec_
+        : std::chrono::duration<double>(
+              std::chrono::steady_clock::now().time_since_epoch()).count();
     ShapeCacheEntry* match = nullptr;
     ShapeCacheEntry* refresh = nullptr;
     ShapeCacheEntry* vacant = nullptr;

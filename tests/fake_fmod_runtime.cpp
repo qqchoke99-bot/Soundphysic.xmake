@@ -131,8 +131,12 @@ extern "C" std::int32_t fakeFmodProcessChannel(void* ch, const float* in, float*
                                                unsigned int frames, int channels) {
     return runDsp(findAttachedDspForChannel(ch), in, out, frames, channels);
 }
-// Runs EVERY attached DSP on `ch` in attachment order (mirroring FMOD's per-channel
-// DSP chain: ChannelTap -> SourceOcclusion), outputting silence when `ch` is paused.
+// Runs EVERY attached DSP on `ch`, outputting silence when `ch` is paused.
+// Traversal is pool (creation) order, not FMOD's attach order: the two DSPs here are a
+// pass-through tap plus a linear filter, and the tap only ever mutes when a live HRTF
+// renderer owns the channel - which cannot happen on host stubs - so the result is
+// identical either way. Real chains are ordered occlusion/Doppler FIRST, tap LAST
+// (see channel_tap_wiring_test.cpp, which pins that ordering directly).
 extern "C" std::int32_t fakeFmodProcessChannelChain(void* ch, const float* in, float* out,
                                                     unsigned int frames, int channels) {
     if (!ch || !in || !out || channels <= 0) return -1;
@@ -234,6 +238,37 @@ extern "C" int fakeCreateDsp(void*, const DspDescription* desc, void** out) {
 }
 extern "C" int fakeAddDsp(void* owner, int index, void* dsp)
     __asm__("_ZN4FMOD14ChannelControl6addDSPEiPNS_3DSPE");
+// Attach-order log. addDSP(-1) appends at the tail, so the order in which DSPs are
+// attached to a channel IS the order they process audio. Tests pin that the occlusion
+// DSP sits upstream of the channel tap: the tap zeroes the channel whenever HRTF owns
+// the sound, so anything attached after it only ever sees silence.
+struct FakeAttachRecord {
+    void* owner = nullptr;
+    const char* name = "";
+};
+constexpr int kFakeAttachLogCap = 64;
+FakeAttachRecord g_attachLog[kFakeAttachLogCap];
+int g_attachLogCount = 0;
+
+extern "C" int sprFakeAttachOrder(void* owner, int ordinal, char* out, int cap);
+extern "C" int sprFakeAttachOrder(void* owner, int ordinal, char* out, int cap) {
+    if (owner == nullptr || out == nullptr || cap <= 0 || ordinal < 0) return -1;
+    int seen = 0;
+    for (int i = 0; i < g_attachLogCount; ++i) {
+        if (g_attachLog[i].owner != owner) continue;
+        if (seen++ != ordinal) continue;
+        const char* name = g_attachLog[i].name != nullptr ? g_attachLog[i].name : "";
+        int len = 0;
+        for (; name[len] != '\0' && len < cap - 1; ++len) out[len] = name[len];
+        out[len] = '\0';
+        return len;
+    }
+    return -1;
+}
+
+extern "C" void sprFakeAttachLogClear(void);
+extern "C" void sprFakeAttachLogClear(void) { g_attachLogCount = 0; }
+
 extern "C" int fakeAddDsp(void* owner, int index, void* dsp) {
     if (!dsp || index != -1) return 3;
     auto* d = static_cast<FakeDsp*>(dsp);
@@ -241,6 +276,13 @@ extern "C" int fakeAddDsp(void* owner, int index, void* dsp) {
     d->attached = true;
     d->owner = owner;
     g_lastAttachedDsp = d;
+    if (g_attachLogCount < kFakeAttachLogCap) {
+        g_attachLog[g_attachLogCount].owner = owner;
+        g_attachLog[g_attachLogCount].name =
+            (d->description != nullptr && d->description->name[0] != '\0')
+                ? d->description->name : "";
+        ++g_attachLogCount;
+    }
     return 0;
 }
 extern "C" int fakeRemoveDsp(void*, void* dsp)

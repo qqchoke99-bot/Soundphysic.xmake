@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only AND MIT
 #include "audio/FmodSourceOcclusion.hpp"
+#include "audio/FmodChannelTap.hpp"
 #include "audio/FmodSourceTap.hpp"
 
 #include <dlfcn.h>
@@ -951,6 +952,15 @@ bool attachImpl(void* fmodSystem, void* channel, bool allowLog,
         refreshSlotFromFmod3DLocked(
             g_slots[index], g_listenerTimeSec.load(std::memory_order_relaxed));
     }
+
+    // Chain order is attach order: addDSP(-1) appends at the TAIL, so this DSP is now
+    // downstream of everything already on the channel. The channel tap zeroes its output
+    // whenever HRTF owns the sound (the renderer returns that audio instead), so a tap
+    // that was attached BEFORE us would hand this DSP nothing but silence: with RT audio
+    // on, the sound would play unmuffled and without Doppler. The new-channel path
+    // attaches occlusion first, so this only does work when adopting a channel that
+    // already carries a tap, where the tap is moved back behind this DSP.
+    FmodChannelTap::moveToTail(channel);
 
     if (allowLog && g_attachLogCount < 4) {
         ++g_attachLogCount;

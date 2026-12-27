@@ -221,6 +221,11 @@ public:
         }
 
         ++frame_;
+        // Drop any AL error left behind by an earlier block. A single dead source handle
+        // must never be mistaken for a failure of this block's render: every HRTF voice
+        // has its FMOD dry path muted by the channel tap, so discarding the block silences
+        // all of them at once.
+        while (alGetError() != AL_NO_ERROR) {}
         for (std::size_t i = 0; i < count; ++i) {
             const auto& input = submissions[i];
             if (input.channelId == 0 || input.frames <= 0 ||
@@ -265,7 +270,11 @@ public:
         for (auto& slot : slots_) {
             if (slot.source != 0 && frame_ - slot.lastTouched > 120) clearSlot(slot);
         }
-        if (alGetError() != AL_NO_ERROR || alcGetError(device_) != ALC_NO_ERROR)
+        // A per-source AL error (stolen/vanished handle, refused queue) is that source's
+        // problem and is already handled where it happens. Only a DEVICE error means the
+        // loopback render itself is unreliable, and only then is the block discarded.
+        (void)alGetError();
+        if (alcGetError(device_) != ALC_NO_ERROR)
             std::fill_n(output, outputSamples, 0.0f);
         alcMakeContextCurrent(previous);
     }

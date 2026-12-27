@@ -107,6 +107,10 @@ private:
     static constexpr std::size_t kSolidCacheSize = 4096;
     mutable std::array<SolidCacheEntry, kSolidCacheSize> solidCache_{};
     std::uint64_t cacheEpoch_ = 0; // accessed exclusively by the game thread
+    // Clock sampled once per beginQueryFrame(). Aging the persistent shape entries used
+    // to call steady_clock::now() for every queried cell, which is thousands of extra
+    // clock reads per frame during dense ray work. 0.0 means "no frame begun yet".
+    double frameSec_ = 0.0; // accessed exclusively by the game thread
 
     struct ShapeCacheEntry {
         spr::BlockPos position{};
@@ -154,7 +158,11 @@ private:
         // 4 full-cube candidate (memo only after the collector confirms).
         std::uint8_t kind = 0;
     };
-    static constexpr std::size_t kTypeKindCacheSize = 128;
+    // 1024 slots (16 KB): a modded world easily carries hundreds of BlockType
+    // singletons, and a direct-mapped collision costs a full identity-function
+    // round trip for every cell of the evicted type. Bigger table, same O(1)
+    // lookup, cleared only when the binding changes.
+    static constexpr std::size_t kTypeKindCacheSize = 1024;
     mutable std::array<TypeKindEntry, kTypeKindCacheSize> typeKinds_{};
     // Phase B type-level shape-empty memo: once the collector has verified
     // that a BlockType's collision shape is empty at some position, every
@@ -176,7 +184,9 @@ private:
         double verifiedSec = 0.0; // empty only; full is a name truth
         std::uint8_t shapeKind = 0; // 1 empty, 2 full cube
     };
-    static constexpr std::size_t kTypeShapeCacheSize = 256;
+    // 1024 slots (40 KB) for the same reason: one collision here re-runs the
+    // shape collector for a whole type.
+    static constexpr std::size_t kTypeShapeCacheSize = 1024;
     mutable std::array<TypeShapeEntry, kTypeShapeCacheSize> typeShape_{};
     std::atomic<std::thread::id> gameThread_{};
     std::atomic<float> defaultReflectivity_{0.5f};

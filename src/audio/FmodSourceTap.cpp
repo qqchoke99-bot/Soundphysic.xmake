@@ -323,11 +323,22 @@ Result playSoundDetour(void* system, void* sound, void* group, bool paused,
             g_lastChannel.store(chBits, std::memory_order_relaxed);
             recordPendingChannel(chBits);
             if (nameKnown) recordChannelName(chBits, soundName);
-            FmodChannelTap::attachFresh(system, channel);
-            // Attach source occlusion/Doppler DSP immediately while the new 3D channel
-            // is still paused so sample zero flows through it and short one-shot sounds
-            // never finish before the next game tick.
+            // ORDER MATTERS. addDSP(-1) appends at the tail, so the first DSP attached
+            // sits closest to the source. The tap zeroes this channel whenever HRTF owns
+            // the sound and the renderer returns that audio instead. An occlusion/Doppler
+            // DSP attached after the tap therefore only ever processed silence: with RT
+            // audio on, every sound played unmuffled and without Doppler. Attach occlusion
+            // first so its muffle/Doppler shapes exactly the audio the tap hands to the
+            // HRTF renderer.
+            // The order is fixed at attach time, so it must be correct for BOTH modes, not
+            // just the current one: a conditional order would leave every channel attached
+            // before RT audio was switched on stuck in the broken order. With HRTF off the
+            // tap passes audio through untouched, so this ordering is transparent.
+            // Attaching immediately while the new 3D channel is still paused keeps sample
+            // zero flowing through the chain, so short one-shot sounds never finish before
+            // the next game tick.
             FmodSourceOcclusion::attachIfArmed(system, channel);
+            FmodChannelTap::attachFresh(system, channel);
         }
 
         if (ui2D || uiName) {

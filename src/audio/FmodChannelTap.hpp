@@ -43,6 +43,15 @@ public:
     // The FMOD mixer callback reads this atomically before replacing the dry path.
     static void setHrtfRoutable(void* channel, bool routable) noexcept;
 
+    // Re-appends this channel's tap DSP at the TAIL of its DSP chain.
+    // addDSP(-1) always appends, so the first DSP attached sits closest to the source.
+    // The tap mutes the channel whenever HRTF owns it, therefore any DSP that must
+    // shape the audio the renderer receives (occlusion, Doppler) has to sit UPSTREAM of
+    // the tap. That is the attach order on the new-channel path; this call re-establishes
+    // it for a channel whose tap was attached first, i.e. when occlusion adopts an
+    // already-streaming 3D channel (music disc, or occlusion enabled mid-sound).
+    static bool moveToTail(void* channel) noexcept;
+
     // Visits every currently active 3D channel handle (invoked outside the tap lock)
     // so FmodSourceOcclusion can adopt already-streaming sounds such as music discs.
     static void forEachActiveChannel(void (*visitor)(void* channel) noexcept) noexcept;

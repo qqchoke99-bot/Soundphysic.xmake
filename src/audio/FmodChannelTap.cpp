@@ -414,6 +414,32 @@ void FmodChannelTap::setHrtfRoutable(void* channel, bool routable) noexcept {
     }
 }
 
+bool FmodChannelTap::moveToTail(void* channel) noexcept {
+    if (channel == nullptr || g_addDsp == nullptr || g_removeDsp == nullptr) return false;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (auto& tap : g_taps) {
+        if (tap.channel.load(std::memory_order_relaxed) != channel ||
+            !tap.active.load(std::memory_order_relaxed) || tap.dsp == nullptr) {
+            continue;
+        }
+        // Remove then re-add the same DSP object: its Tap state (and the renderer slot it
+        // feeds) survives, only the position in the chain changes. Both calls are made
+        // under FMOD's DSP lock so the mixer thread never observes the gap.
+        if (g_lockDsp != nullptr && g_system != nullptr) g_lockDsp(g_system);
+        g_removeDsp(channel, tap.dsp);
+        const Result added = g_addDsp(channel, -1, tap.dsp);
+        if (g_unlockDsp != nullptr && g_system != nullptr) g_unlockDsp(g_system);
+        if (added != 0) {
+            // Re-add refused: the tap is no longer in the chain, so the dry path is intact
+            // and the renderer must stop expecting blocks from it. Retire instead of
+            // leaving a half-wired tap that would count as active forever.
+            retireTapLocked(tap, /*channelStillValid=*/false);
+        }
+        return added == 0;
+    }
+    return false;
+}
+
 void FmodChannelTap::forEachActiveChannel(
     void (*visitor)(void* channel) noexcept) noexcept {
     if (visitor == nullptr) return;
