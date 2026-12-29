@@ -49,7 +49,28 @@ int main() {
                   b.effectiveSource.x < 0 && a.environmentRayCount==b.environmentRayCount &&
                   multi.redirected && multi.environmentRayCount > b.environmentRayCount &&
                   std::isfinite(multi.effectiveSource.x);
+
+    // RT Audio acoustic mode. Realistic must change the result on the SAME rays, and
+    // Legacy must stay exactly where it was: 6 m of air costs the 8 kHz band a few
+    // percent, and nothing else in Legacy may move at all.
+    SoundPhysicsConfig legacyCfg = c;
+    legacyCfg.acousticMode = AcousticMode::Legacy;
+    SoundPhysicsConfig realCfg = c;
+    realCfg.acousticMode = AcousticMode::Realistic;
+    w.bounce = false;
+    const auto legacy = AcousticEvaluator::evaluate(w, legacyCfg, input);
+    const auto legacyAgain = AcousticEvaluator::evaluate(w, legacyCfg, input);
+    const auto real = AcousticEvaluator::evaluate(w, realCfg, input);
+    const bool legacyStable = legacy.sendCutoff == legacyAgain.sendCutoff &&
+                              legacy.sendGain == legacyAgain.sendGain &&
+                              legacy.directCutoff == legacyAgain.directCutoff;
+    const bool airDimsHighs = real.sendCutoff[3] < legacy.sendCutoff[3] &&
+                              real.sendCutoff[3] > 0.80f && legacy.sendCutoff[3] <= 1.0f;
+    const bool directHeld = real.directCutoff <= legacy.directCutoff + 1.0e-6f;
+    const bool modeOk = legacyStable && airDimsHighs && directHeld;
+    std::printf("acoustic mode: %s (HF send %.4f legacy -> %.4f realistic)\n",
+                modeOk ? "PASS" : "FAIL", legacy.sendCutoff[3], real.sendCutoff[3]);
     std::printf("material reflection direction: %s (%.3f / %.3f; %u casts)\n", ok?"PASS":"FAIL",
                 a.effectiveSource.x,b.effectiveSource.x,a.environmentRayCount);
-    return ok ? 0 : 1;
+    return (ok && modeOk) ? 0 : 1;
 }

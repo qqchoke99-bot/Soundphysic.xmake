@@ -6,6 +6,24 @@
 
 namespace sprbedrock::spr {
 
+// RT Audio (Beta) acoustic mode. This is the per-sound physics model, not the reverb
+// type and not the SPP/SPR authority choice:
+//   Legacy    - the shipped acoustics. Every physics upgrade below is OFF, so the
+//               result is bit-identical to the build before this setting existed.
+//   Realistic - physically based upgrades applied to the same ray data:
+//               * reflection arrival uses real distance / 343 m/s instead of a
+//                 distance*0.12*reflectivity proxy,
+//               * distance falloff follows inverse-square, not a linear ramp,
+//               * air absorption is frequency dependent (HF dies with distance),
+//               * wall occlusion is frequency dependent (highs blocked harder),
+//               * diffuse materials scatter the bounce instead of mirroring it,
+//               * room reverb gains a pre-delay from the nearest reflection distance.
+// The default is Legacy on purpose: nothing changes for existing users.
+enum class AcousticMode : unsigned {
+    Legacy = 0,
+    Realistic = 1,
+};
+
 // Native value model translated from upstream SoundPhysicsConfig.java.
 // Launcher/config parsing fills this on the game thread; audio-side readers
 // receive a validated immutable snapshot.
@@ -29,6 +47,8 @@ struct SoundPhysicsConfig {
     float defaultBlockOcclusionFactor = 1.0f;
     float soundDistanceAllowance = 4.0f;
     float airAbsorption = 1.0f;
+    // RT Audio (Beta) acoustic mode; see AcousticMode above.
+    AcousticMode acousticMode = AcousticMode::Legacy;
     float underwaterFilter = 0.9f;
     bool evaluateAmbientSounds = false;
 
@@ -78,6 +98,9 @@ inline SoundPhysicsConfig validated(SoundPhysicsConfig c) noexcept {
     c.defaultBlockOcclusionFactor = std::clamp(c.defaultBlockOcclusionFactor, 0.0f, 10.0f);
     c.soundDistanceAllowance = std::clamp(c.soundDistanceAllowance, 1.0f, 6.0f);
     c.airAbsorption = std::clamp(c.airAbsorption, 0.0f, 5.0f);
+    // Realistic is the only value above Legacy; anything out of range falls back to
+    // Legacy so an unknown persisted number can never change the shipped acoustics.
+    if (c.acousticMode != AcousticMode::Realistic) c.acousticMode = AcousticMode::Legacy;
     c.underwaterFilter = std::clamp(c.underwaterFilter, 0.0f, 1.0f);
     c.environmentEvaluationRayCount = std::clamp(c.environmentEvaluationRayCount, 8u, 64u);
     c.environmentEvaluationRayBounces = std::clamp(c.environmentEvaluationRayBounces, 2u, 64u);

@@ -27,6 +27,7 @@ FeatureSnapshot FeatureState::get() const noexcept {
             hrtf_.load(std::memory_order_relaxed),
             static_cast<ReverbType>(reverbType_.load(std::memory_order_relaxed)),
             static_cast<RtAudioMode>(rtAudioMode_.load(std::memory_order_relaxed)),
+            static_cast<AcousticMode>(acousticMode_.load(std::memory_order_relaxed)),
             soundVisualization_.load(std::memory_order_relaxed),
             voxelShapes_.load(std::memory_order_relaxed),
             static_cast<spr::RayPreset>(rayPreset_.load(std::memory_order_relaxed)),
@@ -39,6 +40,7 @@ spr::SoundPhysicsConfig FeatureState::applyTo(spr::SoundPhysicsConfig config) co
     config.occlusionVolume = state.occlusionVolume ? kOccludedRemainingGain : 1.0f;
     config.occlusionLowpass = state.occlusion && state.occlusionLowpass;
     config.maxOcclusionRays = state.effectiveRayCounts().occlusion;
+    config.acousticMode = state.acousticMode;
     return spr::validated(config);
 }
 
@@ -60,6 +62,12 @@ void FeatureState::setReverbType(ReverbType value) noexcept {
 void FeatureState::setRtAudioMode(RtAudioMode value) noexcept {
     const auto n = static_cast<unsigned>(value);
     rtAudioMode_.store(n <= 2 ? n : 0, std::memory_order_relaxed);
+}
+void FeatureState::setAcousticMode(AcousticMode value) noexcept {
+    // Only Realistic differs from Legacy; anything else stores Legacy so a bad value
+    // can never silently change the shipped acoustics.
+    acousticMode_.store(static_cast<unsigned>(value == AcousticMode::Realistic ? 1u : 0u),
+                        std::memory_order_relaxed);
 }
 void FeatureState::setSoundVisualization(bool value) noexcept {
     soundVisualization_.store(value, std::memory_order_relaxed);

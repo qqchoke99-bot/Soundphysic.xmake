@@ -27,6 +27,13 @@ enum class ReverbType : unsigned { Legacy = 0, Modern = 1 };
 // only meaningful under Modern. Persisted with the RT Audio settings.
 enum class RtAudioMode : unsigned { Hybrid = 0, Spr = 1, Spp = 2 };
 
+// RT Audio (Beta) acoustic mode: the per-sound physics model itself, independent of the
+// reverb type and of the SPR/SPP authority above. Legacy (default) = the shipped
+// acoustics, unchanged. Realistic = the physics-based upgrades (real travel time,
+// inverse-square distance, per-band air absorption and wall occlusion, diffuse
+// scattering, room pre-delay). See spr::AcousticMode for the full list.
+using AcousticMode = spr::AcousticMode;
+
 struct FeatureSnapshot {
     bool reverb = true;
     bool echo = true;
@@ -42,6 +49,7 @@ struct FeatureSnapshot {
     bool hrtf = false;
     ReverbType reverbType = ReverbType::Legacy;
     RtAudioMode rtAudioMode = RtAudioMode::Hybrid;
+    AcousticMode acousticMode = AcousticMode::Legacy;
     // Accessibility sound visualization: ray-traced dots where audible sounds
     // strike surfaces (size = loudness, class = sound type). Off by default.
     bool soundVisualization = false;
@@ -78,6 +86,8 @@ public:
     void setHrtf(bool value) noexcept;
     void setReverbType(ReverbType value) noexcept;
     void setRtAudioMode(RtAudioMode value) noexcept;
+    // Legacy (default) / Realistic. Persisted with the RT Audio settings.
+    void setAcousticMode(AcousticMode value) noexcept;
     void setSoundVisualization(bool value) noexcept;
     void setVoxelShapes(bool value) noexcept;
     // Single-field read for the per-cell shape query path: building a full
@@ -101,6 +111,7 @@ private:
     std::atomic<bool> hrtf_{false};
     std::atomic<unsigned> reverbType_{0}; // ReverbType, 0 = Legacy
     std::atomic<unsigned> rtAudioMode_{0}; // RtAudioMode, 0 = Hybrid
+    std::atomic<unsigned> acousticMode_{0}; // spr::AcousticMode, 0 = Legacy
     std::atomic<bool> soundVisualization_{false};
     std::atomic<bool> voxelShapes_{true};
     std::atomic<unsigned> rayPreset_{0};

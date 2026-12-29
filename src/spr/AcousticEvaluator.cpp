@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 namespace sprbedrock::spr {
@@ -176,6 +177,24 @@ AcousticResult AcousticEvaluator::evaluate(const IBlockWorld& world,
                                            const SoundPhysicsConfig& rawConfig,
                                            const SoundInput& in) noexcept {
     const SoundPhysicsConfig c = validated(rawConfig);
+    // RT Audio (Beta) acoustic mode. Legacy keeps every expression below exactly as it
+    // shipped; Realistic swaps in the physics-based model. One flag, so there is no way
+    // for a half-enabled combination to exist.
+    const bool realistic = c.acousticMode == AcousticMode::Realistic;
+    // Deterministic 0..1 hash of a world position, used by the diffuse scatter below so
+    // the same geometry always produces the same path (no per-frame flicker, and host
+    // tests stay reproducible).
+    const auto hashUnit = [](Vec3 p) noexcept {
+        std::uint64_t h = 1469598103934665603ull;
+        const auto mixOne = [&h](double v) noexcept {
+            std::uint64_t bits = 0;
+            std::memcpy(&bits, &v, sizeof(bits));
+            h = (h ^ bits) * 1099511628211ull;
+        };
+        mixOne(p.x); mixOne(p.y); mixOne(p.z);
+        h ^= h >> 33; h *= 0xff51afd7ed558ccdull; h ^= h >> 33;
+        return static_cast<double>(h & 0xFFFFFFull) / static_cast<double>(0x1000000ull);
+    };
     AcousticResult out;
     out.effectiveSource = in.source;
     if (!c.enabled || in.relative || (in.ambient && !c.evaluateAmbientSounds) ||
@@ -271,7 +290,17 @@ AcousticResult AcousticEvaluator::evaluate(const IBlockWorld& world,
         bool lastReturnVisible = firstReturnVisible;
 
         for (std::uint32_t j = 0; j < bounces; ++j) {
-            const Vec3 nextDirection = reflect(lastDirection, lastNormal).normalized();
+            Vec3 nextDirection = reflect(lastDirection, lastNormal).normalized();
+            if (realistic && lastProfile.diffuse) {
+                // Soft materials (wool, gravel, grass, leaves) scatter the return instead
+                // of mirroring it. Bending part of the way toward the surface normal is a
+                // cheap stand-in for a cosine lobe: the path fans out and loses the sharp
+                // specular return, while staying deterministic - the same block face
+                // always scatters the same way, so the tail never flickers frame to frame.
+                const double scatter = 0.45 * hashUnit(lastHit);
+                nextDirection = (nextDirection * (1.0 - scatter) + lastNormal * scatter)
+                                    .normalized();
+            }
             const Vec3 nextStart = lastHit;
             const Vec3 nextEnd = nextStart + nextDirection * kRayDistance;
             const RayHit next = world.raycast(nextStart, nextEnd, &lastBlock);
@@ -321,8 +350,15 @@ AcousticResult AcousticEvaluator::evaluate(const IBlockWorld& world,
             // bounce has already been performed above.
             if (!lastReturnVisible) continue;
             if (totalDistance < c.reverbAttenuationDistance) continue;
-            const float delay = static_cast<float>(std::max(totalDistance, 0.0) *
-                                                   0.12 * reflectivity);
+            // Legacy scales the band position by surface reflectivity, so two identical
+            // paths with different materials land in different bands - arrival time does
+            // not depend on how much energy a wall returns. Realistic drops that coupling
+            // and keeps only the geometry term. (Deliberately NOT totalDistance/343 here:
+            // this value selects one of four distance bands, not a delay in seconds, so
+            // feeding it real seconds would collapse every reflection into band 0 and
+            // erase the tail.)
+            const float delay = static_cast<float>(std::max(totalDistance, 0.0) * 0.12 *
+                (realistic ? 1.0f : reflectivity));
             const float cross0 = 1.0f - clamp01(std::abs(delay - 0.0f));
             const float cross1 = 1.0f - clamp01(std::abs(delay - 1.0f));
             const float cross2 = 1.0f - clamp01(std::abs(delay - 2.0f));
@@ -396,11 +432,39 @@ AcousticResult AcousticEvaluator::evaluate(const IBlockWorld& world,
 
     const double distance = (in.listener - out.effectiveSource).length();
     const double denom = std::max(1.0e-6, static_cast<double>(in.sourceMaxDistance) * c.reverbDistance);
-    const float distanceMultiplier = static_cast<float>(1.0 - std::min(distance / denom, 1.0));
+    // Legacy: linear ramp to the processing distance. Realistic: pressure falls as 1/r
+    // from a 4 m reference, so a distant source's returns fade the way they do in air
+    // instead of holding level and then cutting off.
+    const float distanceMultiplier = realistic
+        ? static_cast<float>(std::clamp(4.0 / std::max(distance, 4.0), 0.0, 1.0))
+        : static_cast<float>(1.0 - std::min(distance / denom, 1.0));
+    // Realistic: air absorbs high frequencies far faster than low ones (ISO 9613-1 at
+    // 20 C / 50 % RH, per band). Legacy applies one broadband factor to everything.
+    double airGain[4] = {1.0, 1.0, 1.0, 1.0};
+    if (realistic) {
+        constexpr double kAlphaDbPerMetre[4] = {0.0009, 0.0037, 0.0332, 0.0917};
+        for (std::size_t i = 0; i < 4; ++i) {
+            airGain[i] = std::pow(10.0, -(kAlphaDbPerMetre[i] * distance *
+                                          static_cast<double>(c.airAbsorption)) / 20.0);
+        }
+    }
+    // Realistic: a wall stops highs harder than lows, so each band keeps its own
+    // exponent instead of sharing the broadband cutoff.
+    constexpr double kOcclusionBandWeight[4] = {0.55, 0.75, 1.0, 1.3};
     for (std::size_t i = 0; i < 4; ++i) {
+        const double bandCutoff = std::clamp(cutoff[i], 0.0, 1.0);
+        const double weighted = realistic
+            ? std::pow(bandCutoff, kOcclusionBandWeight[i]) : bandCutoff;
         out.sendGain[i] = static_cast<float>(sendGain[i]) * distanceMultiplier;
-        out.sendCutoff[i] = static_cast<float>(std::clamp(cutoff[i], 0.0, 1.0));
+        out.sendCutoff[i] = static_cast<float>(std::clamp(weighted * airGain[i], 0.0, 1.0));
         if (in.listenerUnderwater || sourceUnderwater) out.sendCutoff[i] *= 0.4f;
+    }
+    if (realistic) {
+        // Direct path gets the same two effects, weighted for the 2-4 kHz region where
+        // "behind a wall" and "far away" are actually heard.
+        directCutoff = std::clamp(static_cast<float>(
+            std::pow(static_cast<double>(std::clamp(directCutoff, 0.0f, 1.0f)), 1.25) *
+            airGain[2]), 0.0f, 1.0f);
     }
     out.directCutoff = std::clamp(directCutoff, 0.0f, 1.0f);
     out.directGain = directGain;

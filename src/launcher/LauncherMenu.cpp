@@ -61,11 +61,12 @@ void saveRtAudioSettings() noexcept {
         const auto temporary = g_rtAudioSettingsPath + ".tmp";
         auto* file = std::fopen(temporary.c_str(), "w");
         if (!file) { SPZR_LOGW("RT Audio settings could not be opened for writing"); return; }
-        const int written = std::fprintf(file, "SPZR_RT_AUDIO 3 %u %u %u %u\n",
+        const int written = std::fprintf(file, "SPZR_RT_AUDIO 3 %u %u %u %u %u\n",
             static_cast<unsigned>(snapshot.reverbType),
             snapshot.soundVisualization ? 1u : 0u,
             snapshot.voxelShapes ? 1u : 0u,
-            static_cast<unsigned>(snapshot.rtAudioMode));
+            static_cast<unsigned>(snapshot.rtAudioMode),
+            static_cast<unsigned>(snapshot.acousticMode));
         const int closed = std::fclose(file);
         if (written < 0 || closed != 0 ||
             std::rename(temporary.c_str(), g_rtAudioSettingsPath.c_str()) != 0) {
@@ -352,6 +353,23 @@ void applyRtAudioConfig(std::string_view key, std::string_view text) {
                   value == 0 ? "Hybrid" : value == 1 ? "SPR" : "SPP");
         return;
     }
+    if (name == "acoustics") {
+        unsigned value = 0;
+        if (text == "0" || text == "Legacy") {
+            value = 0;
+        } else if (text == "1" || text == "Realistic") {
+            value = 1;
+        } else {
+            SPZR_LOGW("RT Audio config: ignoring unrecognized acoustics value '{}'", text);
+            return;
+        }
+        state.setAcousticMode(value == 1 ? sprbedrock::bedrock::AcousticMode::Realistic
+                                         : sprbedrock::bedrock::AcousticMode::Legacy);
+        saveRtAudioSettings();
+        SPZR_LOGI("feature config: {}.acoustics = {}", kRtAudioId,
+                  value == 0 ? "Legacy" : "Realistic");
+        return;
+    }
     if (name == "soundViz") {
         if (numeric) {
             if (value > 1) return;
@@ -474,6 +492,18 @@ std::string rtAudioSchema() {
         R"json(","options":[{"value":"0","label":"Hybrid"},)json"
         R"json({"value":"1","label":"SPR"},)json"
         R"json({"value":"2","label":"SPP"}]})json";
+    // Acoustic mode: the per-sound physics model. Separate from the reverb type and from
+    // the SPR/SPP choice above, and Legacy (the shipped behaviour) unless asked for.
+    const unsigned acoustics = static_cast<unsigned>(snapshot.acousticMode);
+    result +=
+        R"json(,{"id":"acoustics","key":"acoustics","title":"Mode",)json"
+        R"json("description":"Legacy (default) = the shipped acoustics, unchanged. Realistic = physics on the same rays: sound takes real travel time to arrive, distance falloff follows 1/r instead of a linear ramp, air absorbs highs faster than lows, walls block highs harder than lows, and soft materials scatter echoes instead of mirroring them.",)json"
+        R"json("category":"quality","type":"choice","style":"dropdown","default_value":"0",)json"
+        R"json("current_value":")json";
+    result += std::to_string(acoustics);
+    result +=
+        R"json(","options":[{"value":"0","label":"Legacy"},)json"
+        R"json({"value":"1","label":"Realistic"}]})json";
     result +=
         R"json(,{"id":"soundViz","key":"soundViz","title":"Sound visualization",)json"
         R"json("description":"Accessibility: casts rays outward from audible sounds and marks the surfaces they strike. )json"
@@ -677,6 +707,15 @@ abi::ModuleInfo buildCard(const CardSpec& spec) {
         mode.minValue = "0";
         mode.maxValue = "2";
         info.configs.push_back(std::move(mode));
+        abi::ConfigEntry acousticsEntry;
+        acousticsEntry.key = "acoustics";
+        acousticsEntry.displayName = "Acoustics: 0 Legacy (default) / 1 Realistic";
+        acousticsEntry.type = abi::ConfigType::SliderInt;
+        acousticsEntry.defaultValue =
+            std::to_string(static_cast<unsigned>(saved.acousticMode));
+        acousticsEntry.minValue = "0";
+        acousticsEntry.maxValue = "1";
+        info.configs.push_back(std::move(acousticsEntry));
         abi::ConfigEntry viz;
         viz.key = "soundViz";
         viz.displayName = "Sound visualization: 0 Off / 1 On (accessibility)";
@@ -744,32 +783,41 @@ void setRayMasterDirectory(std::string_view directory) noexcept {
                 if (rtFile) {
                     unsigned version = 0, reverbType = 0, soundViz = 0, shapes = 1;
                     unsigned mode = 0;
+                    unsigned acoustics = 0;
                     // Appended mode field: version stays 3, so older builds
                     // still read the first four fields fine, and a 4-field
                     // file (pre-mode) simply leaves mode at its Hybrid
                     // default.
                     const int rtFields = std::fscanf(
-                        rtFile, "SPZR_RT_AUDIO %u %u %u %u %u", &version,
-                        &reverbType, &soundViz, &shapes, &mode);
+                        rtFile, "SPZR_RT_AUDIO %u %u %u %u %u %u", &version,
+                        &reverbType, &soundViz, &shapes, &mode, &acoustics);
                     std::fclose(rtFile);
                     auto& state = sprbedrock::bedrock::FeatureState::instance();
                     if (rtFields >= 4 && version == 3 && reverbType <= 1 &&
                         soundViz <= 1 && shapes <= 1 &&
-                        (rtFields == 4 || mode <= 2)) {
+                        (rtFields == 4 || mode <= 2) && (rtFields < 6 || acoustics <= 1)) {
                         state.setReverbType(
                             static_cast<sprbedrock::bedrock::ReverbType>(reverbType));
                         state.setSoundVisualization(soundViz != 0);
                         state.setVoxelShapes(shapes != 0);
-                        if (rtFields == 5)
+                        if (rtFields >= 5)
                             state.setRtAudioMode(
                                 static_cast<sprbedrock::bedrock::RtAudioMode>(mode));
+                        // 4/5-field files predate the acoustics mode: they stay Legacy,
+                        // which is exactly the behaviour they were saved under.
+                        if (rtFields >= 6)
+                            state.setAcousticMode(
+                                acoustics == 1
+                                    ? sprbedrock::bedrock::AcousticMode::Realistic
+                                    : sprbedrock::bedrock::AcousticMode::Legacy);
                         SPZR_LOGI(
                             "RT Audio settings restored: reverbType={} ({}) soundViz={} "
-                            "voxelShapes={} mode={}",
+                            "voxelShapes={} mode={} acoustics={}",
                             reverbType, reverbType == 0 ? "Legacy" : "Modern",
                             soundViz != 0 ? "On" : "Off",
                             shapes != 0 ? "On" : "Off",
-                            rtFields == 5 ? mode : 0u);
+                            rtFields >= 5 ? mode : 0u,
+                            rtFields >= 6 && acoustics == 1 ? "Realistic" : "Legacy");
                     } else if (rtFields == 3 && version == 2 && reverbType <= 1 && soundViz <= 1) {
                         // Version 2 files predate the voxel-shapes bit (default On).
                         state.setReverbType(

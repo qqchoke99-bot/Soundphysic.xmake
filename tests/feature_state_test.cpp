@@ -156,6 +156,45 @@ int main() {
     state.setOcclusionVolume(true);
     state.setSoundOcclusion(true);
     state.setOcclusionLowpass(true);
+
+    // RT Audio acoustic mode: Legacy by default, so the shipped acoustics are what an
+    // existing user keeps without touching anything.
+    check(state.get().acousticMode == sprbedrock::spr::AcousticMode::Legacy,
+          "acoustic mode defaults to Legacy");
+    {
+        auto config = state.applyTo(sprbedrock::spr::SoundPhysicsConfig{});
+        check(config.acousticMode == sprbedrock::spr::AcousticMode::Legacy,
+              "Legacy reaches the evaluated config unchanged");
+    }
+    state.setAcousticMode(sprbedrock::bedrock::AcousticMode::Realistic);
+    check(state.get().acousticMode == sprbedrock::spr::AcousticMode::Realistic,
+          "Realistic is stored");
+    {
+        auto config = state.applyTo(sprbedrock::spr::SoundPhysicsConfig{});
+        check(config.acousticMode == sprbedrock::spr::AcousticMode::Realistic,
+              "Realistic reaches the evaluated config");
+    }
+    // The mode must not disturb the other modules.
+    {
+        const auto snap = state.get();
+        check(snap.rtAudioMode == sprbedrock::bedrock::RtAudioMode::Hybrid &&
+              snap.reverbType == sprbedrock::bedrock::ReverbType::Legacy &&
+              snap.occlusion && snap.reverb && snap.echo,
+              "acoustic mode leaves the reverb type and feature toggles untouched");
+    }
+    // A garbage value can never silently turn the physics on.
+    state.setAcousticMode(static_cast<sprbedrock::bedrock::AcousticMode>(99));
+    check(state.get().acousticMode == sprbedrock::spr::AcousticMode::Legacy,
+          "an out-of-range acoustic mode falls back to Legacy");
+    {
+        auto config = sprbedrock::spr::validated(sprbedrock::spr::SoundPhysicsConfig{});
+        config.acousticMode = static_cast<sprbedrock::spr::AcousticMode>(7);
+        check(sprbedrock::spr::validated(config).acousticMode ==
+                  sprbedrock::spr::AcousticMode::Legacy,
+              "config validation also forces Legacy for an unknown mode");
+    }
+    state.setAcousticMode(sprbedrock::bedrock::AcousticMode::Legacy);
+
     std::printf("SPZR feature state: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }
