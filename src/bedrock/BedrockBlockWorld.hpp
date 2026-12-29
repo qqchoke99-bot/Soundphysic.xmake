@@ -188,6 +188,24 @@ private:
     // shape collector for a whole type.
     static constexpr std::size_t kTypeShapeCacheSize = 1024;
     mutable std::array<TypeShapeEntry, kTypeShapeCacheSize> typeShape_{};
+    // Per-BlockType material memo. Resolving a ray hit's acoustic profile used to cost a
+    // native block-identity call plus a string normalize + table match on EVERY hit -
+    // thousands per frame across the source and room ray budgets. A BlockType maps 1:1 to
+    // a block identifier, so the profile is a property of the type, exactly like the shape
+    // and kind memos above. Doors are recorded as "door" and never as a profile: their
+    // result depends on the struck face (the sealed-panel test), which is per position.
+    struct TypeMaterialEntry {
+        const void* type = nullptr;
+        // The identity provider the entry was resolved through. A provider swap can
+        // answer a different identifier for the same type, so the entry only serves
+        // hits resolved through the same function - one pointer compare, no clearing
+        // on the per-frame bind path.
+        const void* identity = nullptr;
+        std::uint8_t kind = 0; // 0 empty, 1 resolved table profile, 2 door
+        spr::MaterialAcoustics profile{};
+    };
+    static constexpr std::size_t kTypeMaterialCacheSize = 1024;
+    mutable std::array<TypeMaterialEntry, kTypeMaterialCacheSize> typeMaterials_{};
     std::atomic<std::thread::id> gameThread_{};
     std::atomic<float> defaultReflectivity_{0.5f};
 };

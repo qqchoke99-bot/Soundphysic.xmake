@@ -92,6 +92,44 @@ bool airIdentity(void*, const std::int32_t* p, char* out, std::size_t capacity) 
     }
     return false;
 }
+// Material memo fixtures: two solid cells whose identities are constant, plus a
+// door cell. Counters prove the per-type memo answers repeat hits without a
+// second identity read and that door panels never take the profile fast path.
+char kMemoWoolType =0;
+char kMemoStoneType =0;
+char kMemoDoorType =0;
+unsigned memoIdentityCalls = 0;
+bool memoIdentity(void*, const std::int32_t* p, char* out, std::size_t capacity) {
+    ++memoIdentityCalls;
+    const char* id = nullptr;
+    if (p[0] ==11 && p[1] ==0 && p[2] ==0) id = "minecraft:stone";
+    else if (p[0] ==12 && p[1] ==0 && p[2] ==0) id = "minecraft:oak_door";
+    else return false;
+    const std::size_t length = std::strlen(id);
+    if (length + 1 > capacity) return false;
+    std::memcpy(out, id, length + 1);
+    return true;
+}
+bool memoTypeReader(void*, const std::int32_t* p, void** out) {
+    if (p[0] ==11 && p[1] ==0 && p[2] ==0) {
+        *out = const_cast<void*>(static_cast<const void*>(&kMemoStoneType));
+        return true;
+    }
+    if (p[0] ==12 && p[1] ==0 && p[2] ==0) {
+        *out = const_cast<void*>(static_cast<const void*>(&kMemoDoorType));
+        return true;
+    }
+    if (p[0] ==13 && p[1] ==0 && p[2] ==0) {
+        *out = const_cast<void*>(static_cast<const void*>(&kMemoWoolType));
+        return true;
+    }
+    return false;
+}
+bool memoShape(void*, const std::int32_t*, sprbedrock::spr::VoxelBox*, std::size_t,
+               std::size_t* count) {
+    *count = 0;
+    return false;
+}
 bool countingShape(void*, const std::int32_t* p, sprbedrock::spr::VoxelBox* boxes,
                    std::size_t capacity, std::size_t* count) {
     ++airSectionShapeCalls;
@@ -242,6 +280,54 @@ int main() {
           "collector ran exactly once for the non-air cell");
     world.setVerifiedTypePtrProvider(nullptr);
     world.setVerifiedShapeProvider(nullptr);
+
+    // Per-type material memo: a solid type resolves once, then repeat hits on
+    // that type answer from the memo with no identity read at all. The profile
+    // must be identical to the first resolution.
+    {
+        SolidCell memoRegion{11, 0, 0, "minecraft:stone"};
+        world.bind(&memoRegion, &solid, std::this_thread::get_id(), 0.7f, &memoIdentity);
+        world.setVerifiedTypePtrProvider(&memoTypeReader);
+        world.setVerifiedShapeProvider(&memoShape);
+        world.beginQueryFrame();
+        memoIdentityCalls = 0;
+        const spr::BlockPos stonePos{11, 0, 0};
+        const auto first = world.acousticsAtRayHit(stonePos, {10.5f, 0.5f, 0.5f},
+                                                   {11.5f, 0.5f, 0.5f});
+        check(memoIdentityCalls == 1 && first.absorption > 0.0f,
+              "first stone ray hit resolves through the identity provider");
+        const auto second = world.acousticsAtRayHit(stonePos, {10.5f, 0.5f, 0.5f},
+                                                    {11.5f, 0.5f, 0.5f});
+        check(memoIdentityCalls == 1,
+              "repeat stone hit is served from the per-type material memo");
+        check(second.reflectivity == first.reflectivity &&
+                  second.absorption == first.absorption &&
+                  second.diffuse == first.diffuse,
+              "memoised stone profile matches the resolved profile exactly");
+        // The non-ray-hit entry point shares the same memo entry.
+        const auto third = world.acousticsAt(stonePos);
+        check(memoIdentityCalls == 1,
+              "plain acousticsAt queries also skip the identity read for a memoised type");
+        check(third.absorption == first.absorption,
+              "memoised profile is identical through both entry points");
+        // Doors depend on the struck face, so they must never take the profile
+        // fast path: every door hit still consults the identity provider.
+        memoIdentityCalls = 0;
+        const spr::BlockPos doorPos{12, 0, 0};
+        const auto doorA = world.acousticsAtRayHit(doorPos, {11.5f, 0.5f, 0.5f},
+                                                   {12.5f, 0.5f, 0.5f});
+        const auto doorB = world.acousticsAtRayHit(doorPos, {11.5f, 0.5f, 0.5f},
+                                                   {12.5f, 0.5f, 0.5f});
+        const unsigned doorCallsAfterFirst = memoIdentityCalls;
+        world.acousticsAtRayHit(doorPos, {11.5f, 0.5f, 0.5f}, {12.5f, 0.5f, 0.5f});
+        check(doorCallsAfterFirst > 0 && memoIdentityCalls > doorCallsAfterFirst,
+              "door panels are re-resolved per hit instead of memoised as a profile");
+        check(doorA.absorption > 0.0f && doorB.absorption > 0.0f,
+              "door hits keep the full door absorption on both faces");
+        world.setVerifiedTypePtrProvider(nullptr);
+        world.setVerifiedShapeProvider(nullptr);
+        world.bind(&wall, &solid, std::this_thread::get_id(), 0.7f);
+    }
 
     bool offThreadHit = true;
     bool offThreadAvailable = true;

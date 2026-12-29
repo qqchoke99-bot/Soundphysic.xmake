@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
@@ -94,6 +95,19 @@ struct SourceSlot {
     ALuint earlyFilter = 0, earlyEffect = 0, earlySlot = 0;
     bool earlyUnavailable = false;
     float earlyDelay = -1.0f;
+    // Values last pushed to OpenAL for this voice. Sends only change at the game
+    // thread's acoustic cadence (20 Hz), while the loopback renders ~45 blocks a
+    // second, so re-sending an identical gain re-takes the context lock and re-runs
+    // the parameter validation for nothing. NaN marks "never applied".
+    float appliedRevGain = std::numeric_limits<float>::quiet_NaN();
+    float appliedRevHf = std::numeric_limits<float>::quiet_NaN();
+    float appliedEchoGain = std::numeric_limits<float>::quiet_NaN();
+    float appliedEchoHf = std::numeric_limits<float>::quiet_NaN();
+    float appliedEarlyGain = std::numeric_limits<float>::quiet_NaN();
+    float appliedEarlyHf = std::numeric_limits<float>::quiet_NaN();
+    ALuint appliedRevSlot = 0;
+    ALuint appliedEchoSlot = 0;
+    ALuint appliedEarlySlot = 0;
     bool inUse = false;
     bool born = false;
     std::uint64_t lastSeenBlock = 0;
@@ -104,6 +118,27 @@ struct SourceSlot {
     bool hasHrtfPosition = false;
     bool retired = false;
 };
+
+// Freshly created AL objects have default parameters, so the per-block cache must
+// forget everything when a voice is (re)built or its early cluster appears.
+void resetAppliedSends(SourceSlot& slot) noexcept {
+    const float unknown = std::numeric_limits<float>::quiet_NaN();
+    slot.appliedRevGain = unknown;
+    slot.appliedRevHf = unknown;
+    slot.appliedEchoGain = unknown;
+    slot.appliedEchoHf = unknown;
+    slot.appliedEarlyGain = unknown;
+    slot.appliedEarlyHf = unknown;
+    slot.appliedRevSlot = 0;
+    slot.appliedEchoSlot = 0;
+    slot.appliedEarlySlot = 0;
+}
+
+// A send value changed enough to be worth an AL round trip. Filters quantise the
+// parameter anyway; 1e-4 is far below anything audible.
+bool sendValueChanged(float applied, float wanted) noexcept {
+    return !(std::abs(applied - wanted) <= 1.0e-4f);
+}
 
 BatchRing g_batch;
 std::vector<SourceSlot> g_slots;
@@ -552,6 +587,10 @@ bool ensureEarly(SourceSlot& slot) noexcept {
         slot.earlySlot = slot.earlyEffect = slot.earlyFilter = 0;
         return false;
     }
+    // Brand new early cluster: its filter defaults are unknown to the cache.
+    slot.appliedEarlyGain = std::numeric_limits<float>::quiet_NaN();
+    slot.appliedEarlyHf = std::numeric_limits<float>::quiet_NaN();
+    slot.appliedEarlySlot = 0;
     slot.earlyUnavailable = false;
     return true;
 }
@@ -605,11 +644,19 @@ bool birth(SourceSlot& slot) noexcept {
         return false;
     }
     slot.born = true;
+    resetAppliedSends(slot);
     return true;
 }
 
 void silenceSlotSends(SourceSlot& slot, ALuint reverbSlot, ALuint echoSlot) noexcept {
     if (!slot.born || slot.source == 0) return;
+    // Whatever this path writes, the per-block cache must agree with it.
+    slot.appliedRevGain = 0.0f;
+    slot.appliedRevHf = 1.0f;
+    slot.appliedEchoGain = 0.0f;
+    slot.appliedEchoHf = 1.0f;
+    slot.appliedEarlyGain = 0.0f;
+    slot.appliedEarlyHf = 1.0f;
     if (slot.reverbFilter != 0) {
         alFilterf(slot.reverbFilter, AL_LOWPASS_GAIN, 0.0f);
         alFilterf(slot.reverbFilter, AL_LOWPASS_GAINHF, 1.0f);
@@ -971,18 +1018,37 @@ void PushSourceRenderer::pumpGated(float* out, int frames, bool allowInput,
         }
 
         if (reverbSlot != 0) {
-            alFilterf(slot->reverbFilter, AL_LOWPASS_GAIN, revGain);
-            alFilterf(slot->reverbFilter, AL_LOWPASS_GAINHF, revHf);
-            alSource3i(slot->source, AL_AUXILIARY_SEND_FILTER,
-                       static_cast<ALint>(reverbSlot), 0,
-                       static_cast<ALint>(slot->reverbFilter));
+            if (sendValueChanged(slot->appliedRevGain, revGain)) {
+                alFilterf(slot->reverbFilter, AL_LOWPASS_GAIN, revGain);
+                slot->appliedRevGain = revGain;
+            }
+            if (sendValueChanged(slot->appliedRevHf, revHf)) {
+                alFilterf(slot->reverbFilter, AL_LOWPASS_GAINHF, revHf);
+                slot->appliedRevHf = revHf;
+            }
+            // The bind only changes when the shared slot itself is rebuilt.
+            if (slot->appliedRevSlot != reverbSlot) {
+                alSource3i(slot->source, AL_AUXILIARY_SEND_FILTER,
+                           static_cast<ALint>(reverbSlot), 0,
+                           static_cast<ALint>(slot->reverbFilter));
+                slot->appliedRevSlot = reverbSlot;
+            }
         }
         if (echoSlot != 0) {
-            alFilterf(slot->echoFilter, AL_LOWPASS_GAIN, echoGain);
-            alFilterf(slot->echoFilter, AL_LOWPASS_GAINHF, echoHf);
-            alSource3i(slot->source, AL_AUXILIARY_SEND_FILTER,
-                       static_cast<ALint>(echoSlot), 1,
-                       static_cast<ALint>(slot->echoFilter));
+            if (sendValueChanged(slot->appliedEchoGain, echoGain)) {
+                alFilterf(slot->echoFilter, AL_LOWPASS_GAIN, echoGain);
+                slot->appliedEchoGain = echoGain;
+            }
+            if (sendValueChanged(slot->appliedEchoHf, echoHf)) {
+                alFilterf(slot->echoFilter, AL_LOWPASS_GAINHF, echoHf);
+                slot->appliedEchoHf = echoHf;
+            }
+            if (slot->appliedEchoSlot != echoSlot) {
+                alSource3i(slot->source, AL_AUXILIARY_SEND_FILTER,
+                           static_cast<ALint>(echoSlot), 1,
+                           static_cast<ALint>(slot->echoFilter));
+                slot->appliedEchoSlot = echoSlot;
+            }
         }
 
         // Send 2 belongs to this source's early-only EAX cluster. Its input
@@ -1000,12 +1066,23 @@ void PushSourceRenderer::pumpGated(float* out, int frames, bool allowInput,
                                        static_cast<ALint>(slot->earlyEffect));
                 slot->earlyDelay = delay;
             }
-            alFilterf(slot->earlyFilter, AL_LOWPASS_GAIN, earlyGain);
-            alFilterf(slot->earlyFilter, AL_LOWPASS_GAINHF, revHf);
-            alSource3i(slot->source, AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(slot->earlySlot),
-                       2, static_cast<ALint>(slot->earlyFilter));
-        } else if (slot->earlyFilter) {
+            if (sendValueChanged(slot->appliedEarlyGain, earlyGain)) {
+                alFilterf(slot->earlyFilter, AL_LOWPASS_GAIN, earlyGain);
+                slot->appliedEarlyGain = earlyGain;
+            }
+            if (sendValueChanged(slot->appliedEarlyHf, revHf)) {
+                alFilterf(slot->earlyFilter, AL_LOWPASS_GAINHF, revHf);
+                slot->appliedEarlyHf = revHf;
+            }
+            if (slot->appliedEarlySlot != slot->earlySlot) {
+                alSource3i(slot->source, AL_AUXILIARY_SEND_FILTER,
+                           static_cast<ALint>(slot->earlySlot),
+                           2, static_cast<ALint>(slot->earlyFilter));
+                slot->appliedEarlySlot = slot->earlySlot;
+            }
+        } else if (slot->earlyFilter && !(slot->appliedEarlyGain == 0.0f)) {
             alFilterf(slot->earlyFilter, AL_LOWPASS_GAIN, 0.0f);
+            slot->appliedEarlyGain = 0.0f;
         }
 
         ALint playing = 0;

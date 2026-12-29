@@ -285,6 +285,7 @@ void BedrockBlockWorld::clear() noexcept {
     gameThread_.store(std::thread::id{}, std::memory_order_release);
     for (auto& slot : typeKinds_) slot = {};
     for (auto& memo : typeShape_) memo = {};
+    for (auto& memo : typeMaterials_) memo = {};
 }
 
 bool BedrockBlockWorld::available() const noexcept {
@@ -792,6 +793,45 @@ spr::MaterialAcoustics BedrockBlockWorld::acousticsAtImpl(
                   profile.absorption, profile.diffuse, profile.fluid);
     };
 
+    // Type-level material memo (see TypeMaterialEntry). A hit on a type already resolved
+    // returns immediately: no identity call, no string work. Only the game thread ever
+    // reaches here, and the cache is cleared with the world binding.
+    const auto typeFn = typePtrFunction_.load(std::memory_order_acquire);
+    const void* memoIdentity = reinterpret_cast<const void*>(
+        identityFunction_.load(std::memory_order_acquire));
+    void* regionForType = region_.load(std::memory_order_acquire);
+    TypeMaterialEntry* typeEntry = nullptr;
+    if (typeFn != nullptr && regionForType != nullptr && onGameThread() &&
+        validBlockPosition(block)) {
+        alignas(4) const std::int32_t typePosition[3] = {block.x, block.y, block.z};
+        void* type = nullptr;
+        if (typeFn(regionForType, typePosition, &type) && type != nullptr) {
+            // Full 64-bit mix (splitmix64 finalizer). A shifted pointer multiply
+            // leaves 16-byte-adjacent singletons in the same slot, so types that are
+            // allocated side by side would evict each other on every hit and turn the
+            // memo into a pure loss. Mixing the raw address spreads them.
+            std::uint64_t h = static_cast<std::uint64_t>(
+                reinterpret_cast<std::uintptr_t>(type));
+            h ^= h >> 33;
+            h *= 0xff51afd7ed558ccdULL;
+            h ^= h >> 33;
+            typeEntry = &typeMaterials_[static_cast<std::size_t>(h % kTypeMaterialCacheSize)];
+            if (typeEntry->type != type) {
+                *typeEntry = TypeMaterialEntry{};
+                typeEntry->type = type;
+            } else if (typeEntry->identity != memoIdentity) {
+                typeEntry->kind = 0; // resolved through a different provider
+                typeEntry->identity = memoIdentity;
+            } else if (typeEntry->kind == 1) {
+                return typeEntry->profile;
+            } else if (typeEntry->kind == 2 && !rayHit) {
+                // Released door identity on the non-ray-hit path: the table has no entry
+                // and the voxel is non-solid, which is the empty profile.
+                return empty();
+            }
+        }
+    }
+
     // Resolve BAR per ray collision, but summarize diagnostics at most once every five
     // seconds. Per-hit logcat output overwhelmed the launcher overlay's bounded Java
     // heap; profile resolution and application remain per hit. General block queries
@@ -810,6 +850,11 @@ spr::MaterialAcoustics BedrockBlockWorld::acousticsAtImpl(
                     identifier.data(), static_cast<std::size_t>(terminator - identifier.data()));
                 spr::MaterialAcoustics profile{};
                 if (spr::blockAcoustics(resolvedId, &profile)) {
+                    if (typeEntry != nullptr) {
+                        typeEntry->kind = 1;
+                        typeEntry->identity = memoIdentity;
+                        typeEntry->profile = profile;
+                    }
                     logRay("matched", resolvedId, profile);
                     return profile;
                 }
@@ -823,7 +868,15 @@ spr::MaterialAcoustics BedrockBlockWorld::acousticsAtImpl(
                 // non-full-block leak factor. rayHit-only: reverb probes query
                 // through acousticsAt() and must keep the empty profile, and
                 // reflectivity stays 0 so echo/reverb energy is untouched.
-                if (rayHit && spr::doorBlockId(resolvedId)) {
+                // Doors must never be memoised as a profile (the sealed-panel
+                // verdict is per position), but remembering that a type IS a door
+                // still skips the identity read and the table miss next time.
+                const bool doorId = spr::doorBlockId(resolvedId);
+                if (typeEntry != nullptr && doorId) {
+                    typeEntry->kind = 2;
+                    typeEntry->identity = memoIdentity;
+                }
+                if (rayHit && doorId) {
                     profile = spr::MaterialAcoustics{
                         0.0f, spr::kDefaultAbsorption, false, false};
                     profile.sealed = doorFaceSealsProbe(
